@@ -89,6 +89,7 @@ async function dispatch(method, params = {}) {
       return {
         accounts: store.listPublicAccounts(),
         conversations: store.listConversations(),
+        libraries: store.getAllLibraries(),
       };
 
     case "get_messages": {
@@ -297,6 +298,8 @@ async function dispatch(method, params = {}) {
                 canSend: c.canSend !== undefined ? Boolean(c.canSend) : undefined,
                 isMuted: c.isMuted !== undefined ? Boolean(c.isMuted) : undefined,
                 isOnline: c.isOnline !== undefined ? Boolean(c.isOnline) : undefined,
+                membersCount: c.membersCount !== undefined ? Number(c.membersCount) : undefined,
+                isVerified: c.isVerified !== undefined ? Boolean(c.isVerified) : undefined,
               });
             }
           }
@@ -444,6 +447,44 @@ async function dispatch(method, params = {}) {
             convId,
             msgId,
             error: String(data.error || "Không thả được cảm xúc Telegram."),
+          });
+          return { ok: true };
+        }
+
+        case "library_snapshot": {
+          const library = store.setTelegramLibrary(accountId, data);
+          emitEvent("library_updated", { accountId, library });
+          return { ok: true };
+        }
+
+        case "sticker_set_loaded": {
+          const setId = String(data.setId || "");
+          if (!setId) return { ok: false };
+          const library = store.setStickerSetStickers(accountId, setId, data.stickers || []);
+          emitEvent("library_updated", { accountId, library });
+          return { ok: true };
+        }
+
+        case "library_media_ready": {
+          const targetKind = String(data.targetKind || "");
+          const itemId = String(data.itemId || "");
+          const mediaUrl = String(data.mediaUrl || "");
+          if (!targetKind || !itemId || !mediaUrl) return { ok: false };
+          store.setLibraryMediaUrl(accountId, targetKind, itemId, mediaUrl);
+          emitEvent("library_media_ready", {
+            accountId,
+            targetKind,
+            itemId,
+            mediaUrl,
+          });
+          return { ok: true };
+        }
+
+        case "gif_search_results": {
+          emitEvent("gif_search_results", {
+            accountId,
+            query: String(data.query || ""),
+            gifs: Array.isArray(data.gifs) ? data.gifs : [],
           });
           return { ok: true };
         }

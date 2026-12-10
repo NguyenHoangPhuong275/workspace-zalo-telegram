@@ -295,6 +295,140 @@ pub async fn telegram_sync_account(
 }
 
 #[tauri::command]
+pub async fn telegram_load_library(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+) -> Result<(), String> {
+    let host = Arc::clone(&host);
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_inner = app.clone();
+        dispatch_main_thread(&app, move || {
+            ensure_telegram_webview(&app_inner, &host, &account_id)?;
+            if let Some(wv) = app_inner.get_webview(&account_id) {
+                wv.eval("window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.loadLibrary();")
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn telegram_load_sticker_set(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    set_id: String,
+    access_hash: String,
+) -> Result<(), String> {
+    let host = Arc::clone(&host);
+    let set_json = serde_json::to_string(&set_id).map_err(|e| e.to_string())?;
+    let hash_json = serde_json::to_string(&access_hash).map_err(|e| e.to_string())?;
+    let js = format!(
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.loadStickerSet({set_json}, {hash_json});"
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_inner = app.clone();
+        dispatch_main_thread(&app, move || {
+            ensure_telegram_webview(&app_inner, &host, &account_id)?;
+            if let Some(wv) = app_inner.get_webview(&account_id) {
+                wv.eval(&js).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn telegram_search_gifs(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    query: String,
+) -> Result<(), String> {
+    let host = Arc::clone(&host);
+    let q_json = serde_json::to_string(&query).map_err(|e| e.to_string())?;
+    let js = format!("window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.searchGifs({q_json});");
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_inner = app.clone();
+        dispatch_main_thread(&app, move || {
+            ensure_telegram_webview(&app_inner, &host, &account_id)?;
+            if let Some(wv) = app_inner.get_webview(&account_id) {
+                wv.eval(&js).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn telegram_send_sticker(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    peer_id: String,
+    sticker_id: String,
+    reply_to_id: Option<String>,
+) -> Result<(), String> {
+    let host = Arc::clone(&host);
+    let peer_json = serde_json::to_string(&peer_id).map_err(|e| e.to_string())?;
+    let sticker_json = serde_json::to_string(&sticker_id).map_err(|e| e.to_string())?;
+    let reply_json = serde_json::to_string(&reply_to_id).map_err(|e| e.to_string())?;
+    let js = format!(
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.sendSticker({peer_json}, {sticker_json}, {reply_json});"
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_inner = app.clone();
+        dispatch_main_thread(&app, move || {
+            ensure_telegram_webview(&app_inner, &host, &account_id)?;
+            let wv = app_inner
+                .get_webview(&account_id)
+                .ok_or_else(|| "Phiên Telegram chưa khởi tạo.".to_string())?;
+            wv.eval(&js).map_err(|e| e.to_string())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn telegram_send_gif(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    peer_id: String,
+    gif_id: String,
+    reply_to_id: Option<String>,
+) -> Result<(), String> {
+    let host = Arc::clone(&host);
+    let peer_json = serde_json::to_string(&peer_id).map_err(|e| e.to_string())?;
+    let gif_json = serde_json::to_string(&gif_id).map_err(|e| e.to_string())?;
+    let reply_json = serde_json::to_string(&reply_to_id).map_err(|e| e.to_string())?;
+    let js = format!(
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.sendGif({peer_json}, {gif_json}, {reply_json});"
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_inner = app.clone();
+        dispatch_main_thread(&app, move || {
+            ensure_telegram_webview(&app_inner, &host, &account_id)?;
+            let wv = app_inner
+                .get_webview(&account_id)
+                .ok_or_else(|| "Phiên Telegram chưa khởi tạo.".to_string())?;
+            wv.eval(&js).map_err(|e| e.to_string())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub fn get_e2e_action() -> Option<String> {
     std::env::var("ZALO_TG_E2E_ACTION")
         .ok()

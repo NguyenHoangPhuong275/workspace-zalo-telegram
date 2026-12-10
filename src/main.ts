@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import "./styles.css";
 import {
   EMOJI_CATEGORIES,
+  FALLBACK_TELEGRAM_REACTIONS,
   QUICK_REACTIONS,
   canonicalReactionEmoji,
   displayReactionEmoji,
@@ -20,11 +21,15 @@ import type {
   ReplyPreview,
   RuntimeStats,
   StagedAttachment,
+  TelegramGifItem,
+  TelegramLibraryState,
+  TelegramStickerItem,
   TypingEventPayload,
 } from "./types";
 
 type RailView = "all" | "zalo" | "telegram" | "unread";
 type ConvSubFilter = "all" | "unread" | "user" | "group";
+type MediaDrawerTab = "emoji" | "sticker" | "gif";
 
 interface RenderFlags {
   rail?: boolean;
@@ -33,6 +38,7 @@ interface RenderFlags {
   chatHeader?: boolean;
   chatMessages?: boolean;
   composer?: boolean;
+  mediaDrawer?: boolean;
   modal?: boolean;
   lightbox?: boolean;
   toast?: boolean;
@@ -46,6 +52,7 @@ const ALL_REGIONS: RenderFlags = {
   chatHeader: true,
   chatMessages: true,
   composer: true,
+  mediaDrawer: true,
   modal: true,
   lightbox: true,
   toast: true,
@@ -67,6 +74,7 @@ interface AppState {
   accounts: PublicAccount[];
   conversations: Conversation[];
   messagesByConv: Record<string, ChatMessage[]>;
+  librariesByAccount: Record<string, TelegramLibraryState>;
   runtimeStats: RuntimeStats | null;
   railView: RailView;
   selectedAccountId: string | null;
@@ -80,8 +88,14 @@ interface AppState {
   replyByConv: Record<string, ReplyPreview | null>;
   attachmentByConv: Record<string, StagedAttachment | null>;
   typingByConv: Record<string, { senderName: string; expiresAt: number }>;
-  emojiPickerOpen: boolean;
+  mediaDrawerOpen: boolean;
+  mediaDrawerTab: MediaDrawerTab;
   emojiCategory: string;
+  activeStickerTab: string; // "favorites" | "recent" | setId
+  gifSearchQuery: string;
+  gifSearchResults: TelegramGifItem[];
+  gifSearchLoading: boolean;
+  expandedReactionMsgId: string | null;
   lightboxUrl: string | null;
   showScrollFab: boolean;
   editingTags: boolean;
@@ -94,6 +108,7 @@ const state: AppState = {
   accounts: [],
   conversations: [],
   messagesByConv: {},
+  librariesByAccount: {},
   runtimeStats: null,
   railView: "all",
   selectedAccountId: null,
@@ -107,8 +122,14 @@ const state: AppState = {
   replyByConv: {},
   attachmentByConv: {},
   typingByConv: {},
-  emojiPickerOpen: false,
+  mediaDrawerOpen: false,
+  mediaDrawerTab: "emoji",
   emojiCategory: EMOJI_CATEGORIES[0].id,
+  activeStickerTab: "favorites",
+  gifSearchQuery: "",
+  gifSearchResults: [],
+  gifSearchLoading: false,
+  expandedReactionMsgId: null,
   lightboxUrl: null,
   showScrollFab: false,
   editingTags: false,
@@ -128,10 +149,12 @@ const state: AppState = {
 };
 
 let toastTimer: number | null = null;
+let gifSearchTimer: number | null = null;
 const typingTimers = new Map<string, number>();
 const refreshedOnSyncAccounts = new Set<string>();
+const requestedLibAccounts = new Set<string>();
+const requestedStickerSets = new Set<string>();
 
-// Incremental render scheduler state (coalesces rapid events into 1 rAF & skips unchanged regions)
 const pendingFlags: RenderFlags = {};
 let rafHandle: number | null = null;
 const lastRegionHtml: Record<string, string> = {};
@@ -143,6 +166,7 @@ function scheduleRender(flags: RenderFlags) {
   if (flags.chatHeader) pendingFlags.chatHeader = true;
   if (flags.chatMessages) pendingFlags.chatMessages = true;
   if (flags.composer) pendingFlags.composer = true;
+  if (flags.mediaDrawer) pendingFlags.mediaDrawer = true;
   if (flags.modal) pendingFlags.modal = true;
   if (flags.lightbox) pendingFlags.lightbox = true;
   if (flags.toast) pendingFlags.toast = true;
@@ -158,6 +182,7 @@ function scheduleRender(flags: RenderFlags) {
     pendingFlags.chatHeader = false;
     pendingFlags.chatMessages = false;
     pendingFlags.composer = false;
+    pendingFlags.mediaDrawer = false;
     pendingFlags.modal = false;
     pendingFlags.lightbox = false;
     pendingFlags.toast = false;
@@ -214,11 +239,14 @@ function initials(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-// Cap EVERY unread badge strictly at 99+ for both Zalo and Telegram
 function formatBadge(n: number): string {
   const val = Math.max(0, Math.floor(Number(n) || 0));
   if (val > 99) return "99+";
   return String(val);
+}
+
+function formatMembers(n: number): string {
+  return Number(n).toLocaleString("vi-VN");
 }
 
 function formatShortTime(ts: number): string {
@@ -258,6 +286,27 @@ function accountById(id: string): PublicAccount | undefined {
   return state.accounts.find((a) => a.id === id);
 }
 
+function activeTelegramAccountId(): string | null {
+  const conv = state.selectedConvId
+    ? state.conversations.find((c) => c.id === state.selectedConvId)
+    : undefined;
+  if (conv?.platform === "telegram") return conv.accountId;
+  const firstTg = state.accounts.find((a) => a.platform === "telegram");
+  return firstTg?.id || null;
+}
+
+function getLibraryForAccount(accountId: string | null): TelegramLibraryState | null {
+  if (!accountId) return null;
+  return state.librariesByAccount[accountId] || null;
+}
+
+function ensureLibraryRequested(accountId: string | null, force = false) {
+  if (!accountId) return;
+  if (!force && requestedLibAccounts.has(accountId)) return;
+  requestedLibAccounts.add(accountId);
+  invoke("telegram_load_library", { accountId }).catch(() => {});
+}
+
 function statusLabel(status: string): string {
   switch (status) {
     case "online":
@@ -273,8 +322,17 @@ function statusLabel(status: string): string {
   }
 }
 
+function isVideoUrl(url: string | null): boolean {
+  return Boolean(url && /\.(mp4|webm)(\?|$)/i.test(url));
+}
+
+function isAudioUrl(url: string | null): boolean {
+  return Boolean(url && /\.(ogg|oga|mp3|m4a)(\?|$)/i.test(url));
+}
+
 function isImageMedia(msg: ChatMessage): boolean {
   if (!msg.mediaUrl) return false;
+  if (isVideoUrl(msg.mediaUrl) || isAudioUrl(msg.mediaUrl)) return false;
   if (msg.mediaType === "Ảnh" || msg.mediaType === "Sticker") return true;
   return /\.(png|jpe?g|webp|gif)(\?|$)/i.test(msg.mediaUrl);
 }
@@ -326,13 +384,11 @@ function upsertConversationLocal(conv: Conversation) {
 function appendMessageLocal(msg: ChatMessage, replaceLocalId?: string | null) {
   const list = state.messagesByConv[msg.convId] || [];
 
-  // Remove explicitly replaced local optimistic message (e.g. Telegram 0.000001 -> server ID)
   if (replaceLocalId && String(replaceLocalId) !== String(msg.id)) {
     const rIdx = list.findIndex((m) => String(m.id) === String(replaceLocalId));
     if (rIdx !== -1) list.splice(rIdx, 1);
   }
 
-  // Also deduplicate if confirmed server self-message arrives right after a pending temp message
   if (msg.isSelf && !isTempLocalId(msg.id)) {
     const dupIdx = list.findIndex(
       (m) =>
@@ -361,7 +417,16 @@ async function loadInitialState() {
     const res = await bridgeCall<BridgeStateResponse>("get_state");
     state.accounts = res.accounts || [];
     state.conversations = res.conversations || [];
-    scheduleRender({ rail: true, convHeader: true, convList: true, chatHeader: true, chatMessages: true, composer: true });
+    state.librariesByAccount = res.libraries || {};
+    scheduleRender({
+      rail: true,
+      convHeader: true,
+      convList: true,
+      chatHeader: true,
+      chatMessages: true,
+      composer: true,
+      mediaDrawer: true,
+    });
     const webAccounts = state.accounts.filter((a) => a.mode === "webview").map((a) => a.id);
     if (webAccounts.length > 0) {
       requestAnimationFrame(() => {
@@ -390,10 +455,18 @@ async function pollRuntimeStats() {
 async function selectConversation(convId: string) {
   state.selectedConvId = convId;
   state.editingTags = false;
-  state.emojiPickerOpen = false;
+  state.mediaDrawerOpen = false;
+  state.expandedReactionMsgId = null;
   state.showScrollFab = false;
   state.loadingMessages = true;
-  scheduleRender({ convList: true, chatHeader: true, chatMessages: true, composer: true, scrollToBottom: true });
+  scheduleRender({
+    convList: true,
+    chatHeader: true,
+    chatMessages: true,
+    composer: true,
+    mediaDrawer: true,
+    scrollToBottom: true,
+  });
 
   try {
     const res = await bridgeCall<{ convId: string; messages: ChatMessage[] }>("get_messages", {
@@ -489,10 +562,10 @@ async function sendCurrentMessage() {
   const conv = state.conversations.find((c) => c.id === convId);
   if (!conv) return;
 
-  // Clear draft immediately in-place (zero textarea blink) and lock against rapid double-send
-  const hadChrome = Boolean(reply || attachment || state.emojiPickerOpen);
+  const hadChrome = Boolean(reply || attachment);
+  const hadDrawer = state.mediaDrawerOpen;
   state.sendingMessage = true;
-  state.emojiPickerOpen = false;
+  state.mediaDrawerOpen = false;
   state.draftByConv[convId] = "";
   state.replyByConv[convId] = null;
   state.attachmentByConv[convId] = null;
@@ -502,9 +575,8 @@ async function sendCurrentMessage() {
     ta.value = "";
     syncComposerControls(ta);
   }
-  if (hadChrome) {
-    scheduleRender({ composer: true });
-  }
+  if (hadChrome) scheduleRender({ composer: true });
+  if (hadDrawer) scheduleRender({ mediaDrawer: true });
 
   try {
     if (conv.platform === "telegram") {
@@ -547,6 +619,56 @@ async function sendCurrentMessage() {
   }
 }
 
+async function handleSendSticker(stickerId: string) {
+  const convId = state.selectedConvId;
+  if (!convId || !stickerId) return;
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (!conv) return;
+  if (conv.platform !== "telegram") {
+    showToast("Nhãn dán Telegram chỉ gửi trực tiếp trong hội thoại Telegram.");
+    return;
+  }
+  const reply = state.replyByConv[convId] || null;
+  state.replyByConv[convId] = null;
+  state.mediaDrawerOpen = false;
+  scheduleRender({ mediaDrawer: true, composer: Boolean(reply) });
+  try {
+    await invoke("telegram_send_sticker", {
+      accountId: conv.accountId,
+      peerId: conv.peerId,
+      stickerId,
+      replyToId: reply?.id || null,
+    });
+  } catch (err) {
+    showToast(`Gửi nhãn dán thất bại: ${String(err)}`);
+  }
+}
+
+async function handleSendGif(gifId: string) {
+  const convId = state.selectedConvId;
+  if (!convId || !gifId) return;
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (!conv) return;
+  if (conv.platform !== "telegram") {
+    showToast("GIF Telegram chỉ gửi trực tiếp trong hội thoại Telegram.");
+    return;
+  }
+  const reply = state.replyByConv[convId] || null;
+  state.replyByConv[convId] = null;
+  state.mediaDrawerOpen = false;
+  scheduleRender({ mediaDrawer: true, composer: Boolean(reply) });
+  try {
+    await invoke("telegram_send_gif", {
+      accountId: conv.accountId,
+      peerId: conv.peerId,
+      gifId,
+      replyToId: reply?.id || null,
+    });
+  } catch (err) {
+    showToast(`Gửi GIF thất bại: ${String(err)}`);
+  }
+}
+
 async function handleToggleReaction(msgId: string, cliMsgId: string, emoji: string, currentlySelf: boolean) {
   const convId = state.selectedConvId;
   if (!convId || !msgId || !emoji) return;
@@ -556,6 +678,11 @@ async function handleToggleReaction(msgId: string, cliMsgId: string, emoji: stri
   }
   const conv = state.conversations.find((c) => c.id === convId);
   if (!conv) return;
+
+  if (state.expandedReactionMsgId) {
+    state.expandedReactionMsgId = null;
+    scheduleRender({ chatMessages: true });
+  }
 
   const canon = canonicalReactionEmoji(emoji);
   try {
@@ -585,6 +712,54 @@ async function handleToggleReaction(msgId: string, cliMsgId: string, emoji: stri
   } catch (err) {
     showToast(`Thả cảm xúc thất bại: ${String(err)}`);
   }
+}
+
+function openMediaDrawer(tab: MediaDrawerTab) {
+  if (state.mediaDrawerOpen && state.mediaDrawerTab === tab) {
+    state.mediaDrawerOpen = false;
+    scheduleRender({ mediaDrawer: true, composer: true });
+    return;
+  }
+  state.mediaDrawerOpen = true;
+  state.mediaDrawerTab = tab;
+  const tgAccId = activeTelegramAccountId();
+  if (tgAccId) {
+    ensureLibraryRequested(tgAccId, false);
+    const lib = getLibraryForAccount(tgAccId);
+    if (tab === "sticker" && lib) {
+      if (state.activeStickerTab === "favorites" && lib.favoriteStickers.length === 0) {
+        if (lib.recentStickers.length > 0) {
+          state.activeStickerTab = "recent";
+        } else if (lib.stickerSets.length > 0) {
+          const firstSet = lib.stickerSets[0];
+          state.activeStickerTab = firstSet.id;
+          if (!requestedStickerSets.has(firstSet.id)) {
+            requestedStickerSets.add(firstSet.id);
+            invoke("telegram_load_sticker_set", {
+              accountId: tgAccId,
+              setId: firstSet.id,
+              accessHash: firstSet.accessHash,
+            }).catch(() => {});
+          }
+        }
+      }
+    }
+    if (tab === "gif" && (!lib || lib.savedGifs.length === 0) && state.gifSearchResults.length === 0 && !state.gifSearchLoading) {
+      triggerGifSearch(state.gifSearchQuery || "funny");
+    }
+  }
+  scheduleRender({ mediaDrawer: true, composer: true });
+}
+
+function triggerGifSearch(query: string) {
+  const tgAccId = activeTelegramAccountId();
+  if (!tgAccId) return;
+  state.gifSearchLoading = true;
+  scheduleRender({ mediaDrawer: true });
+  invoke("telegram_search_gifs", { accountId: tgAccId, query }).catch(() => {
+    state.gifSearchLoading = false;
+    scheduleRender({ mediaDrawer: true });
+  });
 }
 
 function insertEmojiIntoDraft(emoji: string) {
@@ -723,6 +898,39 @@ async function submitZaloCredentials() {
   }
 }
 
+function patchLibraryMediaUrlInPlace(accountId: string, targetKind: string, itemId: string, mediaUrl: string) {
+  const lib = state.librariesByAccount[accountId];
+  if (lib) {
+    if (targetKind === "gif") {
+      for (const g of lib.savedGifs || []) if (g.id === itemId) g.mediaUrl = mediaUrl;
+    } else if (targetKind === "sticker") {
+      for (const st of lib.favoriteStickers || []) if (st.id === itemId) st.mediaUrl = mediaUrl;
+      for (const st of lib.recentStickers || []) if (st.id === itemId) st.mediaUrl = mediaUrl;
+      for (const list of Object.values(lib.stickersBySet || {})) {
+        for (const st of list) if (st.id === itemId) st.mediaUrl = mediaUrl;
+      }
+    } else if (targetKind === "set") {
+      for (const s of lib.stickerSets || []) if (s.id === itemId) s.thumbUrl = mediaUrl;
+    }
+  }
+  if (targetKind === "gif") {
+    for (const g of state.gifSearchResults) if (g.id === itemId) g.mediaUrl = mediaUrl;
+  }
+
+  // Patch ONLY the single matching slot in the open drawer so playing GIFs/videos never restart!
+  if (!state.mediaDrawerOpen) return;
+  const slots = document.querySelectorAll<HTMLElement>(`[data-lib-slot="${CSS.escape(`${targetKind}:${itemId}`)}"]`);
+  slots.forEach((slot) => {
+    if (targetKind === "gif" || isVideoUrl(mediaUrl)) {
+      slot.innerHTML = `<video src="${escapeHtml(mediaUrl)}" autoplay loop muted playsinline></video>`;
+    } else if (targetKind === "set") {
+      slot.innerHTML = `<img class="pack-tab-img" src="${escapeHtml(mediaUrl)}" alt="" />`;
+    } else {
+      slot.innerHTML = `<img src="${escapeHtml(mediaUrl)}" alt="" decoding="async" />`;
+    }
+  });
+}
+
 function handleBridgePush(push: BridgePushEvent) {
   switch (push.event) {
     case "auth_flow": {
@@ -759,7 +967,6 @@ function handleBridgePush(push: BridgePushEvent) {
           ? state.conversations.find((c) => c.id === state.selectedConvId)
           : null;
         const affectsActive = Boolean(activeConv && activeConv.accountId === acc.id);
-        // Never touch chatMessages on account metadata updates!
         scheduleRender({
           rail: true,
           chatHeader: affectsActive,
@@ -772,6 +979,7 @@ function handleBridgePush(push: BridgePushEvent) {
       const p = push.payload as { accountId: string; accounts: PublicAccount[]; conversations: Conversation[] };
       state.accounts = p.accounts || [];
       state.conversations = p.conversations || [];
+      delete state.librariesByAccount[p.accountId];
       if (state.selectedAccountId === p.accountId) state.selectedAccountId = null;
       invoke("close_account_webview", { accountId: p.accountId }).catch(() => {});
       let chatCleared = false;
@@ -786,6 +994,7 @@ function handleBridgePush(push: BridgePushEvent) {
         chatHeader: chatCleared,
         chatMessages: chatCleared,
         composer: chatCleared,
+        mediaDrawer: chatCleared,
       });
       break;
     }
@@ -804,7 +1013,6 @@ function handleBridgePush(push: BridgePushEvent) {
             }).catch(() => {});
           }
         }
-        // Only refresh rail, conv column, and chat header — never disturb chatMessages or composer!
         scheduleRender({ rail: true, convHeader: true, convList: true, chatHeader: true });
       }
       break;
@@ -817,6 +1025,46 @@ function handleBridgePush(push: BridgePushEvent) {
         if (state.selectedConvId === p.convId) {
           state.loadingMessages = false;
           scheduleRender({ chatMessages: true, scrollToBottom: hadNone });
+        }
+      }
+      break;
+    }
+    case "library_updated": {
+      const p = push.payload as { accountId: string; library: TelegramLibraryState };
+      if (p?.accountId && p.library) {
+        state.librariesByAccount[p.accountId] = p.library;
+        if (
+          state.activeStickerTab === "favorites" &&
+          p.library.favoriteStickers.length === 0 &&
+          p.library.recentStickers.length > 0
+        ) {
+          state.activeStickerTab = "recent";
+        }
+        if (state.mediaDrawerOpen) {
+          scheduleRender({ mediaDrawer: true });
+        }
+      }
+      break;
+    }
+    case "library_media_ready": {
+      const p = push.payload as { accountId: string; targetKind: string; itemId: string; mediaUrl: string };
+      if (p?.accountId && p.targetKind && p.itemId && p.mediaUrl) {
+        patchLibraryMediaUrlInPlace(p.accountId, p.targetKind, p.itemId, p.mediaUrl);
+      }
+      break;
+    }
+    case "gif_search_results": {
+      const p = push.payload as { accountId: string; query: string; gifs: TelegramGifItem[] };
+      if (p) {
+        const lib = state.librariesByAccount[p.accountId];
+        const cache = lib?.mediaUrlByKey || {};
+        state.gifSearchResults = (p.gifs || []).map((g) => ({
+          ...g,
+          mediaUrl: g.mediaUrl || cache[`gif:${g.id}`] || "",
+        }));
+        state.gifSearchLoading = false;
+        if (state.mediaDrawerOpen && state.mediaDrawerTab === "gif") {
+          scheduleRender({ mediaDrawer: true });
         }
       }
       break;
@@ -884,7 +1132,6 @@ function handleBridgePush(push: BridgePushEvent) {
         upsertConversationLocal(p.conversation);
       }
       const isActiveConv = Boolean(p.message && state.selectedConvId === p.message.convId);
-      // Background conversation messages ONLY update rail & convList — zero chat pane or composer jitter!
       scheduleRender({
         rail: true,
         convList: true,
@@ -1090,6 +1337,7 @@ function renderConversationListHtml(list: Conversation[]): string {
             <div class="conv-top-row">
               <span class="conv-title-wrap">
                 <span class="conv-title">${escapeHtml(c.title)}</span>
+                ${c.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
                 ${c.isMuted ? `<span class="conv-muted-icon" title="Đã tắt thông báo">${ICONS.muted}</span>` : ""}
               </span>
               <span class="conv-time">${escapeHtml(formatShortTime(c.lastMessageAt))}</span>
@@ -1120,33 +1368,16 @@ function renderMessageTicks(status: string): string {
   return `<span class="tick" title="Đang gửi">${ICONS.check}</span>`;
 }
 
-function renderEmojiPopover(): string {
-  if (!state.emojiPickerOpen) return "";
-  const activeCat = EMOJI_CATEGORIES.find((c) => c.id === state.emojiCategory) || EMOJI_CATEGORIES[0];
-  return `
-    <div class="emoji-popover" id="emoji-popover">
-      <div class="emoji-tabs">
-        ${EMOJI_CATEGORIES.map(
-          (cat) => `
-            <button
-              class="emoji-tab ${cat.id === activeCat.id ? "active" : ""}"
-              title="${escapeHtml(cat.label)}"
-              data-action="select-emoji-cat"
-              data-cat="${escapeHtml(cat.id)}"
-            >${cat.icon}</button>
-          `
-        ).join("")}
-      </div>
-      <div class="emoji-cat-title">${escapeHtml(activeCat.label)}</div>
-      <div class="emoji-grid">
-        ${activeCat.items
-          .map(
-            (em) => `<button class="emoji-cell" data-action="insert-emoji" data-emoji="${escapeHtml(em)}">${em}</button>`
-          )
-          .join("")}
-      </div>
-    </div>
-  `;
+function getAllReactionsForConv(conv: Conversation): string[] {
+  if (conv.platform === "telegram") {
+    const lib = getLibraryForAccount(conv.accountId);
+    if (lib && lib.availableReactions.length > 0) {
+      const free = lib.availableReactions.filter((r) => !r.isPremium).map((r) => r.emoji);
+      if (free.length > 0) return free;
+    }
+    return FALLBACK_TELEGRAM_REACTIONS;
+  }
+  return ["❤", "👍", "🤣", "😮", "😢", "😠", "🔥", "😘", "👌", "🥰"];
 }
 
 function renderChatHeaderHtml(conv: Conversation | undefined): string {
@@ -1171,7 +1402,9 @@ function renderChatHeaderHtml(conv: Conversation | undefined): string {
     ? `<span class="online-text">${typing.senderName ? `${escapeHtml(typing.senderName)} đang nhập...` : "Đang nhập..."}</span>`
     : conv.isOnline
       ? `<span class="online-text">Đang hoạt động</span>`
-      : `<span>${conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân"}</span>`;
+      : conv.membersCount && conv.membersCount > 0
+        ? `<span>${formatMembers(conv.membersCount)} ${conv.threadType === "channel" ? "người đăng ký" : "thành viên"}</span>`
+        : `<span>${conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân"}</span>`;
 
   return `
     <div class="chat-header-left">
@@ -1179,6 +1412,7 @@ function renderChatHeaderHtml(conv: Conversation | undefined): string {
       <div style="min-width:0">
         <div class="chat-header-title-row">
           <span class="chat-header-title">${escapeHtml(conv.title)}</span>
+          ${conv.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
           ${conv.isMuted ? `<span class="conv-muted-icon" title="Đã tắt thông báo">${ICONS.muted}</span>` : ""}
         </div>
         <div class="chat-header-sub">
@@ -1203,7 +1437,7 @@ function renderMessagesHtml(conv: Conversation | undefined): string {
         <div class="empty-card">
           <div class="empty-title">Quản lý chat hợp nhất Zalo &amp; Telegram</div>
           <div class="empty-desc">
-            Chọn một cuộc trò chuyện ở cột bên trái để bắt đầu nhắn tin, gửi ảnh, thả cảm xúc và trả lời trực tiếp trên cả Zalo lẫn Telegram.
+            Chọn một cuộc trò chuyện ở cột bên trái để bắt đầu nhắn tin, gửi ảnh, nhãn dán, GIF động, thả cảm xúc và trả lời trực tiếp trên cả Zalo lẫn Telegram.
           </div>
           <div class="empty-actions">
             <button class="btn-primary accent-zalo" data-action="open-add" data-platform="zalo">${ICONS.plus}<span>Thêm Zalo (QR)</span></button>
@@ -1216,6 +1450,7 @@ function renderMessagesHtml(conv: Conversation | undefined): string {
 
   const msgs = state.messagesByConv[conv.id] || [];
   const isGroupLike = conv.threadType !== "user";
+  const allReactions = getAllReactionsForConv(conv);
 
   if (state.loadingMessages && msgs.length === 0) {
     return `<div class="empty-pane"><div class="empty-desc">Đang tải lịch sử tin nhắn...</div></div>`;
@@ -1280,20 +1515,37 @@ function renderMessagesHtml(conv: Conversation | undefined): string {
           ? `<div class="msg-quote" data-action="jump-msg" data-msg-id="${escapeHtml(m.replyTo.id)}"><span class="msg-quote-sender">${escapeHtml(m.replyTo.senderName || "Tin nhắn trước")}</span><span class="msg-quote-text">${escapeHtml(m.replyTo.text || "Xem tin nhắn gốc")}</span></div>`
           : "";
 
-      const isSticker = m.mediaType === "Sticker" && Boolean(m.mediaUrl);
-      const isPhoto = !isSticker && isImageMedia(m);
+      const url = m.mediaUrl || "";
+      const isSticker = m.mediaType === "Sticker" && Boolean(url);
+      const isGif = m.mediaType === "GIF" && isVideoUrl(url);
+      const isVideoClip = m.mediaType === "Video" && isVideoUrl(url);
+      const isAudio = isAudioUrl(url);
+      const isPhoto = !isSticker && !isGif && !isVideoClip && !isAudio && isImageMedia(m);
 
       let mediaHtml = "";
-      if (isSticker && m.mediaUrl) {
-        mediaHtml = `<img class="msg-sticker-img" src="${escapeHtml(m.mediaUrl)}" alt="Sticker" decoding="async" data-action="open-lightbox" data-url="${escapeHtml(m.mediaUrl)}" />`;
-      } else if (isPhoto && m.mediaUrl) {
-        mediaHtml = `<div class="msg-photo-wrap"><img class="msg-photo" src="${escapeHtml(m.mediaUrl)}" alt="Ảnh" decoding="async" data-action="open-lightbox" data-url="${escapeHtml(m.mediaUrl)}" onerror="this.parentElement.remove()" /></div>`;
-      } else if (m.mediaUrl) {
-        mediaHtml = `<a class="msg-file-chip" data-action="open-url" data-url="${escapeHtml(m.mediaUrl)}">${ICONS.file}<span>Mở ${escapeHtml(m.mediaType || "đính kèm")}</span></a>`;
+      if (isSticker) {
+        if (isVideoUrl(url)) {
+          mediaHtml = `<video class="msg-sticker-video" src="${escapeHtml(url)}" autoplay loop muted playsinline></video>`;
+        } else {
+          mediaHtml = `<img class="msg-sticker-img" src="${escapeHtml(url)}" alt="Sticker" decoding="async" data-action="open-lightbox" data-url="${escapeHtml(url)}" />`;
+        }
+      } else if (isGif) {
+        mediaHtml = `<div class="msg-gif-wrap"><video class="msg-gif" src="${escapeHtml(url)}" autoplay loop muted playsinline></video><span class="gif-badge">GIF</span></div>`;
+      } else if (isVideoClip) {
+        mediaHtml = `<div class="msg-gif-wrap"><video class="msg-video" src="${escapeHtml(url)}" controls preload="metadata"></video></div>`;
+      } else if (isAudio) {
+        mediaHtml = `<div class="msg-audio-wrap">${ICONS.mic}<audio class="msg-audio" src="${escapeHtml(url)}" controls preload="metadata"></audio></div>`;
+      } else if (isPhoto) {
+        mediaHtml = `<div class="msg-photo-wrap"><img class="msg-photo" src="${escapeHtml(url)}" alt="Ảnh" decoding="async" data-action="open-lightbox" data-url="${escapeHtml(url)}" onerror="this.parentElement.remove()" /></div>`;
+      } else if (url) {
+        mediaHtml = `<a class="msg-file-chip" data-action="open-url" data-url="${escapeHtml(url)}">${ICONS.file}<span>Mở ${escapeHtml(m.mediaType || "đính kèm")}</span></a>`;
       }
 
       const hidePlaceholderText =
         (isPhoto && m.text === "[Ảnh]") ||
+        (isGif && m.text === "[GIF]") ||
+        (isVideoClip && m.text === "[Video]") ||
+        (isAudio && (m.text === "[Tin nhắn thoại]" || m.text === "[Âm thanh]")) ||
         (isSticker && (m.text === "[Sticker]" || m.text.endsWith("[Sticker]")));
       const bodyText = hidePlaceholderText ? "" : m.text || (m.mediaType && !mediaHtml ? `[${m.mediaType}]` : "");
 
@@ -1309,14 +1561,234 @@ function renderMessagesHtml(conv: Conversation | undefined): string {
           : "";
 
       const selfEmojis = new Set(reactions.filter((r) => r.isSelf).map((r) => canonicalReactionEmoji(r.emoji)));
+      const moreOpen = state.expandedReactionMsgId === m.id;
+      const morePopover = moreOpen
+        ? `<div class="reaction-more-popover" id="reaction-more-popover">${allReactions
+            .map((em) => {
+              const canon = canonicalReactionEmoji(em);
+              const active = selfEmojis.has(canon);
+              return `<button class="reaction-more-cell ${active ? "self" : ""}" data-action="toggle-reaction" data-msg-id="${escapeHtml(m.id)}" data-cli-msg-id="${escapeHtml(m.cliMsgId || "")}" data-emoji="${escapeHtml(canon)}" data-is-self="${active ? "1" : "0"}">${displayReactionEmoji(em)}</button>`;
+            })
+            .join("")}</div>`
+        : "";
+
       const hoverBar = `<div class="msg-hover-bar">${QUICK_REACTIONS.map((em) => {
         const canon = canonicalReactionEmoji(em);
         return `<button class="hover-react-btn" title="Thả ${em}" data-action="toggle-reaction" data-msg-id="${escapeHtml(m.id)}" data-cli-msg-id="${escapeHtml(m.cliMsgId || "")}" data-emoji="${escapeHtml(canon)}" data-is-self="${selfEmojis.has(canon) ? "1" : "0"}">${em}</button>`;
-      }).join("")}<span class="hover-bar-sep"></span><button class="hover-act-btn" title="Trả lời" data-action="start-reply" data-msg-id="${escapeHtml(m.id)}" data-sender="${escapeHtml(m.isSelf ? "Bạn" : m.senderName || conv.title)}" data-text="${escapeHtml((m.text || (m.mediaType ? `[${m.mediaType}]` : "")).slice(0, 120))}">${ICONS.reply}</button><button class="hover-act-btn" title="Sao chép" data-action="copy-msg" data-text="${escapeHtml(m.text || "")}">${ICONS.copy}</button></div>`;
+      }).join("")}<button class="hover-act-btn" title="Tất cả cảm xúc" data-action="toggle-more-reactions" data-msg-id="${escapeHtml(m.id)}">${ICONS.plus}</button><span class="hover-bar-sep"></span><button class="hover-act-btn" title="Trả lời" data-action="start-reply" data-msg-id="${escapeHtml(m.id)}" data-sender="${escapeHtml(m.isSelf ? "Bạn" : m.senderName || conv.title)}" data-text="${escapeHtml((m.text || (m.mediaType ? `[${m.mediaType}]` : "")).slice(0, 120))}">${ICONS.reply}</button><button class="hover-act-btn" title="Sao chép" data-action="copy-msg" data-text="${escapeHtml(m.text || "")}">${ICONS.copy}</button></div>`;
 
-      return `${divider}<div id="msg-row-${escapeHtml(m.id)}" class="msg-group-row ${m.isSelf ? "outgoing" : "incoming"} ${conv.platform} ${isGroupStart ? "group-start" : ""} ${isGroupEnd ? "group-end" : ""}">${avatarSlot}<div class="msg-bubble-col">${hoverBar}<div class="msg-bubble ${isSticker ? "is-sticker" : ""}">${showSenderName ? `<div class="msg-sender-name" style="color:${senderPal.text}">${escapeHtml(m.senderName)}</div>` : ""}${quoteHtml}${mediaHtml}${bodyText ? `<span class="msg-text-body">${linkifyMessageText(bodyText)}</span>` : ""}<span class="msg-inline-meta"><span>${timeStr}</span>${m.isSelf ? renderMessageTicks(m.status) : ""}</span>${reactionsHtml}</div></div></div>`;
+      return `${divider}<div id="msg-row-${escapeHtml(m.id)}" class="msg-group-row ${m.isSelf ? "outgoing" : "incoming"} ${conv.platform} ${isGroupStart ? "group-start" : ""} ${isGroupEnd ? "group-end" : ""}" style="${moreOpen ? "z-index:35;" : ""}">${avatarSlot}<div class="msg-bubble-col">${morePopover}${hoverBar}<div class="msg-bubble ${isSticker ? "is-sticker" : ""}">${showSenderName ? `<div class="msg-sender-name" style="color:${senderPal.text}">${escapeHtml(m.senderName)}</div>` : ""}${quoteHtml}${mediaHtml}${bodyText ? `<span class="msg-text-body">${linkifyMessageText(bodyText)}</span>` : ""}<span class="msg-inline-meta"><span>${timeStr}</span>${m.isSelf ? renderMessageTicks(m.status) : ""}</span>${reactionsHtml}</div></div></div>`;
     })
     .join("");
+}
+
+function renderStickerTileInner(st: TelegramStickerItem): string {
+  if (st.mediaUrl) {
+    if (isVideoUrl(st.mediaUrl)) {
+      return `<video src="${escapeHtml(st.mediaUrl)}" autoplay loop muted playsinline></video>`;
+    }
+    return `<img src="${escapeHtml(st.mediaUrl)}" alt="${escapeHtml(st.emoji)}" decoding="async" />`;
+  }
+  if (st.thumbDataUri) {
+    return `<img src="${escapeHtml(st.thumbDataUri)}" alt="${escapeHtml(st.emoji)}" style="opacity:0.45;" />`;
+  }
+  return `<span class="sticker-placeholder">${escapeHtml(st.emoji || "✨")}</span>`;
+}
+
+function renderGifTileInner(g: TelegramGifItem): string {
+  if (g.mediaUrl) {
+    return `<video src="${escapeHtml(g.mediaUrl)}" autoplay loop muted playsinline></video>`;
+  }
+  if (g.thumbDataUri) {
+    return `<img src="${escapeHtml(g.thumbDataUri)}" alt="GIF" />`;
+  }
+  return `<div style="width:100%;height:100%;display:grid;place-items:center;color:var(--ink-tertiary);font-size:11px;">Đang tải GIF...</div>`;
+}
+
+function renderMediaDrawerHtml(): string {
+  if (!state.mediaDrawerOpen) return "";
+  const conv = state.selectedConvId
+    ? state.conversations.find((c) => c.id === state.selectedConvId)
+    : undefined;
+  if (!conv) return "";
+
+  const tgAccId = activeTelegramAccountId();
+  const lib = getLibraryForAccount(tgAccId);
+  const tab = state.mediaDrawerTab;
+
+  let subBar = "";
+  let bodyContent = "";
+
+  if (tab === "emoji") {
+    const activeCat = EMOJI_CATEGORIES.find((c) => c.id === state.emojiCategory) || EMOJI_CATEGORIES[0];
+    subBar = `
+      <div class="emoji-tabs">
+        ${EMOJI_CATEGORIES.map(
+          (cat) => `
+            <button
+              class="emoji-tab ${cat.id === activeCat.id ? "active" : ""}"
+              title="${escapeHtml(cat.label)}"
+              data-action="select-emoji-cat"
+              data-cat="${escapeHtml(cat.id)}"
+            >${cat.icon}</button>
+          `
+        ).join("")}
+      </div>
+    `;
+    bodyContent = `
+      <div class="emoji-cat-title"><span>${escapeHtml(activeCat.label)}</span></div>
+      <div class="emoji-grid">
+        ${activeCat.items
+          .map(
+            (em) => `<button class="emoji-cell" data-action="insert-emoji" data-emoji="${escapeHtml(em)}">${em}</button>`
+          )
+          .join("")}
+      </div>
+    `;
+  } else if (tab === "sticker") {
+    const sets = lib?.stickerSets || [];
+    const activeTab = state.activeStickerTab;
+
+    subBar = `
+      <div class="emoji-tabs">
+        <button class="emoji-tab ${activeTab === "favorites" ? "active" : ""}" title="Yêu thích" data-action="select-sticker-tab" data-tab="favorites">${ICONS.star}</button>
+        <button class="emoji-tab ${activeTab === "recent" ? "active" : ""}" title="Gần đây" data-action="select-sticker-tab" data-tab="recent">${ICONS.clock}</button>
+        ${sets
+          .map(
+            (s) => `
+              <button
+                class="emoji-tab ${activeTab === s.id ? "active" : ""}"
+                title="${escapeHtml(s.title)} (${s.count})"
+                data-action="select-sticker-tab"
+                data-tab="${escapeHtml(s.id)}"
+                data-access-hash="${escapeHtml(s.accessHash)}"
+                data-lib-slot="set:${escapeHtml(s.id)}"
+              >
+                ${
+                  s.thumbUrl
+                    ? `<img class="pack-tab-img" src="${escapeHtml(s.thumbUrl)}" alt="" />`
+                    : s.thumbDataUri
+                      ? `<img class="pack-tab-img" src="${escapeHtml(s.thumbDataUri)}" alt="" style="opacity:0.75;" />`
+                      : `<span style="font-size:11px;font-weight:700;">${escapeHtml(initials(s.title))}</span>`
+                }
+              </button>
+            `
+          )
+          .join("")}
+      </div>
+    `;
+
+    let title = "Nhãn dán yêu thích";
+    let items: TelegramStickerItem[] = [];
+    if (activeTab === "favorites") {
+      title = `Yêu thích (${lib?.favoriteStickers?.length || 0})`;
+      items = lib?.favoriteStickers || [];
+    } else if (activeTab === "recent") {
+      title = `Dùng gần đây (${lib?.recentStickers?.length || 0})`;
+      items = lib?.recentStickers || [];
+    } else {
+      const meta = sets.find((s) => s.id === activeTab);
+      title = meta ? `${meta.title} (${meta.count})` : "Bộ nhãn dán";
+      items = lib?.stickersBySet?.[activeTab] || [];
+    }
+
+    if (!tgAccId) {
+      bodyContent = `<div class="drawer-empty">Kết nối tài khoản Telegram để đồng bộ toàn bộ bộ nhãn dán.</div>`;
+    } else if (items.length === 0) {
+      bodyContent = `<div class="drawer-empty">${
+        lib
+          ? activeTab === "favorites" || activeTab === "recent"
+            ? "Chưa có nhãn dán ở mục này. Chọn một bộ nhãn dán ở thanh phía trên."
+            : "Đang tải nhãn dán từ máy chủ Telegram..."
+          : "Đang đồng bộ thư viện nhãn dán Telegram..."
+      }</div>`;
+    } else {
+      bodyContent = `
+        <div class="emoji-cat-title"><span>${escapeHtml(title)}</span></div>
+        <div class="sticker-grid">
+          ${items
+            .map(
+              (st) => `
+                <button
+                  class="sticker-tile"
+                  title="${escapeHtml(st.emoji || "Gửi nhãn dán")}"
+                  data-action="send-sticker"
+                  data-sticker-id="${escapeHtml(st.id)}"
+                  data-lib-slot="sticker:${escapeHtml(st.id)}"
+                >${renderStickerTileInner(st)}</button>
+              `
+            )
+            .join("")}
+        </div>
+      `;
+    }
+  } else {
+    // GIF tab
+    subBar = `
+      <div class="media-drawer-search">
+        <input
+          id="gif-search-input"
+          class="media-search-input"
+          type="text"
+          placeholder="Tìm GIF trực tiếp trên Telegram (@gif)..."
+          value="${escapeHtml(state.gifSearchQuery)}"
+        />
+      </div>
+    `;
+
+    const hasQuery = Boolean(state.gifSearchQuery.trim());
+    const gifs = hasQuery ? state.gifSearchResults : (lib?.savedGifs?.length ? lib.savedGifs : state.gifSearchResults);
+    const label = hasQuery
+      ? `Kết quả tìm kiếm "${state.gifSearchQuery.trim()}" (${gifs.length})`
+      : lib?.savedGifs?.length
+        ? `GIF đã lưu của bạn (${lib.savedGifs.length})`
+        : `GIF thịnh hành (${gifs.length})`;
+
+    if (!tgAccId) {
+      bodyContent = `<div class="drawer-empty">Kết nối tài khoản Telegram để dùng thư viện GIF.</div>`;
+    } else if (state.gifSearchLoading && gifs.length === 0) {
+      bodyContent = `<div class="drawer-empty">Đang tìm GIF từ máy chủ Telegram...</div>`;
+    } else if (gifs.length === 0) {
+      bodyContent = `<div class="drawer-empty">Chưa có GIF nào. Nhập từ khóa phía trên để tìm GIF trên Telegram.</div>`;
+    } else {
+      bodyContent = `
+        <div class="emoji-cat-title"><span>${escapeHtml(label)}</span></div>
+        <div class="gif-grid">
+          ${gifs
+            .map(
+              (g) => `
+                <button class="gif-tile" title="Bấm để gửi GIF" data-action="send-gif" data-gif-id="${escapeHtml(g.id)}">
+                  <div style="width:100%;height:100%;" data-lib-slot="gif:${escapeHtml(g.id)}">${renderGifTileInner(g)}</div>
+                  <span class="gif-badge">GIF</span>
+                </button>
+              `
+            )
+            .join("")}
+        </div>
+      `;
+    }
+  }
+
+  return `
+    <div class="media-drawer" id="media-drawer">
+      <div class="media-drawer-top">
+        <div class="media-mode-tabs">
+          <button class="media-mode-tab ${tab === "emoji" ? "active" : ""}" data-action="switch-drawer-tab" data-tab="emoji">${ICONS.smile}<span>Emoji</span></button>
+          <button class="media-mode-tab ${tab === "sticker" ? "active" : ""}" data-action="switch-drawer-tab" data-tab="sticker">${ICONS.sticker}<span>Sticker</span></button>
+          <button class="media-mode-tab ${tab === "gif" ? "active" : ""}" data-action="switch-drawer-tab" data-tab="gif">${ICONS.gif}<span>GIF</span></button>
+        </div>
+        ${
+          tgAccId && tab !== "emoji"
+            ? `<button class="icon-btn" title="Đồng bộ lại thư viện Telegram" data-action="reload-library">${ICONS.refresh}</button>`
+            : ""
+        }
+      </div>
+      ${subBar}
+      <div class="media-drawer-body">
+        ${bodyContent}
+      </div>
+    </div>
+  `;
 }
 
 function renderComposerHtml(conv: Conversation | undefined): string {
@@ -1337,7 +1809,6 @@ function renderComposerHtml(conv: Conversation | undefined): string {
   }
 
   return `
-    ${renderEmojiPopover()}
     ${
       isOffline && acc
         ? `
@@ -1397,11 +1868,28 @@ function renderComposerHtml(conv: Conversation | undefined): string {
         ${state.sendingMessage ? "disabled" : ""}
       >${escapeHtml(draft)}</textarea>
       <button
-        class="composer-tool-btn ${state.emojiPickerOpen ? "active" : ""}"
-        title="Biểu tượng cảm xúc"
-        data-action="toggle-emoji"
+        class="composer-tool-btn ${state.mediaDrawerOpen && state.mediaDrawerTab === "emoji" ? "active" : ""}"
+        title="Biểu tượng cảm xúc (Emoji)"
+        data-action="open-drawer"
+        data-tab="emoji"
       >
         ${ICONS.smile}
+      </button>
+      <button
+        class="composer-tool-btn ${state.mediaDrawerOpen && state.mediaDrawerTab === "sticker" ? "active" : ""}"
+        title="Kho nhãn dán Telegram (Sticker)"
+        data-action="open-drawer"
+        data-tab="sticker"
+      >
+        ${ICONS.sticker}
+      </button>
+      <button
+        class="composer-tool-btn ${state.mediaDrawerOpen && state.mediaDrawerTab === "gif" ? "active" : ""}"
+        title="Kho GIF Telegram"
+        data-action="open-drawer"
+        data-tab="gif"
+      >
+        ${ICONS.gif}
       </button>
       <button
         class="btn-send-circle ${conv.platform}"
@@ -1492,7 +1980,7 @@ function renderModalHtml(): string {
           `
       }
       <div class="notice-box">
-        Mở Telegram trên điện thoại (Cài đặt &gt; Thiết bị &gt; Liên kết thiết bị) để quét mã QR. Toàn bộ hội thoại, ảnh đại diện, cảm xúc và tin nhắn realtime sẽ tự đồng bộ vào giao diện chung.
+        Mở Telegram trên điện thoại (Cài đặt &gt; Thiết bị &gt; Liên kết thiết bị) để quét mã QR. Toàn bộ hội thoại, ảnh đại diện, thư viện nhãn dán/GIF, cảm xúc và tin nhắn realtime sẽ tự đồng bộ vào giao diện chung.
       </div>
     `;
   }
@@ -1594,7 +2082,10 @@ function mountAppShell() {
           <div class="messages-scroll" id="messages-scroll"></div>
           <button id="scroll-bottom-fab" class="scroll-bottom-fab" title="Xuống tin mới nhất" data-action="scroll-bottom">${ICONS.arrowDown}</button>
         </div>
-        <footer class="composer-wrap" id="region-composer" style="display:none;"></footer>
+        <footer class="composer-wrap" id="region-composer-wrap" style="display:none;">
+          <div id="region-media-drawer"></div>
+          <div id="region-composer" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </footer>
       </main>
     </div>
     <div id="region-modal"></div>
@@ -1602,7 +2093,6 @@ function mountAppShell() {
     <div id="region-toast"></div>
   `;
 
-  // Attach scroll listener ONCE to the permanent #messages-scroll container
   const scroller = document.getElementById("messages-scroll");
   if (scroller) {
     scroller.addEventListener("scroll", () => {
@@ -1699,11 +2189,15 @@ function flushRender(flags: RenderFlags) {
     scrollMessagesToBottom(false);
   }
 
+  const wrapEl = document.getElementById("region-composer-wrap");
+  if (wrapEl) {
+    wrapEl.style.display = activeConv ? "flex" : "none";
+  }
+
   if (flags.composer) {
     const compEl = document.getElementById("region-composer");
     if (compEl) {
       if (activeConv) {
-        compEl.style.display = "flex";
         const activeId = document.activeElement?.id || "";
         const selStart =
           activeId === "composer-input"
@@ -1724,9 +2218,30 @@ function flushRender(flags: RenderFlags) {
           }
         }
       } else {
-        compEl.style.display = "none";
         lastRegionHtml["composer"] = "";
         compEl.innerHTML = "";
+      }
+    }
+  }
+
+  if (flags.mediaDrawer) {
+    const drawerEl = document.getElementById("region-media-drawer");
+    if (drawerEl) {
+      const activeId = document.activeElement?.id || "";
+      const selStart =
+        activeId === "gif-search-input"
+          ? (document.activeElement as HTMLInputElement).selectionStart
+          : null;
+      if (setRegionHtml("mediaDrawer", drawerEl, renderMediaDrawerHtml()) && activeId === "gif-search-input") {
+        const restored = document.getElementById("gif-search-input") as HTMLInputElement | null;
+        if (restored) {
+          restored.focus();
+          if (selStart !== null) {
+            try {
+              restored.setSelectionRange(selStart, selStart);
+            } catch {}
+          }
+        }
       }
     }
   }
@@ -1769,12 +2284,21 @@ function bindEvents() {
     const target = rawTarget?.closest<HTMLElement>("[data-action]");
 
     if (
-      state.emojiPickerOpen &&
-      !rawTarget?.closest("#emoji-popover") &&
-      !rawTarget?.closest('[data-action="toggle-emoji"]')
+      state.mediaDrawerOpen &&
+      !rawTarget?.closest("#media-drawer") &&
+      !rawTarget?.closest('[data-action="open-drawer"]')
     ) {
-      state.emojiPickerOpen = false;
-      scheduleRender({ composer: true });
+      state.mediaDrawerOpen = false;
+      scheduleRender({ mediaDrawer: true, composer: true });
+    }
+
+    if (
+      state.expandedReactionMsgId &&
+      !rawTarget?.closest("#reaction-more-popover") &&
+      !rawTarget?.closest('[data-action="toggle-more-reactions"]')
+    ) {
+      state.expandedReactionMsgId = null;
+      scheduleRender({ chatMessages: true });
     }
 
     if (!target) {
@@ -1891,6 +2415,15 @@ function bindEvents() {
         await handleToggleReaction(msgId, cliMsgId, emoji, isSelf);
         break;
       }
+      case "toggle-more-reactions": {
+        ev.stopPropagation();
+        const msgId = target.dataset.msgId || "";
+        state.expandedReactionMsgId = state.expandedReactionMsgId === msgId ? null : msgId;
+        const tgAccId = activeTelegramAccountId();
+        if (tgAccId) ensureLibraryRequested(tgAccId, false);
+        scheduleRender({ chatMessages: true });
+        break;
+      }
       case "start-reply": {
         if (!state.selectedConvId) break;
         state.replyByConv[state.selectedConvId] = {
@@ -1930,19 +2463,71 @@ function bindEvents() {
         }
         break;
       }
-      case "toggle-emoji": {
-        state.emojiPickerOpen = !state.emojiPickerOpen;
-        scheduleRender({ composer: true });
+      case "open-drawer": {
+        const tab = (target.dataset.tab as MediaDrawerTab) || "emoji";
+        openMediaDrawer(tab);
+        break;
+      }
+      case "switch-drawer-tab": {
+        const tab = (target.dataset.tab as MediaDrawerTab) || "emoji";
+        state.mediaDrawerTab = tab;
+        const tgAccId = activeTelegramAccountId();
+        if (tgAccId && tab !== "emoji") ensureLibraryRequested(tgAccId, false);
+        if (tab === "gif") {
+          const lib = getLibraryForAccount(tgAccId);
+          if ((!lib || lib.savedGifs.length === 0) && state.gifSearchResults.length === 0) {
+            triggerGifSearch(state.gifSearchQuery || "funny");
+          }
+        }
+        scheduleRender({ mediaDrawer: true, composer: true });
+        break;
+      }
+      case "reload-library": {
+        const tgAccId = activeTelegramAccountId();
+        if (tgAccId) {
+          ensureLibraryRequested(tgAccId, true);
+          showToast("Đang đồng bộ lại thư viện Sticker, GIF & Cảm xúc từ Telegram...");
+        }
         break;
       }
       case "select-emoji-cat": {
         state.emojiCategory = target.dataset.cat || EMOJI_CATEGORIES[0].id;
-        scheduleRender({ composer: true });
+        scheduleRender({ mediaDrawer: true });
+        break;
+      }
+      case "select-sticker-tab": {
+        const tab = target.dataset.tab || "favorites";
+        const accessHash = target.dataset.accessHash || "";
+        state.activeStickerTab = tab;
+        const tgAccId = activeTelegramAccountId();
+        if (tgAccId && tab !== "favorites" && tab !== "recent") {
+          const lib = getLibraryForAccount(tgAccId);
+          const alreadyLoaded = Boolean(lib?.stickersBySet?.[tab]?.length);
+          if (!alreadyLoaded || !requestedStickerSets.has(tab)) {
+            requestedStickerSets.add(tab);
+            invoke("telegram_load_sticker_set", {
+              accountId: tgAccId,
+              setId: tab,
+              accessHash,
+            }).catch(() => {});
+          }
+        }
+        scheduleRender({ mediaDrawer: true });
         break;
       }
       case "insert-emoji": {
         const em = target.dataset.emoji || "";
         if (em) insertEmojiIntoDraft(em);
+        break;
+      }
+      case "send-sticker": {
+        const sid = target.dataset.stickerId || "";
+        if (sid) await handleSendSticker(sid);
+        break;
+      }
+      case "send-gif": {
+        const gid = target.dataset.gifId || "";
+        if (gid) await handleSendGif(gid);
         break;
       }
       case "pick-file": {
@@ -2051,8 +2636,19 @@ function bindEvents() {
     switch (el.id) {
       case "search-input":
         state.searchQuery = el.value;
-        // #search-input is permanent and never destroyed — only update #conv-list!
         scheduleRender({ convList: true });
+        break;
+      case "gif-search-input":
+        state.gifSearchQuery = el.value;
+        if (gifSearchTimer) window.clearTimeout(gifSearchTimer);
+        gifSearchTimer = window.setTimeout(() => {
+          const q = state.gifSearchQuery.trim();
+          if (q) triggerGifSearch(q);
+          else {
+            state.gifSearchLoading = false;
+            scheduleRender({ mediaDrawer: true });
+          }
+        }, 380);
         break;
       case "composer-input":
         if (state.selectedConvId) {
@@ -2088,10 +2684,16 @@ function bindEvents() {
         scheduleRender({ lightbox: true });
         return;
       }
-      if (state.emojiPickerOpen) {
+      if (state.expandedReactionMsgId) {
         ev.preventDefault();
-        state.emojiPickerOpen = false;
-        scheduleRender({ composer: true });
+        state.expandedReactionMsgId = null;
+        scheduleRender({ chatMessages: true });
+        return;
+      }
+      if (state.mediaDrawerOpen) {
+        ev.preventDefault();
+        state.mediaDrawerOpen = false;
+        scheduleRender({ mediaDrawer: true, composer: true });
         return;
       }
       if (state.modal.open) {
@@ -2136,14 +2738,24 @@ async function boot() {
     } else if (e2e === "open_tg_direct_qr") {
       openAddModal("telegram");
       await startTelegramQr();
-    } else if (e2e === "select_first_tg_conv") {
+    } else if (e2e === "select_first_tg_conv" || e2e === "open_tg_sticker_drawer" || e2e === "open_tg_gif_drawer") {
       state.railView = "telegram";
       scheduleRender({ rail: true, convHeader: true, convList: true });
       const target =
         state.conversations.find((c) => c.platform === "telegram" && c.title === "Vibe Chat") ||
         state.conversations.find((c) => c.platform === "telegram" && c.title === "Rex") ||
         state.conversations.find((c) => c.platform === "telegram" && c.canSend !== false);
-      if (target) await selectConversation(target.id);
+      if (target) {
+        await selectConversation(target.id);
+        if (e2e === "open_tg_sticker_drawer") {
+          window.setTimeout(() => openMediaDrawer("sticker"), 5500);
+        } else if (e2e === "open_tg_gif_drawer") {
+          window.setTimeout(() => {
+            openMediaDrawer("gif");
+            triggerGifSearch("cat");
+          }, 5500);
+        }
+      }
     } else if (e2e === "select_first_zalo_conv") {
       state.railView = "zalo";
       scheduleRender({ rail: true, convHeader: true, convList: true });

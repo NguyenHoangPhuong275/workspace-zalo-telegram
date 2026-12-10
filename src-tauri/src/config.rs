@@ -109,6 +109,14 @@ pub fn mime_from_media_key(key: &str) -> &'static str {
         "image/svg+xml"
     } else if lower.ends_with(".mp4") {
         "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+        "audio/ogg"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
     } else {
@@ -294,6 +302,9 @@ mod tests {
         assert!(!is_safe_media_key("../secret.json"));
         assert!(!is_safe_media_key("a/b.jpg"));
         assert_eq!(mime_from_media_key("photo.webp"), "image/webp");
+        assert_eq!(mime_from_media_key("clip.mp4"), "video/mp4");
+        assert_eq!(mime_from_media_key("sticker.webm"), "video/webm");
+        assert_eq!(mime_from_media_key("voice.ogg"), "audio/ogg");
     }
 
     #[test]

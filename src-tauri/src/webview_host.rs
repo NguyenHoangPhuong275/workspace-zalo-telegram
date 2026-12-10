@@ -37,11 +37,18 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
   const avatarQueue = [];
   const mediaAttempted = new Set();
   const mediaQueue = [];
+  const stickersById = new Map();
+  const gifsById = new Map();
+  const libMediaAttempted = new Set();
+  const libMediaQueue = [];
   const pendingCalls = new Map();
   const workerWaiters = [];
 
   let activeAvatarFetches = 0;
   let activeMediaFetches = 0;
+  let activeLibFetches = 0;
+  let libraryLoaded = false;
+  let libraryLoading = false;
   let workerRef = null;
   let workerApiReady = false;
   let apiFullyReady = false;
@@ -81,7 +88,24 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     if (m.indexOf('png') !== -1) return 'png';
     if (m.indexOf('webp') !== -1) return 'webp';
     if (m.indexOf('gif') !== -1) return 'gif';
+    if (m.indexOf('webm') !== -1) return 'webm';
+    if (m.indexOf('mp4') !== -1) return 'mp4';
+    if (m.indexOf('ogg') !== -1 || m.indexOf('opus') !== -1) return 'ogg';
+    if (m.indexOf('mpeg') !== -1 || m.indexOf('mp3') !== -1) return 'mp3';
+    if (m.indexOf('m4a') !== -1) return 'm4a';
     return 'jpg';
+  }
+
+  function isPlayableOrImageMime(mime) {
+    const m = String(mime || '').toLowerCase();
+    return (
+      m.indexOf('image/') === 0 ||
+      m.indexOf('video/mp4') === 0 ||
+      m.indexOf('video/webm') === 0 ||
+      m.indexOf('audio/ogg') === 0 ||
+      m.indexOf('audio/mpeg') === 0 ||
+      m.indexOf('audio/mp4') === 0
+    );
   }
 
   async function uploadBinaryToMediaCache(key, blob) {
@@ -318,15 +342,32 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     if (c.photo) {
       mediaType = 'Ảnh';
       if (c.photo.id) mediaFetchUrl = 'photo' + String(c.photo.id) + '?size=m';
+    } else if (c.video && c.video.isGif) {
+      mediaType = 'GIF';
+      if (c.video.id) mediaFetchUrl = 'document' + String(c.video.id);
     } else if (c.video || c.videoNote) {
       mediaType = 'Video';
       const vid = c.video || c.videoNote;
-      if (vid && vid.id) mediaFetchUrl = 'document' + String(vid.id) + '?size=m';
-    } else if (c.voice || c.audio) {
+      if (vid && vid.id) {
+        const size = Number(vid.size || 0);
+        mediaFetchUrl = size > 0 && size <= 5 * 1024 * 1024
+          ? 'document' + String(vid.id)
+          : 'document' + String(vid.id) + '?size=m';
+      }
+    } else if (c.voice) {
       mediaType = 'Tin nhắn thoại';
+      if (c.voice.id) mediaFetchUrl = 'document' + String(c.voice.id);
+    } else if (c.audio) {
+      mediaType = 'Âm thanh';
+      const asize = Number(c.audio.size || 0);
+      if (c.audio.id && asize > 0 && asize <= 5 * 1024 * 1024) {
+        mediaFetchUrl = 'document' + String(c.audio.id);
+      }
     } else if (c.sticker) {
       mediaType = 'Sticker';
-      if (c.sticker.id && !c.sticker.isLottie && !c.sticker.isVideo) {
+      if (c.sticker.id && c.sticker.isVideo) {
+        mediaFetchUrl = 'sticker' + String(c.sticker.id);
+      } else if (c.sticker.id && !c.sticker.isLottie) {
         mediaFetchUrl = 'sticker' + String(c.sticker.id);
       } else if (c.sticker.id) {
         mediaFetchUrl = 'sticker' + String(c.sticker.id) + '?size=m';
@@ -581,8 +622,8 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       } else {
         debugLog('msgMedia unexpected url=' + item.url + ' type=' + typeof res + ' keys=' + (res && typeof res === 'object' ? Object.keys(res).join(',') : String(res)));
       }
-      if (!blob || !blob.size) return;
-      if (String(mime).indexOf('image/') !== 0) return;
+      if (!blob || !blob.size || blob.size > 10 * 1024 * 1024) return;
+      if (!isPlayableOrImageMime(mime)) return;
       const key =
         'm_' +
         safeKeyPart(ACCOUNT_ID) +
@@ -603,6 +644,209 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       }
     } catch (err) {
       debugLog('fetchOneMsgMedia err url=' + item.url + ' ' + String(err));
+    }
+  }
+
+  function queueLibMediaFetch(targetKind, itemId, workerUrl, priority) {
+    if (!workerUrl || !itemId) return;
+    const dedup = targetKind + ':' + itemId;
+    if (libMediaAttempted.has(dedup)) return;
+    libMediaAttempted.add(dedup);
+    const entry = { targetKind: targetKind, itemId: String(itemId), url: String(workerUrl) };
+    if (priority) libMediaQueue.unshift(entry);
+    else libMediaQueue.push(entry);
+    drainLibMediaQueue();
+  }
+
+  async function fetchOneLibMedia(item) {
+    try {
+      if (!workerRef || !apiFullyReady) {
+        libMediaAttempted.delete(item.targetKind + ':' + item.itemId);
+        return;
+      }
+      const res = await callWorker('downloadMedia', [{ url: item.url, mediaFormat: 0 }]);
+      let blob = null;
+      let mime = 'image/webp';
+      if (res && res.dataBlob && res.dataBlob.size) {
+        blob = res.dataBlob;
+        mime = res.mimeType || blob.type || mime;
+      } else if (typeof res === 'string' && res.indexOf('blob:') === 0) {
+        const r = await fetch(res);
+        blob = await r.blob();
+        mime = blob.type || mime;
+      }
+      if (!blob || !blob.size || blob.size > 8 * 1024 * 1024) return;
+      if (!isPlayableOrImageMime(mime)) return;
+      const key =
+        'lib_' +
+        safeKeyPart(item.targetKind) +
+        '_' +
+        safeKeyPart(item.itemId) +
+        '.' +
+        extFromMime(mime);
+      const url = await uploadBinaryToMediaCache(key, blob);
+      if (url) {
+        pushSync({
+          kind: 'library_media_ready',
+          targetKind: item.targetKind,
+          itemId: item.itemId,
+          mediaUrl: url,
+          mimeType: mime,
+        });
+      }
+    } catch (_) {}
+  }
+
+  function drainLibMediaQueue() {
+    while (activeLibFetches < 6 && libMediaQueue.length > 0) {
+      const item = libMediaQueue.shift();
+      activeLibFetches++;
+      fetchOneLibMedia(item).finally(function () {
+        activeLibFetches--;
+        drainLibMediaQueue();
+      });
+    }
+  }
+
+  function normalizeStickerItem(st, queuePreview, priority) {
+    if (!st || !st.id) return null;
+    const id = String(st.id);
+    stickersById.set(id, st);
+    const isVideo = Boolean(st.isVideo);
+    const isLottie = Boolean(st.isLottie);
+    if (queuePreview) {
+      const wUrl = isLottie ? ('sticker' + id + '?size=m') : ('sticker' + id);
+      queueLibMediaFetch('sticker', id, wUrl, priority);
+    }
+    return {
+      id: id,
+      emoji: st.emoji || '',
+      isVideo: isVideo,
+      isLottie: isLottie,
+      width: Number(st.width || 128),
+      height: Number(st.height || 128),
+      thumbDataUri: (st.thumbnail && st.thumbnail.dataUri) || '',
+      mediaUrl: '',
+    };
+  }
+
+  function normalizeGifItem(g, queuePreview, priority) {
+    if (!g || !g.id) return null;
+    const id = String(g.id);
+    gifsById.set(id, g);
+    if (queuePreview) {
+      queueLibMediaFetch('gif', id, 'document' + id, priority);
+    }
+    return {
+      id: id,
+      width: Number(g.width || 240),
+      height: Number(g.height || 180),
+      duration: Number(g.duration || 0),
+      thumbDataUri: (g.thumbnail && g.thumbnail.dataUri) || '',
+      mediaUrl: '',
+    };
+  }
+
+  async function loadTelegramLibrary(force) {
+    if (!workerRef || !apiFullyReady) return;
+    if (libraryLoading) return;
+    if (libraryLoaded && !force) return;
+    libraryLoading = true;
+    try {
+      const results = await Promise.allSettled([
+        callWorker('fetchAvailableReactions', []),
+        callWorker('fetchSavedGifs', [{ hash: '' }]),
+        callWorker('fetchFavoriteStickers', [{ hash: '' }]),
+        callWorker('fetchRecentStickers', [{ hash: '' }]),
+        callWorker('fetchStickerSets', [{ hash: '' }]),
+      ]);
+
+      const availableReactions = [];
+      if (results[0].status === 'fulfilled' && Array.isArray(results[0].value)) {
+        const seen = new Set();
+        for (let i = 0; i < results[0].value.length; i++) {
+          const r = results[0].value[i];
+          if (!r || r.isInactive) continue;
+          const em = r.reaction && r.reaction.type === 'emoji' ? normalizeTelegramReactionEmoji(r.reaction.emoticon) : '';
+          if (!em || seen.has(em)) continue;
+          seen.add(em);
+          availableReactions.push({
+            emoji: em,
+            title: String(r.title || em),
+            isPremium: Boolean(r.isPremium),
+          });
+        }
+      }
+
+      const savedGifs = [];
+      if (results[1].status === 'fulfilled' && results[1].value && Array.isArray(results[1].value.gifs)) {
+        const rawGifs = results[1].value.gifs.slice(0, 36);
+        for (let i = 0; i < rawGifs.length; i++) {
+          const item = normalizeGifItem(rawGifs[i], i < 20, false);
+          if (item) savedGifs.push(item);
+        }
+      }
+
+      const favoriteStickers = [];
+      if (results[2].status === 'fulfilled' && results[2].value && Array.isArray(results[2].value.stickers)) {
+        const rawFav = results[2].value.stickers.slice(0, 30);
+        for (let i = 0; i < rawFav.length; i++) {
+          const item = normalizeStickerItem(rawFav[i], i < 20, false);
+          if (item) favoriteStickers.push(item);
+        }
+      }
+
+      const recentStickers = [];
+      if (results[3].status === 'fulfilled' && results[3].value && Array.isArray(results[3].value.stickers)) {
+        const rawRec = results[3].value.stickers.slice(0, 30);
+        for (let i = 0; i < rawRec.length; i++) {
+          const item = normalizeStickerItem(rawRec[i], i < 20, false);
+          if (item) recentStickers.push(item);
+        }
+      }
+
+      const stickerSets = [];
+      if (results[4].status === 'fulfilled' && results[4].value && Array.isArray(results[4].value.sets)) {
+        const rawSets = results[4].value.sets.slice(0, 40);
+        for (let i = 0; i < rawSets.length; i++) {
+          const s = rawSets[i];
+          if (!s || !s.id || s.isArchived || s.isEmoji) continue;
+          const sid = String(s.id);
+          if (i < 16 && (s.hasStaticThumb || s.hasVideoThumb || s.hasThumbnail)) {
+            queueLibMediaFetch('set', sid, 'stickerSet' + sid + (s.hasStaticThumb ? '?size=s' : ''), false);
+          }
+          stickerSets.push({
+            id: sid,
+            accessHash: String(s.accessHash || ''),
+            title: String(s.title || s.shortName || 'Bộ nhãn dán'),
+            shortName: String(s.shortName || ''),
+            count: Number(s.count || 0),
+            thumbDataUri: (s.thumbnail && s.thumbnail.dataUri) || '',
+            thumbUrl: '',
+          });
+        }
+      }
+
+      libraryLoaded = true;
+      debugLog(
+        'loadLibrary OK reactions=' + availableReactions.length +
+        ' savedGifs=' + savedGifs.length +
+        ' favStickers=' + favoriteStickers.length +
+        ' recentStickers=' + recentStickers.length +
+        ' stickerSets=' + stickerSets.length
+      );
+      pushSync({
+        kind: 'library_snapshot',
+        availableReactions: availableReactions,
+        savedGifs: savedGifs,
+        favoriteStickers: favoriteStickers,
+        recentStickers: recentStickers,
+        stickerSets: stickerSets,
+      });
+    } catch (err) {
+      debugLog('loadLibrary err=' + String(err));
+    } finally {
+      libraryLoading = false;
     }
   }
 
@@ -713,6 +957,8 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
           canSend: canPostToChat(c),
           isMuted: isPeerMuted(peerId, c),
           isOnline: Boolean(st && st.type === 'userStatusOnline'),
+          membersCount: Number(c.membersCount || 0),
+          isVerified: Boolean(c.isVerified || (u && u.isVerified)),
         });
       }
 
@@ -904,7 +1150,10 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       case 'updateApiReady': {
         apiFullyReady = true;
         notifyWorkerReady();
-        if (isSessionAuthenticated) setTimeout(function () { syncFromWorker(false, true); }, 250);
+        if (isSessionAuthenticated) {
+          setTimeout(function () { syncFromWorker(false, true); }, 250);
+          setTimeout(function () { loadTelegramLibrary(false); }, 3200);
+        }
         break;
       }
       case 'updateAuthorizationState': {
@@ -1257,6 +1506,116 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
         if (!chat || (!id.startsWith('-') && !chat.accessHash)) return;
         await callWorker('markMessageListRead', [{ chat: chat, threadId: -1, maxId: 0 }]);
       } catch (_) {}
+    },
+    loadLibrary: function () {
+      return loadTelegramLibrary(true);
+    },
+    loadStickerSet: async function (setId, accessHash) {
+      try {
+        const sid = String(setId || '');
+        if (!sid) return;
+        const res = await callWorker('fetchStickers', [
+          { stickerSetInfo: { id: sid, accessHash: String(accessHash || '') } },
+        ]);
+        if (!res || !Array.isArray(res.stickers)) return;
+        const list = [];
+        for (let i = 0; i < res.stickers.length && i < 60; i++) {
+          const item = normalizeStickerItem(res.stickers[i], i < 36, true);
+          if (item) list.push(item);
+        }
+        pushSync({
+          kind: 'sticker_set_loaded',
+          setId: sid,
+          title: (res.set && res.set.title) || '',
+          stickers: list,
+        });
+      } catch (err) {
+        debugLog('loadStickerSet err=' + String(err));
+      }
+    },
+    searchGifs: async function (query) {
+      try {
+        const q = String(query || '').trim();
+        const res = await callWorker('searchGifs', [{ query: q, offset: '' }]);
+        const list = [];
+        if (res && Array.isArray(res.gifs)) {
+          for (let i = 0; i < res.gifs.length && i < 24; i++) {
+            const item = normalizeGifItem(res.gifs[i], i < 18, true);
+            if (item) list.push(item);
+          }
+        }
+        pushSync({
+          kind: 'gif_search_results',
+          query: q,
+          gifs: list,
+        });
+      } catch (err) {
+        debugLog('searchGifs err=' + String(err));
+      }
+    },
+    sendSticker: async function (peerId, stickerId, replyToId) {
+      const id = String(peerId);
+      try {
+        let chat = resolveChatForWorker(id);
+        if (needsFullAccessHash(id, chat)) {
+          await syncFromWorker(false, true);
+          chat = resolveChatForWorker(id);
+        }
+        const sticker = stickersById.get(String(stickerId));
+        if (!chat || !sticker) {
+          throw new Error('Không tìm thấy nhãn dán trong bộ nhớ phiên Telegram.');
+        }
+        if (!canPostToChat(chat)) {
+          throw new Error('Kênh thông báo chỉ đọc.');
+        }
+        const payload = { chat: chat, sticker: sticker };
+        if (replyToId) {
+          const numReply = Number(replyToId);
+          if (Number.isFinite(numReply) && numReply > 0) {
+            payload.replyInfo = { type: 'message', replyToMsgId: numReply };
+          }
+        }
+        await callWorker('sendMessage', [payload]);
+      } catch (err) {
+        pushSync({
+          kind: 'send_failed',
+          peerId: id,
+          localId: '',
+          error: String((err && err.message) || err || 'Không gửi được nhãn dán Telegram.'),
+        });
+      }
+    },
+    sendGif: async function (peerId, gifId, replyToId) {
+      const id = String(peerId);
+      try {
+        let chat = resolveChatForWorker(id);
+        if (needsFullAccessHash(id, chat)) {
+          await syncFromWorker(false, true);
+          chat = resolveChatForWorker(id);
+        }
+        const gif = gifsById.get(String(gifId));
+        if (!chat || !gif) {
+          throw new Error('Không tìm thấy GIF trong bộ nhớ phiên Telegram.');
+        }
+        if (!canPostToChat(chat)) {
+          throw new Error('Kênh thông báo chỉ đọc.');
+        }
+        const payload = { chat: chat, gif: gif };
+        if (replyToId) {
+          const numReply = Number(replyToId);
+          if (Number.isFinite(numReply) && numReply > 0) {
+            payload.replyInfo = { type: 'message', replyToMsgId: numReply };
+          }
+        }
+        await callWorker('sendMessage', [payload]);
+      } catch (err) {
+        pushSync({
+          kind: 'send_failed',
+          peerId: id,
+          localId: '',
+          error: String((err && err.message) || err || 'Không gửi được GIF Telegram.'),
+        });
+      }
     },
   };
 

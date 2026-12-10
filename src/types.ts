@@ -24,6 +24,52 @@ export interface StagedAttachment {
   isImage: boolean;
 }
 
+export interface AvailableReactionItem {
+  emoji: string;
+  title: string;
+  isPremium: boolean;
+}
+
+export interface TelegramStickerItem {
+  id: string;
+  emoji: string;
+  isVideo: boolean;
+  isLottie: boolean;
+  width: number;
+  height: number;
+  thumbDataUri: string;
+  mediaUrl: string;
+}
+
+export interface TelegramGifItem {
+  id: string;
+  width: number;
+  height: number;
+  duration: number;
+  thumbDataUri: string;
+  mediaUrl: string;
+}
+
+export interface TelegramStickerSetMeta {
+  id: string;
+  accessHash: string;
+  title: string;
+  shortName: string;
+  count: number;
+  thumbDataUri: string;
+  thumbUrl: string;
+}
+
+export interface TelegramLibraryState {
+  availableReactions: AvailableReactionItem[];
+  savedGifs: TelegramGifItem[];
+  favoriteStickers: TelegramStickerItem[];
+  recentStickers: TelegramStickerItem[];
+  stickerSets: TelegramStickerSetMeta[];
+  stickersBySet: Record<string, TelegramStickerItem[]>;
+  mediaUrlByKey?: Record<string, string>;
+}
+
 export interface PublicAccount {
   id: string;
   platform: Platform;
@@ -57,6 +103,8 @@ export interface Conversation {
   canSend?: boolean;
   isMuted?: boolean;
   isOnline?: boolean;
+  membersCount?: number;
+  isVerified?: boolean;
   tags: string[];
 }
 
@@ -92,6 +140,7 @@ export interface TypingEventPayload {
 export interface BridgeStateResponse {
   accounts: PublicAccount[];
   conversations: Conversation[];
+  libraries?: Record<string, TelegramLibraryState>;
 }
 
 export interface AuthFlowPayload {

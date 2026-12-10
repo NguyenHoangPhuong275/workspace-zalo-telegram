@@ -67,10 +67,11 @@ export class UnifiedStore {
     this.dataDir = dataDir;
     this.filePath = path.join(dataDir, "unified-store.json");
     this.state = {
-      version: 2,
+      version: 3,
       accounts: {},
       conversations: {},
       messages: {},
+      libraries: {},
     };
     this._saveTimer = null;
     this._load();
@@ -87,6 +88,7 @@ export class UnifiedStore {
         this.state.conversations =
           parsed.conversations && typeof parsed.conversations === "object" ? parsed.conversations : {};
         this.state.messages = parsed.messages && typeof parsed.messages === "object" ? parsed.messages : {};
+        this.state.libraries = parsed.libraries && typeof parsed.libraries === "object" ? parsed.libraries : {};
         for (const acc of Object.values(this.state.accounts)) {
           acc.status = "offline";
           acc.error = null;
@@ -193,6 +195,7 @@ export class UnifiedStore {
   removeAccount(accountId) {
     const existed = Boolean(this.state.accounts[accountId]);
     delete this.state.accounts[accountId];
+    delete this.state.libraries[accountId];
     for (const [convId, conv] of Object.entries(this.state.conversations)) {
       if (conv.accountId === accountId) {
         delete this.state.conversations[convId];
@@ -233,6 +236,11 @@ export class UnifiedStore {
             : true,
       isMuted: conv.isMuted !== undefined ? Boolean(conv.isMuted) : Boolean(existing.isMuted),
       isOnline: conv.isOnline !== undefined ? Boolean(conv.isOnline) : Boolean(existing.isOnline),
+      membersCount:
+        conv.membersCount !== undefined
+          ? Math.max(0, Number(conv.membersCount))
+          : Number(existing.membersCount || 0),
+      isVerified: conv.isVerified !== undefined ? Boolean(conv.isVerified) : Boolean(existing.isVerified),
       tags: Array.isArray(conv.tags) ? conv.tags : existing.tags || [],
     };
     this.state.conversations[convId] = merged;
@@ -617,5 +625,102 @@ export class UnifiedStore {
 
   getMessages(convId) {
     return this.state.messages[convId] || [];
+  }
+
+  _ensureLibrary(accountId) {
+    if (!this.state.libraries[accountId]) {
+      this.state.libraries[accountId] = {
+        availableReactions: [],
+        savedGifs: [],
+        favoriteStickers: [],
+        recentStickers: [],
+        stickerSets: [],
+        stickersBySet: {},
+        mediaUrlByKey: {},
+      };
+    }
+    const lib = this.state.libraries[accountId];
+    if (!lib.stickersBySet) lib.stickersBySet = {};
+    if (!lib.mediaUrlByKey) lib.mediaUrlByKey = {};
+    return lib;
+  }
+
+  getAllLibraries() {
+    return this.state.libraries || {};
+  }
+
+  setTelegramLibrary(accountId, data) {
+    const lib = this._ensureLibrary(accountId);
+    const cache = lib.mediaUrlByKey;
+    const withCachedMedia = (items, kind) =>
+      (Array.isArray(items) ? items : []).map((it) => {
+        const key = `${kind}:${it.id}`;
+        const url = it.mediaUrl || cache[key] || "";
+        return { ...it, mediaUrl: url };
+      });
+
+    if (Array.isArray(data.availableReactions) && data.availableReactions.length > 0) {
+      lib.availableReactions = data.availableReactions;
+    }
+    if (Array.isArray(data.savedGifs)) {
+      lib.savedGifs = withCachedMedia(data.savedGifs, "gif");
+    }
+    if (Array.isArray(data.favoriteStickers)) {
+      lib.favoriteStickers = withCachedMedia(data.favoriteStickers, "sticker");
+    }
+    if (Array.isArray(data.recentStickers)) {
+      lib.recentStickers = withCachedMedia(data.recentStickers, "sticker");
+    }
+    if (Array.isArray(data.stickerSets)) {
+      lib.stickerSets = data.stickerSets.map((s) => ({
+        ...s,
+        thumbUrl: s.thumbUrl || cache[`set:${s.id}`] || "",
+      }));
+    }
+    this.scheduleSave();
+    return lib;
+  }
+
+  setStickerSetStickers(accountId, setId, stickers) {
+    const lib = this._ensureLibrary(accountId);
+    const cache = lib.mediaUrlByKey;
+    lib.stickersBySet[String(setId)] = (Array.isArray(stickers) ? stickers : []).map((st) => ({
+      ...st,
+      mediaUrl: st.mediaUrl || cache[`sticker:${st.id}`] || "",
+    }));
+    this.scheduleSave();
+    return lib;
+  }
+
+  setLibraryMediaUrl(accountId, targetKind, itemId, mediaUrl) {
+    if (!targetKind || !itemId || !mediaUrl) return null;
+    const lib = this._ensureLibrary(accountId);
+    const key = `${targetKind}:${String(itemId)}`;
+    lib.mediaUrlByKey[key] = mediaUrl;
+    const pid = String(itemId);
+
+    if (targetKind === "gif") {
+      for (const g of lib.savedGifs || []) {
+        if (String(g.id) === pid) g.mediaUrl = mediaUrl;
+      }
+    } else if (targetKind === "sticker") {
+      for (const st of lib.favoriteStickers || []) {
+        if (String(st.id) === pid) st.mediaUrl = mediaUrl;
+      }
+      for (const st of lib.recentStickers || []) {
+        if (String(st.id) === pid) st.mediaUrl = mediaUrl;
+      }
+      for (const list of Object.values(lib.stickersBySet || {})) {
+        for (const st of list) {
+          if (String(st.id) === pid) st.mediaUrl = mediaUrl;
+        }
+      }
+    } else if (targetKind === "set") {
+      for (const s of lib.stickerSets || []) {
+        if (String(s.id) === pid) s.thumbUrl = mediaUrl;
+      }
+    }
+    this.scheduleSave();
+    return lib;
   }
 }

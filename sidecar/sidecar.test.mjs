@@ -408,6 +408,33 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     const msgsAfterDel = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
     assert.equal(msgsAfterDel.messages.length, 2);
 
+    // Telegram interactive library sync (reactions, saved GIFs, sticker sets, and media URL backfill)
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "library_snapshot",
+        availableReactions: [{ emoji: "❤", title: "Red Heart", isPremium: false }],
+        savedGifs: [{ id: "gif_1", width: 240, height: 180, duration: 2 }],
+        favoriteStickers: [{ id: "st_1", emoji: "🔥", isVideo: false, isLottie: false }],
+        recentStickers: [],
+        stickerSets: [{ id: "set_1", accessHash: "999", title: "Pepe Pack", shortName: "pepe", count: 10 }],
+      },
+    });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "library_media_ready",
+        targetKind: "gif",
+        itemId: "gif_1",
+        mediaUrl: "http://ztmedia.localhost/lib_gif_gif_1.mp4",
+      },
+    });
+    const stateWithLib = await rpc("get_state");
+    const lib = stateWithLib.libraries[tgWeb.account.id];
+    assert.equal(lib.availableReactions.length, 1);
+    assert.equal(lib.savedGifs[0].mediaUrl, "http://ztmedia.localhost/lib_gif_gif_1.mp4");
+    assert.equal(lib.stickerSets[0].title, "Pepe Pack");
+
     // Modal QR flow for Telegram promotes pending account only upon login and cleans up on cancel
     const tgQrFlow = await rpc("telegram_start_qr", { label: "TG Modal" });
     assert.match(tgQrFlow.accountId, /^tg_web_[0-9a-f]{32}$/);

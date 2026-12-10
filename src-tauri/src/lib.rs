@@ -32,10 +32,47 @@ fn ztmedia_response(status: u16, body: Vec<u8>, content_type: &'static str) -> h
     http::Response::builder()
         .status(status)
         .header("Access-Control-Allow-Origin", "*")
+        .header("Accept-Ranges", "bytes")
         .header("Cache-Control", "public, max-age=604800")
         .header("Content-Type", content_type)
         .body(body)
         .unwrap_or_else(|_| http::Response::new(Vec::new()))
+}
+
+fn serve_media_bytes(
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    range_header: Option<&str>,
+) -> http::Response<Vec<u8>> {
+    let total = bytes.len();
+    if let Some(raw) = range_header.and_then(|s| s.strip_prefix("bytes=")) {
+        if let Some((start_s, end_s)) = raw.split_once('-') {
+            if let Ok(start) = start_s.trim().parse::<usize>() {
+                if start < total {
+                    let end = end_s
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .map(|e| e.min(total - 1))
+                        .unwrap_or(total - 1);
+                    if end >= start {
+                        let slice = bytes[start..=end].to_vec();
+                        return http::Response::builder()
+                            .status(206)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Accept-Ranges", "bytes")
+                            .header("Cache-Control", "public, max-age=604800")
+                            .header("Content-Type", content_type)
+                            .header("Content-Range", format!("bytes {start}-{end}/{total}"))
+                            .header("Content-Length", slice.len().to_string())
+                            .body(slice)
+                            .unwrap_or_else(|_| http::Response::new(Vec::new()));
+                    }
+                }
+            }
+        }
+    }
+    ztmedia_response(200, bytes, content_type)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -50,8 +87,12 @@ pub fn run() {
                 return ztmedia_response(503, b"not_ready".to_vec(), "text/plain");
             };
             let path = media_cache_dir(&host.base_data_dir).join(key);
+            let range_hdr = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok());
             match std::fs::read(&path) {
-                Ok(bytes) => ztmedia_response(200, bytes, mime_from_media_key(key)),
+                Ok(bytes) => serve_media_bytes(bytes, mime_from_media_key(key), range_hdr),
                 Err(_) => ztmedia_response(404, b"not_found".to_vec(), "text/plain"),
             }
         })
@@ -157,6 +198,11 @@ pub fn run() {
             commands::telegram_send_reaction,
             commands::telegram_mark_read,
             commands::telegram_sync_account,
+            commands::telegram_load_library,
+            commands::telegram_load_sticker_set,
+            commands::telegram_search_gifs,
+            commands::telegram_send_sticker,
+            commands::telegram_send_gif,
             commands::stage_upload_file,
             commands::get_e2e_action,
             commands::get_runtime_stats,

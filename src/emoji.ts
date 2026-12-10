@@ -1,6 +1,19 @@
 // All 6 are verified free Telegram MTProto reactions AND supported on Zalo (zca-js).
-// Note: UI renders ❤️ (U+2764 U+FE0F) for vibrant color on Windows while MTProto strips U+FE0F -> ❤ (U+2764).
+// UI displays ❤️ (U+2764 U+FE0F) for vibrant color on Windows while MTProto strips U+FE0F -> ❤ (U+2764).
 export const QUICK_REACTIONS = ["❤️", "👍", "🤣", "😮", "😢", "🔥"] as const;
+
+// Complete fallback catalog of official Telegram free reactions (automatically replaced/enriched by live fetchAvailableReactions)
+export const FALLBACK_TELEGRAM_REACTIONS = [
+  "❤", "👍", "👎", "🔥", "🥰", "👏", "😁", "🤔",
+  "🤯", "😱", "🤬", "😢", "🎉", "🤩", "🤮", "💩",
+  "🙏", "👌", "🕊", "🤡", "🥱", "🥴", "😍", "🐳",
+  "❤‍🔥", "🌚", "🌭", "💯", "🤣", "⚡", "🍌", "🏆",
+  "💔", "🤨", "😐", "🍓", "🍾", "💋", "😈", "😴",
+  "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈", "😇",
+  "😨", "🤝", "✍", "🤗", "🫡", "🎅", "🎄", "☃",
+  "💅", "🤪", "🗿", "🆒", "💘", "🙉", "🦄", "😘",
+  "💊", "🙊", "😎", "👾", "🤷", "😡",
+];
 
 export function canonicalReactionEmoji(raw: string): string {
   const s = String(raw || "").replace(/\uFE0F/g, "").trim();
@@ -26,9 +39,9 @@ export const EMOJI_CATEGORIES: EmojiCategory[] = [
     label: "Thường dùng",
     icon: "⭐",
     items: [
-      "❤️", "👍", "😂", "🥰", "😍", "🔥", "🎉", "🙏",
-      "😭", "😅", "😊", "😉", "😎", "🤔", "😮", "👏",
-      "👌", "💯", "✅", "⚡", "🚀", "💰", "📌", "🤝",
+      "❤️", "👍", "🤣", "😂", "🥰", "😍", "🔥", "🎉",
+      "🙏", "😭", "😅", "😊", "😉", "😎", "🤔", "😮",
+      "👏", "👌", "💯", "✅", "⚡", "🚀", "💰", "🤝",
     ],
   },
   {
@@ -45,6 +58,7 @@ export const EMOJI_CATEGORIES: EmojiCategory[] = [
       "😵", "🤯", "🤠", "🥳", "😎", "🤓", "🧐", "😕",
       "😟", "🙁", "😮", "😯", "😲", "😳", "🥺", "😢",
       "😭", "😤", "😠", "😡", "🤬", "😱", "😨", "😰",
+      "🫡", "🤡", "👻", "👽", "👾", "🤖", "💩", "🗿",
     ],
   },
   {
@@ -70,6 +84,17 @@ export const EMOJI_CATEGORIES: EmojiCategory[] = [
     ],
   },
   {
+    id: "animals",
+    label: "Thú cưng & Đời sống",
+    icon: "🐱",
+    items: [
+      "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼",
+      "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🙈",
+      "🙉", "🙊", "🦄", "🐳", "🕊️", "🦋", "🌸", "🌹",
+      "🌻", "🍕", "🍔", "🌭", "🍟", "🍜", "☕", "🍺",
+    ],
+  },
+  {
     id: "work",
     label: "Công việc & Đồ vật",
     icon: "💼",
@@ -82,7 +107,7 @@ export const EMOJI_CATEGORIES: EmojiCategory[] = [
   },
 ];
 
-// Native Telegram / Zalo 7-color deterministic peer palette (gradients for avatars + bright inks for sender names)
+// Native Telegram / Zalo 7-color deterministic peer palette
 const PEER_PALETTE = [
   { bg: "linear-gradient(135deg, #ff7b72 0%, #d93f3b 100%)", text: "#ff8a80" },
   { bg: "linear-gradient(135deg, #ffb74d 0%, #e67e22 100%)", text: "#ffb74d" },
