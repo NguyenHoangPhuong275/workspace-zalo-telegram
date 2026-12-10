@@ -49,6 +49,9 @@ async function dispatch(method, params = {}) {
         accounts: store.listPublicAccounts(),
         conversations: store.listConversations(),
         libraries: store.getAllLibraries(),
+        folders: store.getAllFolders(),
+        pinnedMessages: store.getAllPinnedMessages(),
+        quickReplies: store.listQuickReplies(),
       };
 
     case "get_messages": {
@@ -140,6 +143,110 @@ async function dispatch(method, params = {}) {
       const conv = store.setConversationTags(convId, tags);
       if (!conv) throw new Error("Không tìm thấy cuộc trò chuyện.");
       return { conversation: conv };
+    }
+
+    case "quick_replies_save": {
+      const quickReplies = store.upsertQuickReply({
+        id: params.id,
+        shortcut: params.shortcut,
+        title: params.title,
+        text: params.text,
+        source: params.source || "local",
+      });
+      emitEvent("quick_replies_updated", { quickReplies });
+      return { quickReplies };
+    }
+
+    case "quick_replies_delete": {
+      const quickReplies = store.deleteQuickReply(params.id);
+      emitEvent("quick_replies_updated", { quickReplies });
+      return { quickReplies };
+    }
+
+    case "zalo_undo_or_delete": {
+      const conv = store.getConversation(String(params.convId || ""));
+      if (!conv || conv.platform !== "zalo") throw new Error("Không tìm thấy hội thoại Zalo.");
+      return await zalo.undoOrDeleteMessage(
+        conv.accountId,
+        conv.peerId,
+        conv.threadType,
+        params.msgId,
+        params.cliMsgId,
+        params.uidFrom,
+        Boolean(params.recall)
+      );
+    }
+
+    case "zalo_forward_message": {
+      const conv = store.getConversation(String(params.targetConvId || ""));
+      if (!conv || conv.platform !== "zalo") throw new Error("Không tìm thấy hội thoại đích Zalo.");
+      return await zalo.forwardMessage(conv.accountId, [conv.peerId], conv.threadType, params.text);
+    }
+
+    case "zalo_toggle_pin": {
+      const conv = store.getConversation(String(params.convId || ""));
+      if (!conv || conv.platform !== "zalo") throw new Error("Không tìm thấy hội thoại Zalo.");
+      return await zalo.togglePinConversation(
+        conv.accountId,
+        conv.peerId,
+        conv.threadType,
+        Boolean(params.pinned)
+      );
+    }
+
+    case "zalo_set_mute": {
+      const conv = store.getConversation(String(params.convId || ""));
+      if (!conv || conv.platform !== "zalo") throw new Error("Không tìm thấy hội thoại Zalo.");
+      return await zalo.setMuteConversation(
+        conv.accountId,
+        conv.peerId,
+        conv.threadType,
+        Boolean(params.mute)
+      );
+    }
+
+    case "zalo_mark_unread": {
+      const conv = store.getConversation(String(params.convId || ""));
+      if (!conv || conv.platform !== "zalo") throw new Error("Không tìm thấy hội thoại Zalo.");
+      return await zalo.markUnread(
+        conv.accountId,
+        conv.peerId,
+        conv.threadType,
+        Boolean(params.unread)
+      );
+    }
+
+    case "zalo_send_typing": {
+      const conv = store.getConversation(String(params.convId || ""));
+      if (!conv || conv.platform !== "zalo") return { ok: false };
+      return await zalo.sendTyping(conv.accountId, conv.peerId, conv.threadType);
+    }
+
+    case "zalo_fetch_chat_info": {
+      const conv = store.getConversation(String(params.convId || ""));
+      if (!conv || conv.platform !== "zalo") throw new Error("Không tìm thấy hội thoại Zalo.");
+      return await zalo.fetchChatInfo(conv.accountId, conv.peerId, conv.threadType);
+    }
+
+    case "zalo_find_user": {
+      return await zalo.findUserByPhone(String(params.accountId || ""), String(params.phone || ""));
+    }
+
+    case "zalo_search_stickers": {
+      return await zalo.searchStickers(String(params.accountId || ""), String(params.keyword || ""));
+    }
+
+    case "zalo_send_sticker": {
+      const conv = store.getConversation(String(params.convId || ""));
+      if (!conv || conv.platform !== "zalo") throw new Error("Không tìm thấy hội thoại Zalo.");
+      return await zalo.sendSticker(conv.accountId, conv.peerId, conv.threadType, params.sticker || {});
+    }
+
+    case "conv_set_pinned_messages": {
+      const convId = String(params.convId || "");
+      const pinned = store.setPinnedMessages(convId, params.messages || []);
+      emitEvent("pinned_messages_updated", { convId, pinned });
+      return { pinned };
     }
 
     case "zalo_start_qr":

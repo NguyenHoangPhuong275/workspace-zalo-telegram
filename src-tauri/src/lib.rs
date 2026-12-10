@@ -258,6 +258,7 @@ pub fn run() {
             commands::telegram_start_bot,
             commands::telegram_fetch_bot_info,
             commands::telegram_resolve_username,
+            commands::telegram_action,
             commands::stage_upload_file,
             commands::get_e2e_action,
             commands::open_external_url,

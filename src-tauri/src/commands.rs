@@ -422,6 +422,42 @@ pub async fn telegram_resolve_username(
 }
 
 #[tauri::command]
+pub async fn telegram_action(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    method: String,
+    args: Option<Vec<Value>>,
+) -> Result<(), String> {
+    let ensure_started = match method.as_str() {
+        "fetchOlderHistory"
+        | "fetchPinnedMessages"
+        | "searchMessagesInChat"
+        | "fetchChatInfo"
+        | "fetchChatFolders"
+        | "sendTyping" => false,
+        "editMessage"
+        | "deleteMessages"
+        | "forwardMessages"
+        | "pinMessage"
+        | "toggleChatPinned"
+        | "setChatMuted"
+        | "toggleChatArchived"
+        | "markChatUnread" => true,
+        _ => return Err(format!("Phương thức Telegram không được phép: {method}")),
+    };
+    let mut encoded_args = Vec::new();
+    for item in args.unwrap_or_default() {
+        encoded_args.push(json_arg(&item)?);
+    }
+    let joined = encoded_args.join(", ");
+    let js = format!(
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.{method}({joined});"
+    );
+    eval_in_telegram_webview(app, Arc::clone(&host), account_id, js, ensure_started).await
+}
+
+#[tauri::command]
 pub fn get_e2e_action() -> Option<String> {
     std::env::var("ZALO_TG_E2E_ACTION")
         .ok()

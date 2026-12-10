@@ -207,6 +207,102 @@ export class TelegramSyncController {
         }
         return { ok: true };
       }
+      case "folders_ready": {
+        const folders = this.store.setTelegramFolders(accountId, data.folders || []);
+        this.emitEvent("folders_updated", { accountId, folders });
+        return { ok: true };
+      }
+      case "pinned_messages_ready": {
+        const peerId = String(data.peerId || "");
+        if (!peerId) return { ok: false };
+        const convId = this.store.makeConvId(accountId, peerId);
+        const pinned = this.store.setPinnedMessages(convId, data.messages || []);
+        this.emitEvent("pinned_messages_updated", { convId, pinned });
+        return { ok: true };
+      }
+      case "older_history_batch": {
+        const peerId = String(data.peerId || "");
+        if (!peerId) return { ok: false };
+        const convId = this.store.makeConvId(accountId, peerId);
+        if (Array.isArray(data.messages)) {
+          for (const m of data.messages) {
+            if (!m || m.id === undefined) continue;
+            this.store.mergeHistoryMessage({
+              ...m,
+              convId,
+              accountId,
+              platform: "telegram",
+              peerId,
+            });
+          }
+        }
+        this.store.scheduleSave();
+        this.emitEvent("messages_updated", {
+          convId,
+          messages: this.store.getMessages(convId),
+          olderLoaded: true,
+          hasMoreOlder: Boolean(data.hasMore),
+        });
+        return { ok: true };
+      }
+      case "chat_pinned_updated": {
+        const peerId = String(data.peerId || "");
+        if (!peerId) return { ok: false };
+        const convId = this.store.makeConvId(accountId, peerId);
+        this.store.setConversationPinned(convId, Boolean(data.pinned));
+        this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+        return { ok: true };
+      }
+      case "chat_archived_updated": {
+        const peerId = String(data.peerId || "");
+        if (!peerId) return { ok: false };
+        const convId = this.store.makeConvId(accountId, peerId);
+        this.store.setConversationArchived(convId, Boolean(data.isArchived));
+        this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+        return { ok: true };
+      }
+      case "chat_search_messages_results": {
+        const peerId = String(data.peerId || "");
+        if (!peerId) return { ok: false };
+        const convId = this.store.makeConvId(accountId, peerId);
+        this.emitEvent("chat_search_messages_results", {
+          convId,
+          query: String(data.query || ""),
+          filterType: String(data.filterType || "text"),
+          totalCount: Number(data.totalCount || 0),
+          messages: Array.isArray(data.messages) ? data.messages : [],
+        });
+        return { ok: true };
+      }
+      case "chat_info_ready": {
+        const peerId = String(data.peerId || "");
+        if (!peerId) return { ok: false };
+        const convId = this.store.makeConvId(accountId, peerId);
+        if (Array.isArray(data.pinnedMessages)) {
+          const pinned = this.store.setPinnedMessages(convId, data.pinnedMessages);
+          this.emitEvent("pinned_messages_updated", { convId, pinned });
+        }
+        this.emitEvent("chat_info_ready", {
+          convId,
+          accountId,
+          peerId,
+          about: String(data.about || ""),
+          membersCount: Number(data.membersCount || 0),
+          inviteLink: String(data.inviteLink || ""),
+          members: Array.isArray(data.members) ? data.members : [],
+          sharedMedia: Array.isArray(data.sharedMedia) ? data.sharedMedia : [],
+          sharedFiles: Array.isArray(data.sharedFiles) ? data.sharedFiles : [],
+          sharedLinks: Array.isArray(data.sharedLinks) ? data.sharedLinks : [],
+        });
+        return { ok: true };
+      }
+      case "action_feedback": {
+        this.emitEvent("action_feedback", {
+          ok: Boolean(data.ok),
+          message: String(data.message || ""),
+        });
+        return { ok: true };
+      }
       case "callback_answer": {
         const peerId = String(data.peerId || "");
         const convId = peerId ? this.store.makeConvId(accountId, peerId) : "";

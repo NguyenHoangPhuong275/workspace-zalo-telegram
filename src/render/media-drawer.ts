@@ -106,81 +106,122 @@ export function renderMediaDrawerHtml(): string {
       </div>
     `;
   } else if (tab === "sticker") {
-    const sets = lib?.stickerSets || [];
-    const activeTab = state.activeStickerTab;
-
-    subBar = `
-      <div class="emoji-tabs">
-        <button class="emoji-tab ${activeTab === "favorites" ? "active" : ""}" title="Yêu thích" data-action="select-sticker-tab" data-tab="favorites">${ICONS.star}</button>
-        <button class="emoji-tab ${activeTab === "recent" ? "active" : ""}" title="Gần đây" data-action="select-sticker-tab" data-tab="recent">${ICONS.clock}</button>
-        ${sets
-          .map(
-            (s) => `
-              <button
-                class="emoji-tab ${activeTab === s.id ? "active" : ""}"
-                title="${escapeHtml(s.title)} (${s.count})"
-                data-action="select-sticker-tab"
-                data-tab="${escapeHtml(s.id)}"
-                data-access-hash="${escapeHtml(s.accessHash)}"
-                data-lib-slot="set:${escapeHtml(s.id)}"
-              >
-                ${
-                  s.thumbUrl
-                    ? `<img class="pack-tab-img" src="${escapeHtml(s.thumbUrl)}" alt="" />`
-                    : s.thumbDataUri
-                      ? `<img class="pack-tab-img" src="${escapeHtml(s.thumbDataUri)}" alt="" style="opacity:0.75;" />`
-                      : `<span style="font-size:11px;font-weight:700;">${escapeHtml(initials(s.title))}</span>`
-                }
-              </button>
-            `
-          )
-          .join("")}
-      </div>
-    `;
-
-    let title = "Nhãn dán yêu thích";
-    let items: TelegramStickerItem[] = [];
-    if (activeTab === "favorites") {
-      title = `Yêu thích (${lib?.favoriteStickers?.length || 0})`;
-      items = lib?.favoriteStickers || [];
-    } else if (activeTab === "recent") {
-      title = `Dùng gần đây (${lib?.recentStickers?.length || 0})`;
-      items = lib?.recentStickers || [];
+    const conv = activeConversation();
+    if (conv?.platform === "zalo") {
+      subBar = `
+        <div class="media-drawer-search">
+          <input
+            id="zalo-sticker-search-input"
+            class="media-search-input"
+            type="text"
+            placeholder="Tìm nhãn dán Zalo (VD: vui, cảm ơn, ok, mèo)..."
+            value="${escapeHtml(state.zaloStickerQuery)}"
+          />
+        </div>
+      `;
+      if (state.zaloStickerLoading && state.zaloStickers.length === 0) {
+        bodyContent = `<div class="drawer-empty">Đang tải nhãn dán Zalo...</div>`;
+      } else if (state.zaloStickers.length === 0) {
+        bodyContent = `<div class="drawer-empty">Nhập từ khóa để tìm nhãn dán Zalo (VD: vui, ok, chào).</div>`;
+      } else {
+        bodyContent = `
+          <div class="emoji-cat-title"><span>Nhãn dán Zalo (${state.zaloStickers.length})</span></div>
+          <div class="sticker-grid">
+            ${state.zaloStickers
+              .map(
+                (st) => `
+                  <button
+                    class="sticker-tile"
+                    title="Gửi nhãn dán Zalo"
+                    data-action="send-zalo-sticker"
+                    data-sticker-id="${st.id}"
+                    data-cate-id="${st.cateId}"
+                    data-sticker-type="${st.type}"
+                    data-url="${escapeHtml(st.url)}"
+                  ><img src="${escapeHtml(st.url)}" alt="Zalo Sticker" decoding="async" /></button>
+                `
+              )
+              .join("")}
+          </div>
+        `;
+      }
     } else {
-      const meta = sets.find((s) => s.id === activeTab);
-      title = meta ? `${meta.title} (${meta.count})` : "Bộ nhãn dán";
-      items = lib?.stickersBySet?.[activeTab] || [];
-    }
+      const sets = lib?.stickerSets || [];
+      const activeTab = state.activeStickerTab;
 
-    if (!tgAccId) {
-      bodyContent = `<div class="drawer-empty">Kết nối tài khoản Telegram để đồng bộ toàn bộ bộ nhãn dán.</div>`;
-    } else if (items.length === 0) {
-      bodyContent = `<div class="drawer-empty">${
-        lib
-          ? activeTab === "favorites" || activeTab === "recent"
-            ? "Chưa có nhãn dán ở mục này. Chọn một bộ nhãn dán ở thanh phía trên."
-            : "Đang tải nhãn dán từ máy chủ Telegram..."
-          : "Đang đồng bộ thư viện nhãn dán Telegram..."
-      }</div>`;
-    } else {
-      bodyContent = `
-        <div class="emoji-cat-title"><span>${escapeHtml(title)}</span></div>
-        <div class="sticker-grid">
-          ${items
+      subBar = `
+        <div class="emoji-tabs">
+          <button class="emoji-tab ${activeTab === "favorites" ? "active" : ""}" title="Yêu thích" data-action="select-sticker-tab" data-tab="favorites">${ICONS.star}</button>
+          <button class="emoji-tab ${activeTab === "recent" ? "active" : ""}" title="Gần đây" data-action="select-sticker-tab" data-tab="recent">${ICONS.clock}</button>
+          ${sets
             .map(
-              (st) => `
+              (s) => `
                 <button
-                  class="sticker-tile"
-                  title="${escapeHtml(st.emoji || "Gửi nhãn dán")}"
-                  data-action="send-sticker"
-                  data-sticker-id="${escapeHtml(st.id)}"
-                  data-lib-slot="sticker:${escapeHtml(st.id)}"
-                >${renderStickerTileInner(st)}</button>
+                  class="emoji-tab ${activeTab === s.id ? "active" : ""}"
+                  title="${escapeHtml(s.title)} (${s.count})"
+                  data-action="select-sticker-tab"
+                  data-tab="${escapeHtml(s.id)}"
+                  data-access-hash="${escapeHtml(s.accessHash)}"
+                  data-lib-slot="set:${escapeHtml(s.id)}"
+                >
+                  ${
+                    s.thumbUrl
+                      ? `<img class="pack-tab-img" src="${escapeHtml(s.thumbUrl)}" alt="" />`
+                      : s.thumbDataUri
+                        ? `<img class="pack-tab-img" src="${escapeHtml(s.thumbDataUri)}" alt="" style="opacity:0.75;" />`
+                        : `<span style="font-size:11px;font-weight:700;">${escapeHtml(initials(s.title))}</span>`
+                  }
+                </button>
               `
             )
             .join("")}
         </div>
       `;
+
+      let title = "Nhãn dán yêu thích";
+      let items: TelegramStickerItem[] = [];
+      if (activeTab === "favorites") {
+        title = `Yêu thích (${lib?.favoriteStickers?.length || 0})`;
+        items = lib?.favoriteStickers || [];
+      } else if (activeTab === "recent") {
+        title = `Dùng gần đây (${lib?.recentStickers?.length || 0})`;
+        items = lib?.recentStickers || [];
+      } else {
+        const meta = sets.find((s) => s.id === activeTab);
+        title = meta ? `${meta.title} (${meta.count})` : "Bộ nhãn dán";
+        items = lib?.stickersBySet?.[activeTab] || [];
+      }
+
+      if (!tgAccId) {
+        bodyContent = `<div class="drawer-empty">Kết nối tài khoản Telegram để đồng bộ toàn bộ bộ nhãn dán.</div>`;
+      } else if (items.length === 0) {
+        bodyContent = `<div class="drawer-empty">${
+          lib
+            ? activeTab === "favorites" || activeTab === "recent"
+              ? "Chưa có nhãn dán ở mục này. Chọn một bộ nhãn dán ở thanh phía trên."
+              : "Đang tải nhãn dán từ máy chủ Telegram..."
+            : "Đang đồng bộ thư viện nhãn dán Telegram..."
+        }</div>`;
+      } else {
+        bodyContent = `
+          <div class="emoji-cat-title"><span>${escapeHtml(title)}</span></div>
+          <div class="sticker-grid">
+            ${items
+              .map(
+                (st) => `
+                  <button
+                    class="sticker-tile"
+                    title="${escapeHtml(st.emoji || "Gửi nhãn dán")}"
+                    data-action="send-sticker"
+                    data-sticker-id="${escapeHtml(st.id)}"
+                    data-lib-slot="sticker:${escapeHtml(st.id)}"
+                  >${renderStickerTileInner(st)}</button>
+                `
+              )
+              .join("")}
+          </div>
+        `;
+      }
     }
   } else {
     subBar = `

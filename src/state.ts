@@ -2,18 +2,27 @@ import { EMOJI_CATEGORIES } from "./emoji";
 import { isTempLocalId } from "./utils";
 import type {
   AddModalState,
+  ChatInfoData,
   ChatMessage,
+  ContextMenuState,
   ConvSubFilter,
   Conversation,
+  ForwardModalState,
+  InfoDrawerTab,
   MediaDrawerTab,
+  NewChatModalState,
+  PinnedMessageItem,
   PublicAccount,
+  QuickReplyItem,
   RailView,
   RenderFlags,
   ReplyPreview,
   StagedAttachment,
+  TelegramFolder,
   TelegramGifItem,
   TelegramLibraryState,
   TelegramSearchResult,
+  ZaloStickerItem,
 } from "./types";
 
 export const ALL_REGIONS: RenderFlags = {
@@ -24,6 +33,8 @@ export const ALL_REGIONS: RenderFlags = {
   chatMessages: true,
   composer: true,
   mediaDrawer: true,
+  infoDrawer: true,
+  contextMenu: true,
   modal: true,
   lightbox: true,
   toast: true,
@@ -34,6 +45,33 @@ export interface AppState {
   conversations: Conversation[];
   messagesByConv: Record<string, ChatMessage[]>;
   librariesByAccount: Record<string, TelegramLibraryState>;
+  foldersByAccount: Record<string, TelegramFolder[]>;
+  selectedFolderKey: string; // "all" | "archived" | "folder:<accountId>:<id>"
+  pinnedByConv: Record<string, PinnedMessageItem[]>;
+  pinnedIndexByConv: Record<string, number>;
+  quickReplies: QuickReplyItem[];
+  quickReplyOpen: boolean;
+  quickReplyAdding: boolean;
+  quickReplyFilter: string;
+  editingMsgByConv: Record<string, { id: string; text: string } | null>;
+  inChatSearchOpen: boolean;
+  inChatSearchQuery: string;
+  inChatSearchResults: ChatMessage[];
+  inChatSearchIndex: number;
+  inChatSearchLoading: boolean;
+  loadingOlderByConv: Record<string, boolean>;
+  hasMoreOlderByConv: Record<string, boolean>;
+  infoDrawerOpen: boolean;
+  infoDrawerTab: InfoDrawerTab;
+  chatInfoByConv: Record<string, ChatInfoData>;
+  loadingChatInfo: boolean;
+  contextMenu: ContextMenuState | null;
+  forwardModal: ForwardModalState;
+  newChatModal: NewChatModalState;
+  zaloStickers: ZaloStickerItem[];
+  zaloStickerQuery: string;
+  zaloStickerLoading: boolean;
+  dragOverChat: boolean;
   railView: RailView;
   selectedAccountId: string | null;
   accountMenuOpen: boolean;
@@ -75,6 +113,47 @@ export const state: AppState = {
   conversations: [],
   messagesByConv: {},
   librariesByAccount: {},
+  foldersByAccount: {},
+  selectedFolderKey: "all",
+  pinnedByConv: {},
+  pinnedIndexByConv: {},
+  quickReplies: [],
+  quickReplyOpen: false,
+  quickReplyAdding: false,
+  quickReplyFilter: "",
+  editingMsgByConv: {},
+  inChatSearchOpen: false,
+  inChatSearchQuery: "",
+  inChatSearchResults: [],
+  inChatSearchIndex: 0,
+  inChatSearchLoading: false,
+  loadingOlderByConv: {},
+  hasMoreOlderByConv: {},
+  infoDrawerOpen: false,
+  infoDrawerTab: "media",
+  chatInfoByConv: {},
+  loadingChatInfo: false,
+  contextMenu: null,
+  forwardModal: {
+    open: false,
+    sourceConvId: "",
+    msgId: "",
+    text: "",
+    search: "",
+    selectedConvIds: [],
+    sending: false,
+  },
+  newChatModal: {
+    open: false,
+    platform: "telegram",
+    query: "",
+    busy: false,
+    error: null,
+  },
+  zaloStickers: [],
+  zaloStickerQuery: "",
+  zaloStickerLoading: false,
+  dragOverChat: false,
   railView: "all",
   selectedAccountId: null,
   accountMenuOpen: false,
@@ -189,14 +268,45 @@ export function getLibraryForAccount(accountId: string | null): TelegramLibraryS
   return accountId ? state.librariesByAccount[accountId] || null : null;
 }
 
+export function matchesTelegramFolder(c: Conversation, accountId: string, folder: TelegramFolder): boolean {
+  if (c.platform !== "telegram" || c.accountId !== accountId) return false;
+  if (folder.excludedChatIds.includes(c.peerId)) return false;
+  if (folder.includedChatIds.includes(c.peerId) || folder.pinnedChatIds.includes(c.peerId)) return true;
+  if (folder.excludeArchived && c.isArchived) return false;
+  if (folder.excludeMuted && c.isMuted) return false;
+  if (folder.excludeRead && c.unreadCount <= 0) return false;
+  if (folder.bots && c.isBot) return true;
+  if (folder.groups && c.threadType === "group") return true;
+  if (folder.channels && c.threadType === "channel") return true;
+  if ((folder.contacts || folder.nonContacts) && c.threadType === "user" && !c.isBot) return true;
+  return false;
+}
+
 export function filteredConversations(): Conversation[] {
   const rawQ = state.searchQuery.trim().toLowerCase();
   const cleanQ = rawQ.replace(/^@+/, "");
+  let activeFolder: { accountId: string; folder: TelegramFolder } | null = null;
+  if (state.selectedFolderKey.startsWith("folder:")) {
+    const parts = state.selectedFolderKey.split(":");
+    const fAccId = parts[1];
+    const fId = Number(parts[2]);
+    const found = (state.foldersByAccount[fAccId] || []).find((f) => f.id === fId);
+    if (found) activeFolder = { accountId: fAccId, folder: found };
+  }
+
   return state.conversations.filter((c) => {
     if (state.selectedAccountId && c.accountId !== state.selectedAccountId) return false;
     if (state.railView === "zalo" && c.platform !== "zalo") return false;
     if (state.railView === "telegram" && c.platform !== "telegram") return false;
     if (state.railView === "unread" && c.unreadCount <= 0) return false;
+
+    if (!rawQ) {
+      if (state.selectedFolderKey === "archived") {
+        if (!c.isArchived) return false;
+      } else if (activeFolder) {
+        if (!matchesTelegramFolder(c, activeFolder.accountId, activeFolder.folder)) return false;
+      }
+    }
 
     if (state.subFilter === "unread" && c.unreadCount <= 0) return false;
     if (state.subFilter === "user" && c.threadType !== "user") return false;

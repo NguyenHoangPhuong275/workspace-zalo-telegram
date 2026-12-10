@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const MAX_MESSAGES_PER_CONV = 200;
+const MAX_MESSAGES_PER_CONV = 400;
 const SAVE_DEBOUNCE_MS = 1200;
 
 function canonicalEmoji(raw) {
@@ -64,11 +64,14 @@ export class UnifiedStore {
     this.dataDir = dataDir;
     this.filePath = path.join(dataDir, "unified-store.json");
     this.state = {
-      version: 3,
+      version: 4,
       accounts: {},
       conversations: {},
       messages: {},
       libraries: {},
+      folders: {},
+      pinnedMessages: {},
+      quickReplies: [],
     };
     this._saveTimer = null;
     this._writing = false;
@@ -93,6 +96,13 @@ export class UnifiedStore {
           parsed.messages && typeof parsed.messages === "object" ? parsed.messages : {};
         this.state.libraries =
           parsed.libraries && typeof parsed.libraries === "object" ? parsed.libraries : {};
+        this.state.folders =
+          parsed.folders && typeof parsed.folders === "object" ? parsed.folders : {};
+        this.state.pinnedMessages =
+          parsed.pinnedMessages && typeof parsed.pinnedMessages === "object"
+            ? parsed.pinnedMessages
+            : {};
+        this.state.quickReplies = Array.isArray(parsed.quickReplies) ? parsed.quickReplies : [];
         for (const acc of Object.values(this.state.accounts)) {
           acc.status = "offline";
           acc.error = null;
@@ -225,10 +235,12 @@ export class UnifiedStore {
     const existed = Boolean(this.state.accounts[accountId]);
     delete this.state.accounts[accountId];
     delete this.state.libraries[accountId];
+    delete this.state.folders[accountId];
     for (const [convId, conv] of Object.entries(this.state.conversations)) {
       if (conv.accountId === accountId) {
         delete this.state.conversations[convId];
         delete this.state.messages[convId];
+        delete this.state.pinnedMessages[convId];
       }
     }
     this.saveNow();
@@ -387,6 +399,129 @@ export class UnifiedStore {
     conv.isMuted = Boolean(isMuted);
     this.scheduleSave();
     return conv;
+  }
+
+  setConversationPinned(convId, pinned) {
+    const conv = this.state.conversations[convId];
+    if (!conv) return null;
+    conv.pinned = Boolean(pinned);
+    this.scheduleSave();
+    return conv;
+  }
+
+  setConversationArchived(convId, isArchived) {
+    const conv = this.state.conversations[convId];
+    if (!conv) return null;
+    conv.isArchived = Boolean(isArchived);
+    this.scheduleSave();
+    return conv;
+  }
+
+  setConversationUnread(convId, unreadCount) {
+    const conv = this.state.conversations[convId];
+    if (!conv) return null;
+    conv.unreadCount = Math.max(0, Number(unreadCount || 0));
+    this.scheduleSave();
+    return conv;
+  }
+
+  setTelegramFolders(accountId, folders) {
+    this.state.folders[accountId] = Array.isArray(folders) ? folders : [];
+    this.scheduleSave();
+    return this.state.folders[accountId];
+  }
+
+  getAllFolders() {
+    return this.state.folders || {};
+  }
+
+  setPinnedMessages(convId, messages) {
+    const clean = (Array.isArray(messages) ? messages : [])
+      .filter((m) => m && m.id !== undefined)
+      .slice(0, 20)
+      .map((m) => ({
+        id: String(m.id),
+        senderName: String(m.senderName || (m.isSelf ? "Bạn" : "")),
+        text: String(m.text || (m.mediaType ? `[${m.mediaType}]` : "")),
+        timestamp: Number(m.timestamp || 0),
+      }));
+    if (clean.length === 0) {
+      delete this.state.pinnedMessages[convId];
+    } else {
+      this.state.pinnedMessages[convId] = clean;
+    }
+    this.scheduleSave();
+    return clean;
+  }
+
+  getPinnedMessages(convId) {
+    return this.state.pinnedMessages[convId] || [];
+  }
+
+  getAllPinnedMessages() {
+    return this.state.pinnedMessages || {};
+  }
+
+  listQuickReplies() {
+    return Array.isArray(this.state.quickReplies) ? this.state.quickReplies : [];
+  }
+
+  upsertQuickReply({ id, shortcut, title, text, source = "local" }) {
+    const list = this.listQuickReplies();
+    const cleanText = String(text || "").trim();
+    if (!cleanText) throw new Error("Nội dung tin nhắn nhanh không được để trống.");
+    const cleanShortcut = String(shortcut || "")
+      .replace(/^\/+/, "")
+      .trim()
+      .slice(0, 32);
+    const cleanTitle = String(title || cleanShortcut || cleanText.slice(0, 32)).trim();
+    const itemId = id ? String(id) : `qr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const idx = list.findIndex((q) => String(q.id) === itemId);
+    const record = {
+      id: itemId,
+      shortcut: cleanShortcut,
+      title: cleanTitle,
+      text: cleanText,
+      source: String(source || "local"),
+      updatedAt: Date.now(),
+    };
+    if (idx !== -1) list[idx] = record;
+    else list.unshift(record);
+    this.state.quickReplies = list.slice(0, 100);
+    this.saveNow();
+    return this.state.quickReplies;
+  }
+
+  mergeZaloQuickReplies(items) {
+    if (!Array.isArray(items) || items.length === 0) return this.listQuickReplies();
+    const list = this.listQuickReplies();
+    for (const raw of items) {
+      const text = String(raw?.message?.title || raw?.text || "").trim();
+      const shortcut = String(raw?.keyword || "").replace(/^\/+/, "").trim();
+      if (!text) continue;
+      const itemId = `zalo_qr_${String(raw.id || shortcut || text.slice(0, 16))}`;
+      const idx = list.findIndex((q) => String(q.id) === itemId);
+      const record = {
+        id: itemId,
+        shortcut,
+        title: shortcut ? `/${shortcut}` : text.slice(0, 28),
+        text,
+        source: "zalo",
+        updatedAt: Date.now(),
+      };
+      if (idx !== -1) list[idx] = record;
+      else list.push(record);
+    }
+    this.state.quickReplies = list.slice(0, 100);
+    this.scheduleSave();
+    return this.state.quickReplies;
+  }
+
+  deleteQuickReply(id) {
+    const sid = String(id || "");
+    this.state.quickReplies = this.listQuickReplies().filter((q) => String(q.id) !== sid);
+    this.saveNow();
+    return this.state.quickReplies;
   }
 
   setMessageMediaUrl(convId, msgId, mediaUrl) {

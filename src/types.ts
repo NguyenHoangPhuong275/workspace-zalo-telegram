@@ -6,6 +6,7 @@ export type AccountMode = "protocol" | "webview";
 export type RailView = "all" | "zalo" | "telegram" | "unread";
 export type ConvSubFilter = "all" | "unread" | "user" | "group";
 export type MediaDrawerTab = "emoji" | "sticker" | "gif";
+export type InfoDrawerTab = "members" | "media" | "files" | "links" | "pinned";
 
 export interface RenderFlags {
   header?: boolean;
@@ -15,6 +16,8 @@ export interface RenderFlags {
   chatMessages?: boolean;
   composer?: boolean;
   mediaDrawer?: boolean;
+  infoDrawer?: boolean;
+  contextMenu?: boolean;
   modal?: boolean;
   lightbox?: boolean;
   toast?: boolean;
@@ -76,6 +79,94 @@ export interface BotInfo {
   description: string;
   commands: BotCommandItem[];
   menuButton?: BotMenuButtonInfo;
+}
+
+export interface TelegramFolder {
+  id: number;
+  title: string;
+  emoticon: string;
+  includedChatIds: string[];
+  excludedChatIds: string[];
+  pinnedChatIds: string[];
+  contacts: boolean;
+  nonContacts: boolean;
+  groups: boolean;
+  channels: boolean;
+  bots: boolean;
+  excludeMuted: boolean;
+  excludeRead: boolean;
+  excludeArchived: boolean;
+}
+
+export interface PinnedMessageItem {
+  id: string;
+  senderName: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface QuickReplyItem {
+  id: string;
+  shortcut: string;
+  title: string;
+  text: string;
+  source: string;
+  updatedAt?: number;
+}
+
+export interface ChatMemberItem {
+  id: string;
+  name: string;
+  username: string;
+  avatar: string;
+  role: string;
+  isBot: boolean;
+}
+
+export interface ChatInfoData {
+  convId: string;
+  accountId: string;
+  peerId: string;
+  about: string;
+  membersCount: number;
+  inviteLink: string;
+  members: ChatMemberItem[];
+  sharedMedia: ChatMessage[];
+  sharedFiles: ChatMessage[];
+  sharedLinks: ChatMessage[];
+}
+
+export interface ContextMenuState {
+  kind: "message" | "conversation";
+  x: number;
+  y: number;
+  convId: string;
+  msgId?: string;
+}
+
+export interface ForwardModalState {
+  open: boolean;
+  sourceConvId: string;
+  msgId: string;
+  text: string;
+  search: string;
+  selectedConvIds: string[];
+  sending: boolean;
+}
+
+export interface NewChatModalState {
+  open: boolean;
+  platform: Platform;
+  query: string;
+  busy: boolean;
+  error: string | null;
+}
+
+export interface ZaloStickerItem {
+  id: number;
+  cateId: number;
+  type: number;
+  url: string;
 }
 
 export interface MessageReaction {
@@ -249,6 +340,9 @@ export interface BridgeStateResponse {
   accounts: PublicAccount[];
   conversations: Conversation[];
   libraries?: Record<string, TelegramLibraryState>;
+  folders?: Record<string, TelegramFolder[]>;
+  pinnedMessages?: Record<string, PinnedMessageItem[]>;
+  quickReplies?: QuickReplyItem[];
 }
 
 export interface AuthFlowPayload {

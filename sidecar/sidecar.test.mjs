@@ -592,6 +592,41 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     const stateWithBotInfo = await rpc("get_state");
     assert.equal(stateWithBotInfo.conversations[0].botInfo.commands[0].command, "start");
 
+    // Folders, pinned messages, quick replies, older history, and chat info sync
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "folders_ready",
+        folders: [{ id: 2, title: "My Shop", emoticon: "🛒", includedChatIds: ["777000"], excludedChatIds: [], pinnedChatIds: [] }],
+      },
+    });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "pinned_messages_ready",
+        peerId: "777000",
+        messages: [{ id: "102", senderName: "Telegram", text: "New alert", timestamp: 1700000009000 }],
+      },
+    });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "chat_archived_updated",
+        peerId: "777000",
+        isArchived: true,
+      },
+    });
+    const qrSaved = await rpc("quick_replies_save", { shortcut: "stk", text: "MB Bank 999999999" });
+    assert.equal(qrSaved.quickReplies.length, 1);
+    assert.equal(qrSaved.quickReplies[0].shortcut, "stk");
+    const stateFull = await rpc("get_state");
+    assert.equal(stateFull.folders[tgWeb.account.id][0].title, "My Shop");
+    assert.equal(stateFull.pinnedMessages[`${tgWeb.account.id}:777000`][0].id, "102");
+    assert.equal(stateFull.conversations[0].isArchived, true);
+    assert.equal(stateFull.quickReplies.length, 1);
+    const qrDel = await rpc("quick_replies_delete", { id: qrSaved.quickReplies[0].id });
+    assert.equal(qrDel.quickReplies.length, 0);
+
     // Modal QR flow for Telegram promotes pending account only upon login and cleans up on cancel
     const tgQrFlow = await rpc("telegram_start_qr", { label: "TG Modal" });
     assert.match(tgQrFlow.accountId, /^tg_web_[0-9a-f]{32}$/);

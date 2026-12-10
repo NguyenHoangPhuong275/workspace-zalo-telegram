@@ -9,6 +9,7 @@
   const MAX_CHATS_CACHE = 3000;
   const MAX_STICKERS_CACHE = 160;
   const MAX_GIFS_CACHE = 80;
+  const MAX_RAW_MSG_CACHE = 800;
 
   const usersById = new Map();
   const chatsById = new Map();
@@ -20,6 +21,7 @@
   const mediaQueue = [];
   const stickersById = new Map();
   const gifsById = new Map();
+  const rawMessagesByKey = new Map();
   const libMediaAttempted = new Set();
   const libMediaQueue = [];
   const botInfoFetched = new Set();
@@ -488,6 +490,10 @@
   function normalizeMsg(msg, isFullEdit) {
     if (!msg || msg.id === undefined || !msg.chatId) return null;
     const peerId = String(msg.chatId);
+    if (msg.content && typeof msg.content === 'object') {
+      rawMessagesByKey.set(peerId + ':' + String(msg.id), msg);
+      if (rawMessagesByKey.size > MAX_RAW_MSG_CACHE) trimMap(rawMessagesByKey, MAX_RAW_MSG_CACHE);
+    }
     const hasOutgoingFlag = msg.isOutgoing !== undefined;
     const isSelf = hasOutgoingFlag
       ? Boolean(msg.isOutgoing)
@@ -1196,6 +1202,7 @@
         if (!isPeriodic && (force || !fullSyncDone)) {
           // Kick off 100% pagination (all remaining active pages + all archived pages) asynchronously
           syncAllDialogsInBackground(res);
+          loadChatFoldersInternal();
         }
       } catch (err) {
         debugLog('syncFromWorker err=' + String((err && err.message) || err));
@@ -1437,9 +1444,11 @@
         break;
       }
       case 'updateChatNotifySettings': {
-        if (upd.id && upd.notifySettings) {
-          const pid = String(upd.id);
-          notifyById.set(pid, upd.notifySettings);
+        const pidRaw = upd.id || upd.chatId;
+        const ns = upd.notifySettings || upd.settings;
+        if (pidRaw && ns) {
+          const pid = String(pidRaw);
+          notifyById.set(pid, ns);
           pushSync({
             kind: 'mute_state',
             peerId: pid,
@@ -1448,13 +1457,32 @@
         }
         break;
       }
+      case 'updateChatPinned': {
+        if (upd.id !== undefined) {
+          const pid = String(upd.id);
+          const c = chatsById.get(pid);
+          if (c) c.isPinned = Boolean(upd.isPinned);
+          pushSync({
+            kind: 'chat_pinned_updated',
+            peerId: pid,
+            pinned: Boolean(upd.isPinned),
+          });
+        }
+        break;
+      }
       case 'updateThreadReadState': {
-        if (upd.chatId && upd.readState && typeof upd.readState.unreadCount === 'number') {
-          if (upd.threadId === undefined || upd.threadId === -1) {
+        if (upd.chatId && upd.readState && (upd.threadId === undefined || upd.threadId === -1)) {
+          if (typeof upd.readState.unreadCount === 'number') {
             pushSync({
               kind: 'read_state',
               peerId: String(upd.chatId),
               unreadCount: upd.readState.unreadCount,
+            });
+          } else if (typeof upd.readState.hasUnreadMark === 'boolean') {
+            pushSync({
+              kind: 'read_state',
+              peerId: String(upd.chatId),
+              unreadCount: upd.readState.hasUnreadMark ? 1 : 0,
             });
           }
         }
@@ -1637,6 +1665,50 @@
       : undefined;
   }
 
+  async function loadChatFoldersInternal() {
+    try {
+      if (!workerRef || !apiFullyReady) await waitForApiReady(14000);
+      if (!workerRef) return;
+      const res = await callWorker('fetchChatFolders', []);
+      if (!res || !res.byId) return;
+      const ordered = Array.isArray(res.orderedIds) ? res.orderedIds : Object.keys(res.byId).map(Number);
+      const folders = [];
+      for (let i = 0; i < ordered.length; i++) {
+        const fid = ordered[i];
+        if (!fid || fid === 0) continue;
+        const f = res.byId[fid] || res.byId[String(fid)];
+        if (!f) continue;
+        const rawTitle = f.title;
+        const title =
+          typeof rawTitle === 'string'
+            ? rawTitle
+            : rawTitle && typeof rawTitle.text === 'string'
+              ? rawTitle.text
+              : 'Thư mục #' + fid;
+        folders.push({
+          id: Number(f.id || fid),
+          title: title,
+          emoticon: f.emoticon ? String(f.emoticon) : '',
+          includedChatIds: Array.isArray(f.includedChatIds) ? f.includedChatIds.map(String) : [],
+          excludedChatIds: Array.isArray(f.excludedChatIds) ? f.excludedChatIds.map(String) : [],
+          pinnedChatIds: Array.isArray(f.pinnedChatIds) ? f.pinnedChatIds.map(String) : [],
+          contacts: Boolean(f.contacts),
+          nonContacts: Boolean(f.nonContacts),
+          groups: Boolean(f.groups),
+          channels: Boolean(f.channels),
+          bots: Boolean(f.bots),
+          excludeMuted: Boolean(f.excludeMuted),
+          excludeRead: Boolean(f.excludeRead),
+          excludeArchived: Boolean(f.excludeArchived),
+        });
+      }
+      debugLog('fetchChatFolders count=' + folders.length);
+      pushSync({ kind: 'folders_ready', folders: folders });
+    } catch (err) {
+      debugLog('fetchChatFolders err=' + String((err && err.message) || err));
+    }
+  }
+
   async function fetchBotInfoInternal(peerId, force) {
     const id = String(peerId);
     if (!id || id.indexOf('-') === 0) return;
@@ -1723,9 +1795,424 @@
         }
         debugLog('fetchHistory peer=' + id + ' count=' + list.length + ' inline=' + inlineCount + ' kb=' + kbCount);
         pushSync({ kind: 'history_batch', peerId: id, messages: list });
+        // Also fetch pinned messages for this conversation asynchronously
+        callWorker('fetchPinnedMessages', [{ chat: chat, threadId: -1 }])
+          .then(function (pinRes) {
+            if (!pinRes || !Array.isArray(pinRes.messages)) return;
+            const pinned = [];
+            for (let i = 0; i < pinRes.messages.length && i < 20; i++) {
+              const nm = normalizeMsg(pinRes.messages[i]);
+              if (nm) pinned.push(nm);
+            }
+            pushSync({ kind: 'pinned_messages_ready', peerId: id, messages: pinned });
+          })
+          .catch(function () {});
       } catch (err) {
         debugLog('fetchHistory err peer=' + peerId + ' ' + String(err));
       }
+    },
+    fetchOlderHistory: async function (peerId, offsetId, limit) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) return;
+        const off = Number(offsetId || 0);
+        const res = await callWorker('fetchMessages', [
+          { chat: chat, threadId: -1, offsetId: off > 0 ? off : undefined, limit: limit || 40 },
+        ]);
+        if (!res) return;
+        cacheUsersAny(res.users);
+        cacheChatsAny(res.chats);
+        const list = [];
+        if (Array.isArray(res.messages)) {
+          for (let i = 0; i < res.messages.length; i++) {
+            const nm = normalizeMsg(res.messages[i]);
+            if (nm) list.push(nm);
+          }
+        }
+        list.sort(function (a, b) { return a.timestamp - b.timestamp; });
+        let mediaQueued = 0;
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (list[i].senderId) queueAvatarFetch(list[i].senderId, false);
+          if (list[i].mediaFetchUrl && mediaQueued < 12) {
+            queueMsgMediaFetch(id, list[i].id, list[i].mediaFetchUrl, false);
+            mediaQueued++;
+          }
+        }
+        debugLog('fetchOlderHistory peer=' + id + ' offset=' + off + ' got=' + list.length);
+        pushSync({
+          kind: 'older_history_batch',
+          peerId: id,
+          messages: list,
+          hasMore: list.length >= Math.min(20, limit || 40),
+        });
+      } catch (err) {
+        debugLog('fetchOlderHistory err=' + String(err));
+        pushSync({ kind: 'older_history_batch', peerId: id, messages: [], hasMore: false });
+      }
+    },
+    editMessage: async function (peerId, messageId, newText) {
+      const id = String(peerId);
+      const numId = Number(messageId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat || !Number.isFinite(numId) || numId <= 0) {
+          throw new Error('Không tìm thấy tin nhắn cần chỉnh sửa.');
+        }
+        const raw = rawMessagesByKey.get(id + ':' + String(messageId)) || {
+          id: numId,
+          chatId: id,
+          date: Math.floor(Date.now() / 1000) - 60,
+          content: {},
+        };
+        await callWorker('editMessage', [{ chat: chat, message: raw, text: String(newText || '') }]);
+        pushSync({ kind: 'action_feedback', ok: true, message: 'Đã cập nhật tin nhắn.' });
+      } catch (err) {
+        pushSync({
+          kind: 'action_feedback',
+          ok: false,
+          message: 'Không sửa được tin nhắn: ' + String((err && err.message) || err),
+        });
+      }
+    },
+    deleteMessages: async function (peerId, messageIds, shouldDeleteForAll) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) throw new Error('Không tìm thấy hội thoại.');
+        const ids = (Array.isArray(messageIds) ? messageIds : [messageIds])
+          .map(Number)
+          .filter(function (n) { return Number.isFinite(n) && n > 0; });
+        if (ids.length === 0) return;
+        await callWorker('deleteMessages', [
+          { chat: chat, messageIds: ids, shouldDeleteForAll: Boolean(shouldDeleteForAll) },
+        ]);
+        pushSync({ kind: 'messages_deleted', peerId: id, msgIds: ids.map(String) });
+        pushSync({ kind: 'action_feedback', ok: true, message: 'Đã xóa tin nhắn.' });
+      } catch (err) {
+        pushSync({
+          kind: 'action_feedback',
+          ok: false,
+          message: 'Không xóa được tin nhắn: ' + String((err && err.message) || err),
+        });
+      }
+    },
+    forwardMessages: async function (fromPeerId, toPeerId, messageIds) {
+      const fromId = String(fromPeerId);
+      const toId = String(toPeerId);
+      try {
+        const fromChat = await ensureFullChat(fromId);
+        const toChat = await ensureFullChat(toId);
+        if (!fromChat || !toChat) throw new Error('Không tìm thấy hội thoại nguồn hoặc đích.');
+        const rawList = [];
+        const ids = Array.isArray(messageIds) ? messageIds : [messageIds];
+        for (let i = 0; i < ids.length; i++) {
+          const mid = String(ids[i]);
+          let raw = rawMessagesByKey.get(fromId + ':' + mid);
+          if (!raw) {
+            const numId = Number(mid);
+            if (Number.isFinite(numId) && numId > 0) {
+              const fetched = await callWorker('fetchMessage', [{ chat: fromChat, messageId: numId }]);
+              if (fetched && fetched.message) raw = fetched.message;
+            }
+          }
+          if (raw) rawList.push(raw);
+        }
+        if (rawList.length === 0) throw new Error('Không tìm thấy dữ liệu tin nhắn để chuyển tiếp.');
+        await callWorker('forwardMessages', [
+          { fromChat: fromChat, toChat: toChat, toThreadId: -1, messages: rawList },
+        ]);
+        pushSync({ kind: 'action_feedback', ok: true, message: 'Đã chuyển tiếp tin nhắn.' });
+      } catch (err) {
+        pushSync({
+          kind: 'action_feedback',
+          ok: false,
+          message: 'Không chuyển tiếp được tin nhắn: ' + String((err && err.message) || err),
+        });
+      }
+    },
+    pinMessage: async function (peerId, messageId, isUnpin) {
+      const id = String(peerId);
+      const numId = Number(messageId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat || !Number.isFinite(numId) || numId <= 0) throw new Error('Tin nhắn không hợp lệ.');
+        await callWorker('pinMessage', [
+          { chat: chat, messageId: numId, isUnpin: Boolean(isUnpin), isOneSide: false, isSilent: false },
+        ]);
+        const pinRes = await callWorker('fetchPinnedMessages', [{ chat: chat, threadId: -1 }]);
+        const pinned = [];
+        if (pinRes && Array.isArray(pinRes.messages)) {
+          for (let i = 0; i < pinRes.messages.length && i < 20; i++) {
+            const nm = normalizeMsg(pinRes.messages[i]);
+            if (nm) pinned.push(nm);
+          }
+        }
+        pushSync({ kind: 'pinned_messages_ready', peerId: id, messages: pinned });
+        pushSync({
+          kind: 'action_feedback',
+          ok: true,
+          message: isUnpin ? 'Đã bỏ ghim tin nhắn.' : 'Đã ghim tin nhắn.',
+        });
+      } catch (err) {
+        pushSync({
+          kind: 'action_feedback',
+          ok: false,
+          message: 'Không thể ghim/bỏ ghim tin nhắn: ' + String((err && err.message) || err),
+        });
+      }
+    },
+    fetchPinnedMessages: async function (peerId) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) return;
+        const pinRes = await callWorker('fetchPinnedMessages', [{ chat: chat, threadId: -1 }]);
+        const pinned = [];
+        if (pinRes && Array.isArray(pinRes.messages)) {
+          for (let i = 0; i < pinRes.messages.length && i < 20; i++) {
+            const nm = normalizeMsg(pinRes.messages[i]);
+            if (nm) pinned.push(nm);
+          }
+        }
+        pushSync({ kind: 'pinned_messages_ready', peerId: id, messages: pinned });
+      } catch (_) {}
+    },
+    toggleChatPinned: async function (peerId, shouldBePinned) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) throw new Error('Không tìm thấy hội thoại.');
+        await callWorker('toggleChatPinned', [{ chat: chat, shouldBePinned: Boolean(shouldBePinned) }]);
+        pushSync({ kind: 'chat_pinned_updated', peerId: id, pinned: Boolean(shouldBePinned) });
+        pushSync({
+          kind: 'action_feedback',
+          ok: true,
+          message: shouldBePinned ? 'Đã ghim hội thoại.' : 'Đã bỏ ghim hội thoại.',
+        });
+      } catch (err) {
+        pushSync({
+          kind: 'action_feedback',
+          ok: false,
+          message: 'Không thể ghim hội thoại: ' + String((err && err.message) || err),
+        });
+      }
+    },
+    setChatMuted: async function (peerId, mute) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) throw new Error('Không tìm thấy hội thoại.');
+        const mutedUntil = mute ? 2147483647 : 0;
+        await callWorker('updateChatNotifySettings', [
+          { chat: chat, settings: { mutedUntil: mutedUntil, shouldShowPreviews: true } },
+        ]);
+        notifyById.set(id, { mutedUntil: mutedUntil });
+        pushSync({ kind: 'mute_state', peerId: id, isMuted: Boolean(mute) });
+        pushSync({
+          kind: 'action_feedback',
+          ok: true,
+          message: mute ? 'Đã tắt thông báo hội thoại.' : 'Đã bật thông báo hội thoại.',
+        });
+      } catch (err) {
+        pushSync({
+          kind: 'action_feedback',
+          ok: false,
+          message: 'Không thay đổi được cài đặt thông báo: ' + String((err && err.message) || err),
+        });
+      }
+    },
+    toggleChatArchived: async function (peerId, archived) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) throw new Error('Không tìm thấy hội thoại.');
+        await callWorker('toggleChatArchived', [{ chat: chat, folderId: archived ? 1 : 0 }]);
+        const c = chatsById.get(id);
+        if (c) c.folderId = archived ? 1 : 0;
+        pushSync({ kind: 'chat_archived_updated', peerId: id, isArchived: Boolean(archived) });
+        pushSync({
+          kind: 'action_feedback',
+          ok: true,
+          message: archived ? 'Đã chuyển vào Lưu trữ.' : 'Đã bỏ lưu trữ hội thoại.',
+        });
+      } catch (err) {
+        pushSync({
+          kind: 'action_feedback',
+          ok: false,
+          message: 'Không thể lưu trữ hội thoại: ' + String((err && err.message) || err),
+        });
+      }
+    },
+    markChatUnread: async function (peerId, unread) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) return;
+        if (unread) {
+          await callWorker('toggleDialogUnread', [{ chat: chat, hasUnreadMark: true }]);
+          pushSync({ kind: 'read_state', peerId: id, unreadCount: 1 });
+        } else {
+          await callWorker('markMessageListRead', [{ chat: chat, threadId: -1, maxId: 0 }]);
+          await callWorker('toggleDialogUnread', [{ chat: chat, hasUnreadMark: false }]).catch(function () {});
+          pushSync({ kind: 'read_state', peerId: id, unreadCount: 0 });
+        }
+      } catch (_) {}
+    },
+    searchMessagesInChat: async function (peerId, query, filterType) {
+      const id = String(peerId);
+      const q = String(query || '').trim();
+      const fType = String(filterType || 'text');
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) return;
+        const res = await callWorker('searchMessagesInChat', [
+          { peer: chat, type: fType, query: q, threadId: -1, limit: 40 },
+        ]);
+        const list = [];
+        if (res) {
+          cacheUsersAny(res.users);
+          cacheChatsAny(res.chats);
+          if (Array.isArray(res.messages)) {
+            for (let i = 0; i < res.messages.length; i++) {
+              const nm = normalizeMsg(res.messages[i]);
+              if (nm) {
+                if (nm.mediaFetchUrl && i < 16) {
+                  queueMsgMediaFetch(id, nm.id, nm.mediaFetchUrl, true);
+                }
+                list.push(nm);
+              }
+            }
+          }
+        }
+        debugLog('searchMessagesInChat peer=' + id + ' type=' + fType + ' q=' + q + ' got=' + list.length);
+        pushSync({
+          kind: 'chat_search_messages_results',
+          peerId: id,
+          query: q,
+          filterType: fType,
+          totalCount: Number((res && res.totalCount) || list.length),
+          messages: list,
+        });
+      } catch (err) {
+        debugLog('searchMessagesInChat err=' + String(err));
+        pushSync({
+          kind: 'chat_search_messages_results',
+          peerId: id,
+          query: q,
+          filterType: fType,
+          totalCount: 0,
+          messages: [],
+        });
+      }
+    },
+    fetchChatInfo: async function (peerId) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) return;
+        const isPrivate = !id.startsWith('-');
+        const u = usersById.get(id);
+        const tasks = [
+          isPrivate
+            ? callWorker('fetchFullUser', [{ id: id, accessHash: chat.accessHash || (u && u.accessHash) || '' }])
+            : callWorker('fetchFullChat', [chat]),
+          callWorker('fetchPinnedMessages', [{ chat: chat, threadId: -1 }]),
+          callWorker('searchMessagesInChat', [{ peer: chat, type: 'media', query: '', threadId: -1, limit: 30 }]),
+          callWorker('searchMessagesInChat', [{ peer: chat, type: 'documents', query: '', threadId: -1, limit: 25 }]),
+          callWorker('searchMessagesInChat', [{ peer: chat, type: 'links', query: '', threadId: -1, limit: 25 }]),
+        ];
+        const isSupergroup = id.startsWith('-100') && chat.type !== 'chatTypeChannel';
+        if (isSupergroup) {
+          tasks.push(callWorker('fetchMembers', [{ chat: chat, memberFilter: 'recent', offset: 0 }]));
+        }
+        const settled = await Promise.allSettled(tasks);
+        const fullRes = settled[0].status === 'fulfilled' ? settled[0].value : null;
+        if (fullRes) {
+          cacheUsersAny(fullRes.users);
+          cacheChatsAny(fullRes.chats);
+        }
+        const fullInfo = (fullRes && fullRes.fullInfo) || {};
+        const about = String(fullInfo.about || (fullInfo.botInfo && fullInfo.botInfo.description) || '');
+        const rawMembers =
+          (settled[5] && settled[5].status === 'fulfilled' && settled[5].value && settled[5].value.members) ||
+          fullInfo.members ||
+          [];
+        const members = [];
+        for (let i = 0; i < rawMembers.length && members.length < 80; i++) {
+          const m = rawMembers[i];
+          const uid = String((m && (m.userId || m.id)) || '');
+          if (!uid) continue;
+          const mu = usersById.get(uid);
+          queueAvatarFetch(uid, i < 15);
+          members.push({
+            id: uid,
+            name: mu ? userDisplayName(mu) : uid,
+            username: extractUsername(null, mu),
+            avatar: avatarUrlById.get(uid) || '',
+            role: m.isOwner ? 'Chủ nhóm' : m.isAdmin ? 'Quản trị viên' : '',
+            isBot: isBotPeer(mu),
+          });
+        }
+
+        const extractMsgs = function (idx, queueMediaCount) {
+          if (settled[idx].status !== 'fulfilled' || !settled[idx].value) return [];
+          const val = settled[idx].value;
+          cacheUsersAny(val.users);
+          cacheChatsAny(val.chats);
+          const out = [];
+          const arr = Array.isArray(val.messages) ? val.messages : [];
+          for (let i = 0; i < arr.length; i++) {
+            const nm = normalizeMsg(arr[i]);
+            if (nm) {
+              if (nm.mediaFetchUrl && i < queueMediaCount) {
+                queueMsgMediaFetch(id, nm.id, nm.mediaFetchUrl, true);
+              }
+              out.push(nm);
+            }
+          }
+          return out;
+        };
+
+        const pinnedMessages = extractMsgs(1, 4);
+        const sharedMedia = extractMsgs(2, 18);
+        const sharedFiles = extractMsgs(3, 0);
+        const sharedLinks = extractMsgs(4, 0);
+
+        debugLog(
+          'fetchChatInfo peer=' + id +
+          ' members=' + members.length +
+          ' media=' + sharedMedia.length +
+          ' files=' + sharedFiles.length +
+          ' links=' + sharedLinks.length +
+          ' pinned=' + pinnedMessages.length
+        );
+        pushSync({
+          kind: 'chat_info_ready',
+          peerId: id,
+          about: about,
+          membersCount: Number(chat.membersCount || fullInfo.membersCount || members.length || 0),
+          inviteLink: fullInfo.inviteLink ? String(fullInfo.inviteLink) : '',
+          members: members,
+          pinnedMessages: pinnedMessages,
+          sharedMedia: sharedMedia,
+          sharedFiles: sharedFiles,
+          sharedLinks: sharedLinks,
+        });
+      } catch (err) {
+        debugLog('fetchChatInfo err peer=' + id + ' ' + String(err));
+      }
+    },
+    fetchChatFolders: function () {
+      return loadChatFoldersInternal();
+    },
+    sendTyping: async function (peerId) {
+      try {
+        const id = String(peerId);
+        const chat = resolveChatForWorker(id);
+        if (!workerRef || !apiFullyReady || needsFullAccessHash(id, chat)) return;
+        await callWorker('sendMessageAction', [{ peer: chat, threadId: -1, action: { type: 'typing' } }]);
+      } catch (_) {}
     },
     fetchBotInfo: function (peerId) {
       return fetchBotInfoInternal(peerId, true);

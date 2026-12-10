@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Zalo, ThreadType, LoginQRCallbackEventType, Reactions } from "zca-js";
+import { Zalo, ThreadType, LoginQRCallbackEventType, Reactions, MuteAction, MuteDuration } from "zca-js";
 import {
   emojiToZaloIcon,
   extractZaloMessagePayload,
@@ -540,6 +540,33 @@ export class ZaloAdapter {
     }
 
     try {
+      const [pinsRes, muteRes, quickRes] = await Promise.allSettled([
+        api.getPinConversations?.(),
+        api.getMute?.(),
+        api.getQuickMessageList?.(),
+      ]);
+      if (pinsRes.status === "fulfilled" && Array.isArray(pinsRes.value?.conversations)) {
+        for (const pid of pinsRes.value.conversations) {
+          const cid = this.store.makeConvId(accountId, String(pid));
+          this.store.setConversationPinned(cid, true);
+        }
+      }
+      if (muteRes.status === "fulfilled" && muteRes.value) {
+        const entries = [
+          ...(muteRes.value.chatEntries || []),
+          ...(muteRes.value.groupChatEntries || []),
+        ];
+        for (const entry of entries) {
+          if (entry?.id) this.store.setPeerMuted(accountId, String(entry.id), true);
+        }
+      }
+      if (quickRes.status === "fulfilled" && Array.isArray(quickRes.value?.items)) {
+        const merged = this.store.mergeZaloQuickReplies(quickRes.value.items);
+        this.emitEvent("quick_replies_updated", { quickReplies: merged });
+      }
+    } catch {}
+
+    try {
       api.listener?.requestOldMessages?.(ThreadType.User);
       api.listener?.requestOldMessages?.(ThreadType.Group);
       api.listener?.requestOldReactions?.(ThreadType.User);
@@ -624,6 +651,244 @@ export class ZaloAdapter {
     const res = this.store.toggleReaction(convId, msgId, remove ? "" : emoji, true, cliMsgId, false);
     if (res?.messages) this.emitEvent("messages_updated", { convId, messages: res.messages });
     return { ok: true };
+  }
+
+  async undoOrDeleteMessage(accountId, peerId, threadType, msgId, cliMsgId, uidFrom, recall = false) {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    if (recall) {
+      await entry.api.undo({ msgId: String(msgId), cliMsgId: String(cliMsgId || msgId) }, String(peerId), zType);
+    } else {
+      await entry.api.deleteMessage(
+        {
+          data: {
+            msgId: String(msgId),
+            cliMsgId: String(cliMsgId || msgId),
+            uidFrom: String(uidFrom || entry.ownId),
+          },
+          threadId: String(peerId),
+          type: zType,
+        },
+        true
+      );
+    }
+    const convId = this.store.makeConvId(accountId, peerId);
+    for (const cid of this.store.deleteMessages(accountId, peerId, [msgId, cliMsgId].filter(Boolean))) {
+      this.emitEvent("messages_updated", { convId: cid, messages: this.store.getMessages(cid) });
+    }
+    return { ok: true, convId };
+  }
+
+  async forwardMessage(accountId, targetPeerIds, targetThreadType, text) {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const zType = targetThreadType === "group" ? ThreadType.Group : ThreadType.User;
+    const ids = (Array.isArray(targetPeerIds) ? targetPeerIds : [targetPeerIds]).map(String).filter(Boolean);
+    if (ids.length === 0) throw new Error("Thiếu hội thoại đích.");
+    await entry.api.forwardMessage({ message: String(text || "") }, ids, zType);
+    return { ok: true };
+  }
+
+  async togglePinConversation(accountId, peerId, threadType, pinned) {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    await entry.api.setPinnedConversations(Boolean(pinned), String(peerId), zType);
+    const convId = this.store.makeConvId(accountId, peerId);
+    const conv = this.store.setConversationPinned(convId, Boolean(pinned));
+    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    return { ok: true, conversation: conv };
+  }
+
+  async setMuteConversation(accountId, peerId, threadType, mute) {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    await entry.api.setMute(
+      mute
+        ? { action: MuteAction.MUTE, duration: MuteDuration.FOREVER }
+        : { action: MuteAction.UNMUTE },
+      String(peerId),
+      zType
+    );
+    this.store.setPeerMuted(accountId, peerId, Boolean(mute));
+    const acc = this.store.getAccount(accountId);
+    if (acc) this.emitEvent("account_updated", this.store.toPublicAccount(acc));
+    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    return { ok: true };
+  }
+
+  async markUnread(accountId, peerId, threadType, unread) {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    if (unread) {
+      await entry.api.addUnreadMark(String(peerId), zType);
+    } else {
+      await entry.api.removeUnreadMark(String(peerId), zType);
+    }
+    const convId = this.store.makeConvId(accountId, peerId);
+    this.store.setConversationUnread(convId, unread ? 1 : 0);
+    const acc = this.store.getAccount(accountId);
+    if (acc) this.emitEvent("account_updated", this.store.toPublicAccount(acc));
+    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    return { ok: true };
+  }
+
+  async sendTyping(accountId, peerId, threadType) {
+    const entry = this.clients.get(accountId);
+    if (!entry) return { ok: false };
+    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    try {
+      await entry.api.sendTypingEvent(String(peerId), zType);
+    } catch {}
+    return { ok: true };
+  }
+
+  async fetchChatInfo(accountId, peerId, threadType) {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const { api } = entry;
+    const convId = this.store.makeConvId(accountId, peerId);
+    let about = "";
+    let membersCount = 0;
+    const members = [];
+
+    if (threadType === "group") {
+      try {
+        const gRes = await api.getGroupInfo(String(peerId));
+        const g = gRes?.gridInfoMap?.[String(peerId)];
+        if (g) {
+          about = String(g.desc || "");
+          const memberIds = (g.memberIds || (g.memVerList || []).map((v) => String(v).split("_")[0]))
+            .filter(Boolean)
+            .slice(0, 60);
+          membersCount = Number(g.totalMember || memberIds.length || 0);
+          const creatorId = String(g.creatorId || "");
+          const adminIds = new Set((g.adminIds || []).map(String));
+          if (memberIds.length > 0) {
+            const mRes = await api.getGroupMembersInfo(memberIds);
+            const profs = mRes?.profiles || {};
+            for (const uid of memberIds) {
+              const p = profs[uid];
+              members.push({
+                id: String(uid),
+                name: p?.displayName || p?.zaloName || String(uid),
+                username: "",
+                avatar: p?.avatar || "",
+                role: String(uid) === creatorId ? "Trưởng nhóm" : adminIds.has(String(uid)) ? "Phó nhóm" : "",
+                isBot: false,
+              });
+            }
+          }
+        }
+      } catch {}
+    } else {
+      try {
+        const uRes = await api.getUserInfo(String(peerId));
+        const prof = uRes?.changed_profiles?.[String(peerId)] || uRes?.unchanged_profiles?.[String(peerId)];
+        if (prof) {
+          about = [prof.status, prof.phoneNumber ? `SĐT: ${prof.phoneNumber}` : ""].filter(Boolean).join(" · ");
+        }
+      } catch {}
+    }
+
+    const msgs = this.store.getMessages(convId);
+    const sharedMedia = msgs.filter((m) => m.mediaUrl && (m.mediaType === "Ảnh" || m.mediaType === "Video" || m.mediaType === "GIF")).slice(-30).reverse();
+    const sharedFiles = msgs.filter((m) => m.mediaType === "Tệp").slice(-25).reverse();
+    const sharedLinks = msgs.filter((m) => /https?:\/\/\S+/i.test(m.text || "")).slice(-25).reverse();
+
+    const info = {
+      convId,
+      accountId,
+      peerId: String(peerId),
+      about,
+      membersCount,
+      inviteLink: "",
+      members,
+      sharedMedia,
+      sharedFiles,
+      sharedLinks,
+    };
+    this.emitEvent("chat_info_ready", info);
+    return info;
+  }
+
+  async findUserByPhone(accountId, phone) {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const cleanPhone = String(phone || "").replace(/[^\d+]/g, "").trim();
+    if (!cleanPhone) throw new Error("Vui lòng nhập số điện thoại hợp lệ.");
+    const user = await entry.api.findUser(cleanPhone);
+    const uid = String(user?.uid || user?.userId || "");
+    if (!uid) throw new Error("Không tìm thấy người dùng Zalo với số điện thoại này.");
+    const conv = this.store.upsertConversation({
+      accountId,
+      platform: "zalo",
+      peerId: uid,
+      threadType: "user",
+      title: user.display_name || user.zalo_name || cleanPhone,
+      avatar: user.avatar || "",
+    });
+    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    return { conversation: conv };
+  }
+
+  async searchStickers(accountId, keyword) {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const q = String(keyword || "").trim() || "vui";
+    const basic = await entry.api.searchSticker(q, 24);
+    const ids = (Array.isArray(basic) ? basic : [])
+      .map((s) => Number(s?.sticker_id || s?.id || 0))
+      .filter((n) => n > 0)
+      .slice(0, 24);
+    if (ids.length === 0) return { stickers: [] };
+    const details = await entry.api.getStickersDetail(ids);
+    const stickers = (Array.isArray(details) ? details : [])
+      .filter((d) => d && d.id)
+      .map((d) => ({
+        id: Number(d.id),
+        cateId: Number(d.cateId || 0),
+        type: Number(d.type || 0),
+        url: d.stickerWebpUrl || d.stickerUrl || d.stickerSpriteUrl || "",
+      }))
+      .filter((d) => d.url);
+    return { stickers };
+  }
+
+  async sendSticker(accountId, peerId, threadType, sticker) {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const res = await entry.api.sendSticker(
+      { id: Number(sticker.id), cateId: Number(sticker.cateId || 0), type: Number(sticker.type || 0) },
+      String(peerId),
+      zType
+    );
+    const msgId = String(res?.msgId || `local_${Date.now()}`);
+    const { message, conversation, replacedLocalId } = this.store.appendMessage(
+      {
+        id: msgId,
+        accountId,
+        platform: "zalo",
+        peerId: String(peerId),
+        threadType,
+        senderId: entry.ownId,
+        senderName: "Bạn",
+        senderAvatar: this.avatarByPeer.get(`${accountId}:${entry.ownId}`) || "",
+        isSelf: true,
+        text: "[Sticker]",
+        mediaType: "Sticker",
+        mediaUrl: sticker.url || null,
+        timestamp: Date.now(),
+        status: "sent",
+      },
+      { incrementUnread: false }
+    );
+    this.emitEvent("message_new", { message, conversation, replaceLocalId: replacedLocalId });
+    return { message, conversation };
   }
 
   async disconnectAccount(accountId) {

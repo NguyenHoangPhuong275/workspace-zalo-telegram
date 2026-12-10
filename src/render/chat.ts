@@ -139,28 +139,81 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
           : `<span>${conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân"}</span>`;
 
   return `
-    <div class="chat-header-left">
-      ${renderAvatar(conv.title, conv.avatar, conv.platform, { size: "md", seed: conv.peerId, isOnline: Boolean(conv.isOnline) })}
-      <div style="min-width:0">
-        <div class="chat-header-title-row">
-          <span class="chat-header-title">${escapeHtml(conv.title)}</span>
-          ${conv.isBot ? `<span class="bot-tag">BOT</span>` : ""}
-          ${conv.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
-          ${conv.isMuted ? `<span class="conv-muted-icon" title="Đã tắt thông báo">${ICONS.muted}</span>` : ""}
-        </div>
-        <div class="chat-header-sub">
-          ${subStatusHtml}
-          <span>·</span>
-          <span>${conv.platform === "zalo" ? "Zalo" : "Telegram"} (${escapeHtml(acc?.label || conv.accountId)})</span>
-          ${(conv.tags || []).map((t) => `<span class="user-tag">${escapeHtml(t)}</span>`).join("")}
+    <div class="chat-header-main">
+      <div class="chat-header-left">
+        ${renderAvatar(conv.title, conv.avatar, conv.platform, { size: "md", seed: conv.peerId, isOnline: Boolean(conv.isOnline) })}
+        <div style="min-width:0">
+          <div class="chat-header-title-row">
+            <span class="chat-header-title">${escapeHtml(conv.title)}</span>
+            ${conv.isBot ? `<span class="bot-tag">BOT</span>` : ""}
+            ${conv.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
+            ${conv.isMuted ? `<span class="conv-muted-icon" title="Đã tắt thông báo">${ICONS.muted}</span>` : ""}
+          </div>
+          <div class="chat-header-sub">
+            ${subStatusHtml}
+            <span>·</span>
+            <span>${conv.platform === "zalo" ? "Zalo" : "Telegram"} (${escapeHtml(acc?.label || conv.accountId)})</span>
+            ${(conv.tags || []).map((t) => `<span class="user-tag">${escapeHtml(t)}</span>`).join("")}
+          </div>
         </div>
       </div>
+      <div class="chat-header-actions">
+        ${tagEditorHtml}
+        <button class="icon-btn ${state.inChatSearchOpen ? "active" : ""}" title="Tìm tin nhắn trong hội thoại (Ctrl+F)" data-action="toggle-inchat-search">${ICONS.search}</button>
+        <button class="icon-btn ${conv.isMuted ? "active" : ""}" title="${conv.isMuted ? "Bật thông báo" : "Tắt thông báo"}" data-action="conv-toggle-mute" data-conv-id="${escapeHtml(conv.id)}">${conv.isMuted ? ICONS.muted : ICONS.bell}</button>
+        <button class="icon-btn" data-action="refresh-messages" title="Tải lại tin nhắn">${ICONS.refresh}</button>
+        <button class="icon-btn ${state.infoDrawerOpen ? "active" : ""}" title="Thông tin hội thoại" data-action="toggle-info-drawer">${ICONS.info}</button>
+      </div>
     </div>
-    <div class="chat-header-actions">
-      ${tagEditorHtml}
-      <button class="icon-btn" data-action="refresh-messages" title="Tải lại tin nhắn">${ICONS.refresh}</button>
-    </div>
+    ${renderChatBannersHtml(conv)}
   `;
+}
+
+function renderChatBannersHtml(conv: Conversation): string {
+  const pinned = state.pinnedByConv[conv.id] || [];
+  let pinHtml = "";
+  if (pinned.length > 0) {
+    const idx = Math.min(state.pinnedIndexByConv[conv.id] || 0, pinned.length - 1);
+    const cur = pinned[idx];
+    pinHtml = `
+      <div class="pinned-banner">
+        <button class="pinned-banner-body" data-action="cycle-pinned-msg" data-msg-id="${escapeHtml(cur.id)}">
+          <span class="pinned-bar-accent"></span>
+          <div class="pinned-bar-text">
+            <div class="pinned-bar-label">Tin nhắn đã ghim${pinned.length > 1 ? ` #${idx + 1}/${pinned.length}` : ""}</div>
+            <div class="pinned-bar-snippet">${escapeHtml(cur.text || "[Tin nhắn]")}</div>
+          </div>
+        </button>
+        <button class="icon-btn" title="Xem tất cả tin ghim" data-action="open-pinned-tab">${ICONS.pin}</button>
+      </div>
+    `;
+  }
+
+  let searchHtml = "";
+  if (state.inChatSearchOpen) {
+    const total = state.inChatSearchResults.length;
+    const curIdx = total > 0 ? Math.min(state.inChatSearchIndex, total - 1) + 1 : 0;
+    searchHtml = `
+      <div class="inchat-search-bar">
+        <span class="inchat-search-icon">${ICONS.search}</span>
+        <input
+          id="inchat-search-input"
+          class="inchat-search-input"
+          type="text"
+          placeholder="Tìm tin nhắn trong ${escapeHtml(conv.title)}..."
+          value="${escapeHtml(state.inChatSearchQuery)}"
+        />
+        <span class="inchat-search-count">
+          ${state.inChatSearchLoading ? "Đang tìm..." : state.inChatSearchQuery.trim() ? `${curIdx}/${total}` : ""}
+        </span>
+        <button class="icon-btn" title="Kết quả trước" data-action="inchat-search-prev" ${total === 0 ? "disabled" : ""}>${ICONS.chevronUp}</button>
+        <button class="icon-btn" title="Kết quả sau" data-action="inchat-search-next" ${total === 0 ? "disabled" : ""}>${ICONS.chevronDown}</button>
+        <button class="icon-btn" title="Đóng tìm kiếm (Esc)" data-action="toggle-inchat-search">${ICONS.close}</button>
+      </div>
+    `;
+  }
+
+  return `${pinHtml}${searchHtml}`;
 }
 
 export function renderMessagesHtml(conv: Conversation | undefined): string {
@@ -188,7 +241,18 @@ export function renderMessagesHtml(conv: Conversation | undefined): string {
   }
 
   let lastDateLabel = "";
-  return msgs
+  const loadOlderHtml =
+    conv.platform === "telegram" && msgs.length >= 25 && state.hasMoreOlderByConv[conv.id] !== false
+      ? `
+        <div class="load-older-wrap">
+          <button class="load-older-btn" data-action="load-older-history" ${state.loadingOlderByConv[conv.id] ? "disabled" : ""}>
+            ${state.loadingOlderByConv[conv.id] ? "Đang tải tin nhắn cũ hơn..." : "Tải thêm tin nhắn cũ hơn"}
+          </button>
+        </div>
+      `
+      : "";
+
+  return loadOlderHtml + msgs
     .map((m, idx) => {
       const prev = idx > 0 ? msgs[idx - 1] : null;
       const next = idx + 1 < msgs.length ? msgs[idx + 1] : null;
@@ -305,12 +369,12 @@ export function renderMessagesHtml(conv: Conversation | undefined): string {
       const hoverBar = `<div class="msg-hover-bar">${QUICK_REACTIONS.map((em) => {
         const canon = canonicalReactionEmoji(em);
         return `<button class="hover-react-btn" title="Thả ${em}" data-action="toggle-reaction" data-msg-id="${escapeHtml(m.id)}" data-cli-msg-id="${escapeHtml(m.cliMsgId || "")}" data-emoji="${escapeHtml(canon)}" data-is-self="${selfEmojis.has(canon) ? "1" : "0"}">${em}</button>`;
-      }).join("")}<button class="hover-act-btn" title="Tất cả cảm xúc" data-action="toggle-more-reactions" data-msg-id="${escapeHtml(m.id)}">${ICONS.plus}</button><span class="hover-bar-sep"></span><button class="hover-act-btn" title="Trả lời" data-action="start-reply" data-msg-id="${escapeHtml(m.id)}" data-sender="${escapeHtml(m.isSelf ? "Bạn" : m.senderName || conv.title)}" data-text="${escapeHtml((m.text || (m.mediaType ? `[${m.mediaType}]` : "")).slice(0, 120))}">${ICONS.reply}</button><button class="hover-act-btn" title="Sao chép" data-action="copy-msg" data-text="${escapeHtml(m.text || "")}">${ICONS.copy}</button></div>`;
+      }).join("")}<button class="hover-act-btn" title="Tất cả cảm xúc" data-action="toggle-more-reactions" data-msg-id="${escapeHtml(m.id)}">${ICONS.plus}</button><span class="hover-bar-sep"></span><button class="hover-act-btn" title="Trả lời" data-action="start-reply" data-msg-id="${escapeHtml(m.id)}" data-sender="${escapeHtml(m.isSelf ? "Bạn" : m.senderName || conv.title)}" data-text="${escapeHtml((m.text || (m.mediaType ? `[${m.mediaType}]` : "")).slice(0, 120))}">${ICONS.reply}</button><button class="hover-act-btn" title="Chuyển tiếp" data-action="open-forward" data-conv-id="${escapeHtml(conv.id)}" data-msg-id="${escapeHtml(m.id)}">${ICONS.forward}</button><button class="hover-act-btn" title="Thao tác khác (chuột phải)" data-action="open-msg-menu" data-conv-id="${escapeHtml(conv.id)}" data-msg-id="${escapeHtml(m.id)}">${ICONS.moreDots}</button></div>`;
 
       const inlineKbHtml = renderInlineKeyboardHtml(m.id, m.inlineButtons);
       const hasInlineKb = Boolean(inlineKbHtml);
 
-      return `${divider}<div id="msg-row-${escapeHtml(m.id)}" class="msg-group-row ${m.isSelf ? "outgoing" : "incoming"} ${conv.platform} ${isGroupStart ? "group-start" : ""} ${isGroupEnd ? "group-end" : ""}" style="${moreOpen ? "z-index:35;" : ""}">${avatarSlot}<div class="msg-bubble-col${hasInlineKb ? " has-inline-kb" : ""}">${morePopover}${hoverBar}<div class="msg-bubble ${isSticker ? "is-sticker" : ""}">${showSenderName ? `<div class="msg-sender-name" style="color:${senderPal.text}">${escapeHtml(m.senderName)}</div>` : ""}${quoteHtml}${mediaHtml}${bodyText ? `<span class="msg-text-body">${renderFormattedMessageText(bodyText, m.entities, conv.platform === "telegram")}</span>` : ""}<span class="msg-inline-meta">${m.isEdited ? `<span class="msg-edited-tag">đã sửa</span>` : ""}<span>${timeStr}</span>${m.isSelf ? renderMessageTicks(m.status) : ""}</span>${reactionsHtml}</div>${inlineKbHtml}</div></div>`;
+      return `${divider}<div id="msg-row-${escapeHtml(m.id)}" class="msg-group-row ${m.isSelf ? "outgoing" : "incoming"} ${conv.platform} ${isGroupStart ? "group-start" : ""} ${isGroupEnd ? "group-end" : ""}" style="${moreOpen ? "z-index:35;" : ""}">${avatarSlot}<div class="msg-bubble-col${hasInlineKb ? " has-inline-kb" : ""}">${morePopover}${hoverBar}<div class="msg-bubble ${isSticker ? "is-sticker" : ""}" data-ctx-msg-id="${escapeHtml(m.id)}" data-ctx-conv-id="${escapeHtml(conv.id)}">${showSenderName ? `<div class="msg-sender-name" style="color:${senderPal.text}">${escapeHtml(m.senderName)}</div>` : ""}${quoteHtml}${mediaHtml}${bodyText ? `<span class="msg-text-body">${renderFormattedMessageText(bodyText, m.entities, conv.platform === "telegram")}</span>` : ""}<span class="msg-inline-meta">${m.isEdited ? `<span class="msg-edited-tag">đã sửa</span>` : ""}<span>${timeStr}</span>${m.isSelf ? renderMessageTicks(m.status) : ""}</span>${reactionsHtml}</div>${inlineKbHtml}</div></div>`;
     })
     .join("");
 }
@@ -320,6 +384,7 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
   const acc = accountById(conv.accountId);
   const draft = state.draftByConv[conv.id] || "";
   const reply = state.replyByConv[conv.id] || null;
+  const editingMsg = state.editingMsgByConv[conv.id] || null;
   const attachment = state.attachmentByConv[conv.id] || null;
   const isOffline = !acc || acc.status !== "online";
   const msgs = state.messagesByConv[conv.id] || [];
@@ -407,12 +472,73 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
     `
     : "";
 
-  const placeholderText = state.uploadingFile
-    ? "Đang chuẩn bị tệp đính kèm..."
-    : replyKb?.placeholder || `Nhắn tin tới ${conv.title}...`;
+  const placeholderText = editingMsg
+    ? "Nhập nội dung mới để lưu chỉnh sửa (Enter)..."
+    : state.uploadingFile
+      ? "Đang chuẩn bị tệp đính kèm..."
+      : replyKb?.placeholder || `Nhắn tin tới ${conv.title}...`;
+
+  const qrFiltered = state.quickReplies.filter((q) => {
+    const f = state.quickReplyFilter.trim().toLowerCase();
+    if (!f) return true;
+    return (
+      q.shortcut.toLowerCase().includes(f) ||
+      q.title.toLowerCase().includes(f) ||
+      q.text.toLowerCase().includes(f)
+    );
+  });
+
+  const quickReplyPopoverHtml = state.quickReplyOpen
+    ? `
+      <div class="quick-reply-popover" id="quick-reply-popover">
+        <div class="bot-cmd-head">
+          <span>Tin nhắn nhanh (${state.quickReplies.length})</span>
+          <button class="link-btn" data-action="toggle-add-quick-reply">${state.quickReplyAdding ? "Đóng form" : "+ Thêm mẫu"}</button>
+        </div>
+        ${
+          state.quickReplyAdding
+            ? `
+              <div class="qr-add-form">
+                <input id="qr-shortcut-input" class="field-input" style="height:30px;font-size:12px;" placeholder="Phím tắt (VD: stk, gia, bh)" />
+                <textarea id="qr-text-input" class="field-textarea" style="min-height:62px;font-size:12.5px;" placeholder="Nội dung tin nhắn mẫu..."></textarea>
+                <button class="btn-primary accent-telegram" style="height:32px;font-size:12.5px;" data-action="save-quick-reply">Lưu mẫu tin nhắn nhanh</button>
+              </div>
+            `
+            : `
+              <div class="qr-search-wrap">
+                <input id="qr-filter-input" class="media-search-input" type="text" placeholder="Lọc nhanh theo từ khóa hoặc /phím tắt..." value="${escapeHtml(state.quickReplyFilter)}" />
+              </div>
+              <div class="bot-cmd-list">
+                ${
+                  qrFiltered.length > 0
+                    ? qrFiltered
+                        .map(
+                          (q) => `
+                            <div class="qr-item-row">
+                              <button class="qr-item-main" data-action="use-quick-reply" data-qr-id="${escapeHtml(q.id)}">
+                                <div class="qr-item-head">
+                                  <span class="bot-cmd-name">${q.shortcut ? `/${escapeHtml(q.shortcut)}` : escapeHtml(q.title)}</span>
+                                  ${q.source === "zalo" ? `<span class="account-tag">Zalo</span>` : ""}
+                                </div>
+                                <span class="bot-cmd-desc">${escapeHtml(q.text)}</span>
+                              </button>
+                              <button class="icon-btn" title="Xóa mẫu" data-action="delete-quick-reply" data-qr-id="${escapeHtml(q.id)}">${ICONS.trash}</button>
+                            </div>
+                          `
+                        )
+                        .join("")
+                    : `<div class="drawer-empty">Chưa có mẫu tin nhắn nhanh nào. Bấm "+ Thêm mẫu" để tạo.</div>`
+                }
+              </div>
+            `
+        }
+      </div>
+    `
+    : "";
 
   return `
     ${botMenuPopoverHtml}
+    ${quickReplyPopoverHtml}
     ${
       isOffline && acc
         ? `
@@ -424,6 +550,19 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
         : ""
     }
     ${startBarHtml}
+    ${
+      editingMsg
+        ? `
+          <div class="reply-strip edit-strip">
+            <div class="reply-strip-info">
+              <div class="reply-strip-label">Đang chỉnh sửa tin nhắn</div>
+              <div class="reply-strip-text">${escapeHtml(editingMsg.text)}</div>
+            </div>
+            <button class="icon-btn" title="Hủy chỉnh sửa (Esc)" data-action="cancel-edit-msg">${ICONS.close}</button>
+          </div>
+        `
+        : ""
+    }
     ${
       reply
         ? `
@@ -469,11 +608,18 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
       }
       <button
         class="composer-tool-btn"
-        title="Đính kèm ảnh hoặc tệp (hoặc dán ảnh Ctrl+V)"
+        title="Đính kèm ảnh hoặc tệp (hoặc kéo thả / dán Ctrl+V)"
         data-action="pick-file"
         ${state.uploadingFile || state.sendingMessage ? "disabled" : ""}
       >
         ${ICONS.paperclip}
+      </button>
+      <button
+        class="composer-tool-btn ${state.quickReplyOpen ? "active" : ""}"
+        title="Tin nhắn nhanh / Mẫu trả lời sẵn"
+        data-action="toggle-quick-reply"
+      >
+        ${ICONS.zap}
       </button>
       <textarea
         id="composer-input"

@@ -14,11 +14,54 @@ export function getConversationHeading(): string {
 }
 
 export function renderFilterPillsHtml(): string {
+  const folderEntries: { key: string; label: string; icon?: string }[] = [];
+  if (state.railView !== "zalo") {
+    for (const [accId, list] of Object.entries(state.foldersByAccount)) {
+      if (state.selectedAccountId && state.selectedAccountId !== accId) continue;
+      for (const f of list || []) {
+        folderEntries.push({
+          key: `folder:${accId}:${f.id}`,
+          label: `${f.emoticon ? `${f.emoticon} ` : ""}${f.title}`,
+        });
+      }
+    }
+  }
+  const archivedCount = state.conversations.filter(
+    (c) =>
+      c.isArchived &&
+      (!state.selectedAccountId || c.accountId === state.selectedAccountId) &&
+      (state.railView !== "zalo" || c.platform === "zalo")
+  ).length;
+
+  const foldersHtml =
+    folderEntries.length > 0 || archivedCount > 0
+      ? `
+        <div class="folder-strip">
+          <button class="folder-chip ${state.selectedFolderKey === "all" ? "active" : ""}" data-action="select-folder" data-folder-key="all">Chính</button>
+          ${folderEntries
+            .map(
+              (f) => `
+                <button class="folder-chip ${state.selectedFolderKey === f.key ? "active" : ""}" data-action="select-folder" data-folder-key="${escapeHtml(f.key)}">${escapeHtml(f.label)}</button>
+              `
+            )
+            .join("")}
+          ${
+            archivedCount > 0
+              ? `<button class="folder-chip ${state.selectedFolderKey === "archived" ? "active" : ""}" data-action="select-folder" data-folder-key="archived">${ICONS.archive}<span>Lưu trữ (${archivedCount})</span></button>`
+              : ""
+          }
+        </div>
+      `
+      : "";
+
   return `
-    <button class="filter-pill ${state.subFilter === "all" ? "active" : ""}" data-action="set-subfilter" data-filter="all">Tất cả</button>
-    <button class="filter-pill ${state.subFilter === "unread" ? "active" : ""}" data-action="set-subfilter" data-filter="unread">Chưa đọc</button>
-    <button class="filter-pill ${state.subFilter === "user" ? "active" : ""}" data-action="set-subfilter" data-filter="user">Cá nhân</button>
-    <button class="filter-pill ${state.subFilter === "group" ? "active" : ""}" data-action="set-subfilter" data-filter="group">Nhóm</button>
+    <div class="filter-pills-row">
+      <button class="filter-pill ${state.subFilter === "all" ? "active" : ""}" data-action="set-subfilter" data-filter="all">Tất cả</button>
+      <button class="filter-pill ${state.subFilter === "unread" ? "active" : ""}" data-action="set-subfilter" data-filter="unread">Chưa đọc</button>
+      <button class="filter-pill ${state.subFilter === "user" ? "active" : ""}" data-action="set-subfilter" data-filter="user">Cá nhân</button>
+      <button class="filter-pill ${state.subFilter === "group" ? "active" : ""}" data-action="set-subfilter" data-filter="group">Nhóm</button>
+    </div>
+    ${foldersHtml}
   `;
 }
 
