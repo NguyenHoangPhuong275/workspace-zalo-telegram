@@ -42,6 +42,25 @@ export const telegramApi = {
     invoke<void>("telegram_send_sticker", { accountId, peerId, stickerId, replyToId }),
   sendGif: (accountId: string, peerId: string, gifId: string, replyToId: string | null) =>
     invoke<void>("telegram_send_gif", { accountId, peerId, gifId, replyToId }),
+  clickInlineButton: (params: {
+    accountId: string;
+    peerId: string;
+    messageId: string;
+    buttonType: string;
+    dataOrUrl?: string;
+  }) => invoke<void>("telegram_click_inline_button", params),
+  openBotMenuWebView: (accountId: string, peerId: string, url: string) =>
+    invoke<void>("telegram_open_bot_menu_webview", { accountId, peerId, url }),
+  startBot: (accountId: string, peerId: string, startParam?: string) =>
+    invoke<void>("telegram_start_bot", { accountId, peerId, startParam: startParam || "" }),
+  fetchBotInfo: (accountId: string, peerId: string) =>
+    invoke<void>("telegram_fetch_bot_info", { accountId, peerId }),
+  resolveUsername: (accountId: string, username: string, startParam?: string) =>
+    invoke<void>("telegram_resolve_username", {
+      accountId,
+      username,
+      startParam: startParam || "",
+    }),
 };
 
 export async function stageUploadFile(filename: string, bytes: number[]) {

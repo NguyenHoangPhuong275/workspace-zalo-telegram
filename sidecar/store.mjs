@@ -280,6 +280,15 @@ export class UnifiedStore {
           : Number(existing.membersCount || 0),
       isVerified:
         conv.isVerified !== undefined ? Boolean(conv.isVerified) : Boolean(existing.isVerified),
+      botInfo: conv.botInfo !== undefined ? conv.botInfo : existing.botInfo || null,
+      activeReplyKeyboard:
+        conv.activeReplyKeyboard !== undefined
+          ? conv.activeReplyKeyboard
+          : existing.activeReplyKeyboard || null,
+      replyKeyboardUpdatedAt:
+        conv.replyKeyboardUpdatedAt !== undefined
+          ? Number(conv.replyKeyboardUpdatedAt || 0)
+          : Number(existing.replyKeyboardUpdatedAt || 0),
       tags: Array.isArray(conv.tags) ? conv.tags : existing.tags || [],
     };
     this.state.conversations[convId] = merged;
@@ -359,6 +368,15 @@ export class UnifiedStore {
     const conv = this.state.conversations[this.makeConvId(accountId, peerId)];
     if (!conv || Boolean(conv.isOnline) === Boolean(isOnline)) return null;
     conv.isOnline = Boolean(isOnline);
+    this.scheduleSave();
+    return conv;
+  }
+
+  setBotInfo(accountId, peerId, botInfo) {
+    const conv = this.state.conversations[this.makeConvId(accountId, peerId)];
+    if (!conv) return null;
+    conv.botInfo = botInfo;
+    conv.isBot = true;
     this.scheduleSave();
     return conv;
   }
@@ -498,12 +516,40 @@ export class UnifiedStore {
 
   _normalizeMessage(msg, convId, list, prev) {
     const senderAvatar = msg.senderAvatar || prev?.senderAvatar || "";
-    const mediaUrl = msg.mediaUrl || prev?.mediaUrl || null;
+    const mediaUrl =
+      msg.isFullEdit && msg.mediaUrl === undefined && !msg.mediaType
+        ? null
+        : msg.mediaUrl || prev?.mediaUrl || null;
     const reactions =
       msg.reactions !== undefined ? normalizeReactions(msg.reactions) : prev?.reactions || [];
     const replyTo = normalizeReplyTo(msg, list) || prev?.replyTo || null;
     const replyToId =
       replyTo?.id || (msg.replyToId ? String(msg.replyToId) : prev?.replyToId || null);
+    const isSelf =
+      msg.preserveIsSelf && prev !== null && prev !== undefined
+        ? Boolean(prev.isSelf)
+        : Boolean(msg.isSelf);
+    const entities = msg.isFullEdit
+      ? Array.isArray(msg.entities)
+        ? msg.entities
+        : []
+      : Array.isArray(msg.entities) && msg.entities.length > 0
+        ? msg.entities
+        : prev?.entities || [];
+    const inlineButtons = msg.isFullEdit
+      ? Array.isArray(msg.inlineButtons)
+        ? msg.inlineButtons
+        : []
+      : Array.isArray(msg.inlineButtons) && msg.inlineButtons.length > 0
+        ? msg.inlineButtons
+        : prev?.inlineButtons || [];
+    const keyboardButtons = msg.isFullEdit
+      ? Array.isArray(msg.keyboardButtons)
+        ? msg.keyboardButtons
+        : []
+      : Array.isArray(msg.keyboardButtons) && msg.keyboardButtons.length > 0
+        ? msg.keyboardButtons
+        : prev?.keyboardButtons || [];
 
     return {
       id: String(msg.id),
@@ -513,12 +559,28 @@ export class UnifiedStore {
       platform: msg.platform,
       peerId: String(msg.peerId),
       senderId: String(msg.senderId || prev?.senderId || ""),
-      senderName: msg.senderName || prev?.senderName || "",
+      senderName: isSelf ? "Bạn" : msg.senderName || prev?.senderName || "",
       senderAvatar,
-      isSelf: Boolean(msg.isSelf),
+      isSelf,
+      isEdited: Boolean(msg.isEdited || prev?.isEdited),
       text: msg.text !== undefined ? msg.text : prev?.text || "",
+      entities,
       mediaType: msg.mediaType !== undefined ? msg.mediaType : prev?.mediaType || null,
       mediaUrl,
+      inlineButtons,
+      keyboardButtons,
+      keyboardPlaceholder:
+        msg.keyboardPlaceholder !== undefined
+          ? String(msg.keyboardPlaceholder || "")
+          : prev?.keyboardPlaceholder || "",
+      isKeyboardSingleUse:
+        msg.isKeyboardSingleUse !== undefined
+          ? Boolean(msg.isKeyboardSingleUse)
+          : Boolean(prev?.isKeyboardSingleUse),
+      shouldHideKeyboardButtons:
+        msg.shouldHideKeyboardButtons !== undefined
+          ? Boolean(msg.shouldHideKeyboardButtons)
+          : Boolean(prev?.shouldHideKeyboardButtons),
       timestamp: Number(msg.timestamp || prev?.timestamp || Date.now()),
       replyToId,
       replyTo,
@@ -542,6 +604,25 @@ export class UnifiedStore {
     const removedId = String(list[dupIdx].id);
     list.splice(dupIdx, 1);
     return removedId;
+  }
+
+  _syncReplyKeyboardOnConv(conv, normalized) {
+    if (!conv || normalized.isSelf) return;
+    const msgTs = Number(normalized.timestamp || 0);
+    const prevTs = Number(conv.replyKeyboardUpdatedAt || 0);
+    if (msgTs < prevTs) return;
+    if (normalized.shouldHideKeyboardButtons) {
+      conv.activeReplyKeyboard = null;
+      conv.replyKeyboardUpdatedAt = msgTs;
+    } else if (Array.isArray(normalized.keyboardButtons) && normalized.keyboardButtons.length > 0) {
+      conv.activeReplyKeyboard = {
+        rows: normalized.keyboardButtons,
+        placeholder: normalized.keyboardPlaceholder || "",
+        singleUse: Boolean(normalized.isKeyboardSingleUse),
+        sourceMsgId: String(normalized.id),
+      };
+      conv.replyKeyboardUpdatedAt = msgTs;
+    }
   }
 
   appendMessage(msg, { incrementUnread = false } = {}) {
@@ -604,6 +685,7 @@ export class UnifiedStore {
         : existingConv.lastMessageSender,
       unreadCount: nextUnread,
     });
+    this._syncReplyKeyboardOnConv(conv, normalized);
 
     this.scheduleSave();
     return { message: normalized, conversation: conv, isNew, replacedLocalId };
@@ -631,12 +713,15 @@ export class UnifiedStore {
       list[idx] = { ...prev, ...normalized };
     }
     const existingConv = this.state.conversations[convId];
-    if (existingConv && normalized.timestamp >= (existingConv.lastMessageAt || 0)) {
-      const previewText =
-        normalized.text || (normalized.mediaType ? `[${normalized.mediaType}]` : "");
-      if (previewText) existingConv.lastMessageText = previewText;
-      existingConv.lastMessageAt = normalized.timestamp;
-      existingConv.lastMessageSender = normalized.isSelf ? "Bạn" : normalized.senderName;
+    if (existingConv) {
+      this._syncReplyKeyboardOnConv(existingConv, normalized);
+      if (normalized.timestamp >= (existingConv.lastMessageAt || 0)) {
+        const previewText =
+          normalized.text || (normalized.mediaType ? `[${normalized.mediaType}]` : "");
+        if (previewText) existingConv.lastMessageText = previewText;
+        existingConv.lastMessageAt = normalized.timestamp;
+        existingConv.lastMessageSender = normalized.isSelf ? "Bạn" : normalized.senderName;
+      }
     }
     this.scheduleSave();
     return normalized;

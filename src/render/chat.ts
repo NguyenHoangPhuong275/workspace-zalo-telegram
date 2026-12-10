@@ -7,7 +7,7 @@ import {
 } from "../emoji";
 import { ICONS } from "../icons";
 import { accountById, getLibraryForAccount, state } from "../state";
-import type { Conversation } from "../types";
+import type { Conversation, InlineButtonItem, KeyboardButtonItem } from "../types";
 import {
   escapeHtml,
   formatDateHeading,
@@ -15,7 +15,7 @@ import {
   isAudioUrl,
   isImageMedia,
   isVideoUrl,
-  linkifyMessageText,
+  renderFormattedMessageText,
 } from "../utils";
 import { renderAvatar } from "./avatar";
 
@@ -35,6 +35,68 @@ function getAllReactionsForConv(conv: Conversation): string[] {
     return FALLBACK_TELEGRAM_REACTIONS;
   }
   return ["❤", "👍", "🤣", "😮", "😢", "😠", "🔥", "😘", "👌", "🥰"];
+}
+
+export function getActiveReplyKeyboard(convId: string): {
+  rows: KeyboardButtonItem[][];
+  placeholder: string;
+  singleUse: boolean;
+  sourceMsgId: string;
+} | null {
+  const msgs = state.messagesByConv[convId];
+  if (Array.isArray(msgs)) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m.isSelf) continue;
+      if (m.shouldHideKeyboardButtons) return null;
+      if (Array.isArray(m.keyboardButtons) && m.keyboardButtons.length > 0) {
+        return {
+          rows: m.keyboardButtons,
+          placeholder: m.keyboardPlaceholder || "",
+          singleUse: Boolean(m.isKeyboardSingleUse),
+          sourceMsgId: m.id,
+        };
+      }
+    }
+  }
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (conv?.activeReplyKeyboard && Array.isArray(conv.activeReplyKeyboard.rows) && conv.activeReplyKeyboard.rows.length > 0) {
+    return conv.activeReplyKeyboard;
+  }
+  return null;
+}
+
+function renderInlineButtonCornerIcon(btn: InlineButtonItem): string {
+  switch (btn.type) {
+    case "url":
+    case "urlAuth":
+      return `<span class="inline-kb-corner">${ICONS.externalArrow}</span>`;
+    case "webView":
+    case "simpleWebView":
+      return `<span class="inline-kb-corner">${ICONS.webApp}</span>`;
+    case "copy":
+      return `<span class="inline-kb-corner">${ICONS.copy}</span>`;
+    default:
+      return "";
+  }
+}
+
+function renderInlineKeyboardHtml(msgId: string, rows?: InlineButtonItem[][]): string {
+  if (!Array.isArray(rows) || rows.length === 0) return "";
+  return `<div class="inline-kb">${rows
+    .map(
+      (row, rIdx) =>
+        `<div class="inline-kb-row" style="grid-template-columns:repeat(${row.length},minmax(0,1fr));">${row
+          .map((btn, cIdx) => {
+            const key = `${msgId}:${rIdx}:${cIdx}`;
+            const isLoading = state.pendingInlineBtnKey === key;
+            const styleCls = btn.style ? ` style-${escapeHtml(btn.style)}` : "";
+            const disabledAttr = btn.type === "disabled" ? " disabled" : "";
+            return `<button class="inline-kb-btn${styleCls}${isLoading ? " loading" : ""}" data-action="click-inline-btn" data-msg-id="${escapeHtml(msgId)}" data-row="${rIdx}" data-col="${cIdx}" title="${escapeHtml(btn.url || btn.copyText || btn.text)}"${disabledAttr}><span class="inline-kb-text">${escapeHtml(btn.text)}</span>${renderInlineButtonCornerIcon(btn)}</button>`;
+          })
+          .join("")}</div>`
+    )
+    .join("")}</div>`;
 }
 
 export function syncComposerControls(textarea: HTMLTextAreaElement) {
@@ -68,11 +130,13 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
 
   const subStatusHtml = typing
     ? `<span class="online-text">${typing.senderName ? `${escapeHtml(typing.senderName)} đang nhập...` : "Đang nhập..."}</span>`
-    : conv.isOnline
-      ? `<span class="online-text">Đang hoạt động</span>`
-      : conv.membersCount && conv.membersCount > 0
-        ? `<span>${formatMembers(conv.membersCount)} ${conv.threadType === "channel" ? "người đăng ký" : "thành viên"}</span>`
-        : `<span>${conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân"}</span>`;
+    : conv.isBot
+      ? `<span>bot${conv.username ? ` · @${escapeHtml(conv.username)}` : ""}</span>`
+      : conv.isOnline
+        ? `<span class="online-text">Đang hoạt động</span>`
+        : conv.membersCount && conv.membersCount > 0
+          ? `<span>${formatMembers(conv.membersCount)} ${conv.threadType === "channel" ? "người đăng ký" : "thành viên"}</span>`
+          : `<span>${conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân"}</span>`;
 
   return `
     <div class="chat-header-left">
@@ -80,6 +144,7 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
       <div style="min-width:0">
         <div class="chat-header-title-row">
           <span class="chat-header-title">${escapeHtml(conv.title)}</span>
+          ${conv.isBot ? `<span class="bot-tag">BOT</span>` : ""}
           ${conv.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
           ${conv.isMuted ? `<span class="conv-muted-icon" title="Đã tắt thông báo">${ICONS.muted}</span>` : ""}
         </div>
@@ -109,6 +174,16 @@ export function renderMessagesHtml(conv: Conversation | undefined): string {
     return `<div class="empty-pane"><div class="empty-desc">Đang tải lịch sử tin nhắn...</div></div>`;
   }
   if (msgs.length === 0) {
+    if (conv.isBot && conv.botInfo?.description) {
+      return `
+        <div class="empty-pane">
+          <div class="bot-intro-card">
+            <div class="bot-intro-title">Bot này có thể làm gì?</div>
+            <div class="bot-intro-desc">${renderFormattedMessageText(conv.botInfo.description, undefined, true)}</div>
+          </div>
+        </div>
+      `;
+    }
     return `<div class="empty-pane"><div class="empty-desc">Chưa có tin nhắn cục bộ cho hội thoại này. Nhắn tin bên dưới hoặc chờ tin mới realtime.</div></div>`;
   }
 
@@ -189,7 +264,7 @@ export function renderMessagesHtml(conv: Conversation | undefined): string {
       } else if (isPhoto) {
         mediaHtml = `<div class="msg-photo-wrap"><img class="msg-photo" src="${escapeHtml(url)}" alt="Ảnh" decoding="async" data-action="open-lightbox" data-url="${escapeHtml(url)}" onerror="this.parentElement.remove()" /></div>`;
       } else if (url) {
-        mediaHtml = `<a class="msg-file-chip" data-action="open-url" data-url="${escapeHtml(url)}">${ICONS.file}<span>Mở ${escapeHtml(m.mediaType || "đính kèm")}</span></a>`;
+        mediaHtml = `<a class="msg-file-chip" data-action="open-tg-link" data-url="${escapeHtml(url)}">${ICONS.file}<span>Mở ${escapeHtml(m.mediaType || "đính kèm")}</span></a>`;
       }
 
       const hidePlaceholderText =
@@ -232,7 +307,10 @@ export function renderMessagesHtml(conv: Conversation | undefined): string {
         return `<button class="hover-react-btn" title="Thả ${em}" data-action="toggle-reaction" data-msg-id="${escapeHtml(m.id)}" data-cli-msg-id="${escapeHtml(m.cliMsgId || "")}" data-emoji="${escapeHtml(canon)}" data-is-self="${selfEmojis.has(canon) ? "1" : "0"}">${em}</button>`;
       }).join("")}<button class="hover-act-btn" title="Tất cả cảm xúc" data-action="toggle-more-reactions" data-msg-id="${escapeHtml(m.id)}">${ICONS.plus}</button><span class="hover-bar-sep"></span><button class="hover-act-btn" title="Trả lời" data-action="start-reply" data-msg-id="${escapeHtml(m.id)}" data-sender="${escapeHtml(m.isSelf ? "Bạn" : m.senderName || conv.title)}" data-text="${escapeHtml((m.text || (m.mediaType ? `[${m.mediaType}]` : "")).slice(0, 120))}">${ICONS.reply}</button><button class="hover-act-btn" title="Sao chép" data-action="copy-msg" data-text="${escapeHtml(m.text || "")}">${ICONS.copy}</button></div>`;
 
-      return `${divider}<div id="msg-row-${escapeHtml(m.id)}" class="msg-group-row ${m.isSelf ? "outgoing" : "incoming"} ${conv.platform} ${isGroupStart ? "group-start" : ""} ${isGroupEnd ? "group-end" : ""}" style="${moreOpen ? "z-index:35;" : ""}">${avatarSlot}<div class="msg-bubble-col">${morePopover}${hoverBar}<div class="msg-bubble ${isSticker ? "is-sticker" : ""}">${showSenderName ? `<div class="msg-sender-name" style="color:${senderPal.text}">${escapeHtml(m.senderName)}</div>` : ""}${quoteHtml}${mediaHtml}${bodyText ? `<span class="msg-text-body">${linkifyMessageText(bodyText)}</span>` : ""}<span class="msg-inline-meta"><span>${timeStr}</span>${m.isSelf ? renderMessageTicks(m.status) : ""}</span>${reactionsHtml}</div></div></div>`;
+      const inlineKbHtml = renderInlineKeyboardHtml(m.id, m.inlineButtons);
+      const hasInlineKb = Boolean(inlineKbHtml);
+
+      return `${divider}<div id="msg-row-${escapeHtml(m.id)}" class="msg-group-row ${m.isSelf ? "outgoing" : "incoming"} ${conv.platform} ${isGroupStart ? "group-start" : ""} ${isGroupEnd ? "group-end" : ""}" style="${moreOpen ? "z-index:35;" : ""}">${avatarSlot}<div class="msg-bubble-col${hasInlineKb ? " has-inline-kb" : ""}">${morePopover}${hoverBar}<div class="msg-bubble ${isSticker ? "is-sticker" : ""}">${showSenderName ? `<div class="msg-sender-name" style="color:${senderPal.text}">${escapeHtml(m.senderName)}</div>` : ""}${quoteHtml}${mediaHtml}${bodyText ? `<span class="msg-text-body">${renderFormattedMessageText(bodyText, m.entities, conv.platform === "telegram")}</span>` : ""}<span class="msg-inline-meta">${m.isEdited ? `<span class="msg-edited-tag">đã sửa</span>` : ""}<span>${timeStr}</span>${m.isSelf ? renderMessageTicks(m.status) : ""}</span>${reactionsHtml}</div>${inlineKbHtml}</div></div>`;
     })
     .join("");
 }
@@ -244,6 +322,7 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
   const reply = state.replyByConv[conv.id] || null;
   const attachment = state.attachmentByConv[conv.id] || null;
   const isOffline = !acc || acc.status !== "online";
+  const msgs = state.messagesByConv[conv.id] || [];
 
   if (conv.canSend === false) {
     return `
@@ -254,7 +333,86 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
     `;
   }
 
+  const botCmds = conv.botInfo?.commands || [];
+  const webAppMenu =
+    conv.botInfo?.menuButton?.type === "webApp" && conv.botInfo.menuButton.url
+      ? conv.botInfo.menuButton
+      : null;
+  const replyKb = conv.platform === "telegram" ? getActiveReplyKeyboard(conv.id) : null;
+  const replyKbVisible = Boolean(replyKb && !state.replyKeyboardCollapsedByConv[conv.id]);
+
+  const botMenuPopoverHtml =
+    state.botMenuOpen && (botCmds.length > 0 || conv.isBot)
+      ? `
+        <div class="bot-cmd-popover" id="bot-cmd-popover">
+          <div class="bot-cmd-head">
+            <span>Lệnh Bot (${botCmds.length || 1})</span>
+            ${conv.username ? `<span class="bot-cmd-handle">@${escapeHtml(conv.username)}</span>` : ""}
+          </div>
+          <div class="bot-cmd-list">
+            ${
+              botCmds.length > 0
+                ? botCmds
+                    .map(
+                      (c) => `
+                        <button class="bot-cmd-item" data-action="run-bot-command" data-cmd="/${escapeHtml(c.command.replace(/^\/+/, ""))}">
+                          <span class="bot-cmd-name">/${escapeHtml(c.command.replace(/^\/+/, ""))}</span>
+                          <span class="bot-cmd-desc">${escapeHtml(c.description || "Gửi lệnh")}</span>
+                        </button>
+                      `
+                    )
+                    .join("")
+                : `
+                    <button class="bot-cmd-item" data-action="run-bot-command" data-cmd="/start">
+                      <span class="bot-cmd-name">/start</span>
+                      <span class="bot-cmd-desc">Khởi động lại bot</span>
+                    </button>
+                  `
+            }
+          </div>
+        </div>
+      `
+      : "";
+
+  const startBarHtml =
+    conv.isBot && msgs.length === 0 && !state.loadingMessages
+      ? `
+        <div class="bot-start-bar">
+          <button class="btn-primary accent-telegram" data-action="start-bot">
+            <span>Bắt đầu (/start)</span>
+          </button>
+        </div>
+      `
+      : "";
+
+  const replyKbHtml = replyKbVisible && replyKb
+    ? `
+      <div class="reply-kb" id="reply-kb">
+        ${replyKb.rows
+          .map(
+            (row, rIdx) => `
+              <div class="reply-kb-row" style="grid-template-columns:repeat(${row.length},minmax(0,1fr));">
+                ${row
+                  .map((btn, cIdx) => {
+                    const styleCls = btn.style ? ` style-${escapeHtml(btn.style)}` : "";
+                    const icon = btn.type === "simpleWebView" ? `<span class="reply-kb-icon">${ICONS.webApp}</span>` : "";
+                    return `<button class="reply-kb-btn${styleCls}" data-action="click-reply-kb" data-row="${rIdx}" data-col="${cIdx}" title="${escapeHtml(btn.text)}"><span>${escapeHtml(btn.text)}</span>${icon}</button>`;
+                  })
+                  .join("")}
+              </div>
+            `
+          )
+          .join("")}
+      </div>
+    `
+    : "";
+
+  const placeholderText = state.uploadingFile
+    ? "Đang chuẩn bị tệp đính kèm..."
+    : replyKb?.placeholder || `Nhắn tin tới ${conv.title}...`;
+
   return `
+    ${botMenuPopoverHtml}
     ${
       isOffline && acc
         ? `
@@ -265,6 +423,7 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
         `
         : ""
     }
+    ${startBarHtml}
     ${
       reply
         ? `
@@ -298,6 +457,16 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
     }
     <input id="composer-file-input" type="file" hidden />
     <div class="composer-bar">
+      ${
+        webAppMenu
+          ? `<button class="bot-webapp-btn" title="Mở ứng dụng bot" data-action="open-bot-webapp" data-url="${escapeHtml(webAppMenu.url)}">${ICONS.webApp}<span>${escapeHtml(webAppMenu.text || "Ứng dụng")}</span></button>`
+          : ""
+      }
+      ${
+        conv.isBot || botCmds.length > 0
+          ? `<button class="bot-menu-btn ${state.botMenuOpen ? "active" : ""}" title="Menu lệnh bot (/)" data-action="toggle-bot-menu">${ICONS.botMenu}<span>Menu</span></button>`
+          : ""
+      }
       <button
         class="composer-tool-btn"
         title="Đính kèm ảnh hoặc tệp (hoặc dán ảnh Ctrl+V)"
@@ -310,9 +479,14 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
         id="composer-input"
         class="composer-textarea"
         rows="1"
-        placeholder="${state.uploadingFile ? "Đang chuẩn bị tệp đính kèm..." : `Nhắn tin tới ${escapeHtml(conv.title)}...`}"
+        placeholder="${escapeHtml(placeholderText)}"
         ${state.sendingMessage ? "disabled" : ""}
       >${escapeHtml(draft)}</textarea>
+      ${
+        replyKb
+          ? `<button class="composer-tool-btn ${replyKbVisible ? "active" : ""}" title="${replyKbVisible ? "Ẩn bàn phím bot" : "Hiện bàn phím bot"}" data-action="toggle-reply-kb">${ICONS.keyboard}</button>`
+          : ""
+      }
       <button
         class="composer-tool-btn ${state.mediaDrawerOpen && state.mediaDrawerTab === "emoji" ? "active" : ""}"
         title="Biểu tượng cảm xúc (Emoji)"
@@ -347,5 +521,6 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
         ${ICONS.send}
       </button>
     </div>
+    ${replyKbHtml}
   `;
 }

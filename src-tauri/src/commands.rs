@@ -342,6 +342,86 @@ pub async fn telegram_send_gif(
 }
 
 #[tauri::command]
+pub async fn telegram_click_inline_button(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    peer_id: String,
+    message_id: String,
+    button_type: String,
+    data_or_url: Option<String>,
+) -> Result<(), String> {
+    let peer = json_arg(&peer_id)?;
+    let msg = json_arg(&message_id)?;
+    let btype = json_arg(&button_type)?;
+    let payload = json_arg(&data_or_url.unwrap_or_default())?;
+    let js = format!(
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.clickInlineButton({peer}, {msg}, {btype}, {payload});"
+    );
+    eval_in_telegram_webview(app, Arc::clone(&host), account_id, js, true).await
+}
+
+#[tauri::command]
+pub async fn telegram_open_bot_menu_webview(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    peer_id: String,
+    url: String,
+) -> Result<(), String> {
+    let peer = json_arg(&peer_id)?;
+    let u = json_arg(&url)?;
+    let js = format!(
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.openBotMenuWebView({peer}, {u});"
+    );
+    eval_in_telegram_webview(app, Arc::clone(&host), account_id, js, true).await
+}
+
+#[tauri::command]
+pub async fn telegram_start_bot(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    peer_id: String,
+    start_param: Option<String>,
+) -> Result<(), String> {
+    let peer = json_arg(&peer_id)?;
+    let param = json_arg(&start_param.unwrap_or_default())?;
+    let js = format!(
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.startBot({peer}, {param});"
+    );
+    eval_in_telegram_webview(app, Arc::clone(&host), account_id, js, true).await
+}
+
+#[tauri::command]
+pub async fn telegram_fetch_bot_info(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    peer_id: String,
+) -> Result<(), String> {
+    let peer = json_arg(&peer_id)?;
+    let js = format!("window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.fetchBotInfo({peer});");
+    eval_in_telegram_webview(app, Arc::clone(&host), account_id, js, false).await
+}
+
+#[tauri::command]
+pub async fn telegram_resolve_username(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    username: String,
+    start_param: Option<String>,
+) -> Result<(), String> {
+    let user = json_arg(&username)?;
+    let param = json_arg(&start_param.unwrap_or_default())?;
+    let js = format!(
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.resolveUsername({user}, {param});"
+    );
+    eval_in_telegram_webview(app, Arc::clone(&host), account_id, js, false).await
+}
+
+#[tauri::command]
 pub fn get_e2e_action() -> Option<String> {
     std::env::var("ZALO_TG_E2E_ACTION")
         .ok()

@@ -4,6 +4,7 @@ import { bridgeCall, getE2eAction, openExternalUrl, stageUploadFile, telegramApi
 import { EMOJI_CATEGORIES, canonicalReactionEmoji } from "./emoji";
 import { ICONS } from "./icons";
 import {
+  getActiveReplyKeyboard,
   renderChatHeaderHtml,
   renderComposerHtml,
   renderMessagesHtml,
@@ -51,10 +52,11 @@ import type {
   TelegramSearchResult,
   TypingEventPayload,
 } from "./types";
-import { escapeHtml, isTempLocalId } from "./utils";
+import { escapeHtml, isTempLocalId, parseTelegramDeepLink } from "./utils";
 
 let gifSearchTimer: number | null = null;
 let chatSearchTimer: number | null = null;
+let inlineBtnTimer: number | null = null;
 const typingTimers = new Map<string, number>();
 const refreshedOnSyncAccounts = new Set<string>();
 const requestedLibAccounts = new Set<string>();
@@ -124,7 +126,9 @@ async function selectConversation(convId: string) {
   state.selectedConvId = convId;
   state.editingTags = false;
   state.mediaDrawerOpen = false;
+  state.botMenuOpen = false;
   state.expandedReactionMsgId = null;
+  state.pendingInlineBtnKey = null;
   state.showScrollFab = false;
   state.loadingMessages = true;
   scheduleRender({
@@ -146,6 +150,9 @@ async function selectConversation(convId: string) {
     const conv = state.conversations.find((c) => c.id === convId);
     if (conv?.platform === "telegram") {
       telegramApi.fetchHistory(conv.accountId, conv.peerId, 50).catch(() => {});
+      if (conv.isBot && !conv.botInfo) {
+        telegramApi.fetchBotInfo(conv.accountId, conv.peerId).catch(() => {});
+      }
     }
     if (conv && conv.unreadCount > 0) {
       const readRes = await bridgeCall<{ conversation: Conversation | null }>("mark_read", { convId });
@@ -159,8 +166,148 @@ async function selectConversation(convId: string) {
     showToast(`Không tải được lịch sử tin nhắn: ${String(err)}`);
   } finally {
     state.loadingMessages = false;
-    scheduleRender({ chatMessages: true, scrollToBottom: true });
+    scheduleRender({ chatMessages: true, composer: true, scrollToBottom: true });
   }
+}
+
+async function sendQuickTextToActiveConv(text: string) {
+  const conv = activeConversation();
+  const trimmed = text.trim();
+  if (!conv || !trimmed) return;
+  try {
+    if (conv.platform === "telegram") {
+      await telegramApi.sendMessage({
+        accountId: conv.accountId,
+        peerId: conv.peerId,
+        text: trimmed,
+        replyToId: null,
+        mediaKey: null,
+        filename: null,
+        mimeType: null,
+      });
+    } else {
+      const res = await bridgeCall<{
+        message: ChatMessage;
+        conversation: Conversation;
+        replaceLocalId?: string;
+      }>("send_message", { convId: conv.id, text: trimmed });
+      if (res.message) appendMessageLocal(res.message, res.replaceLocalId);
+      if (res.conversation) upsertConversationLocal(res.conversation);
+      scheduleRender({ convList: true, chatMessages: true, scrollToBottom: true });
+    }
+  } catch (err) {
+    showToast(`Gửi lệnh thất bại: ${String(err)}`);
+  }
+}
+
+function handleTelegramLinkOrUrl(url: string) {
+  const trimmed = String(url || "").trim();
+  if (!trimmed) return;
+  const tgDeep = parseTelegramDeepLink(trimmed);
+  const tgAccId = activeTelegramAccountId();
+  if (tgDeep && tgAccId) {
+    showToast(`Đang mở @${tgDeep.username}...`);
+    telegramApi.resolveUsername(tgAccId, tgDeep.username, tgDeep.startParam).catch((err) => {
+      showToast(`Không mở được @${tgDeep.username}: ${String(err)}`);
+    });
+    return;
+  }
+  openExternalUrl(trimmed).catch((err) => showToast(`Không mở được liên kết: ${String(err)}`));
+}
+
+async function handleClickInlineButton(msgId: string, rowIdx: number, colIdx: number) {
+  const conv = activeConversation();
+  if (!conv || conv.platform !== "telegram") return;
+  const msgs = state.messagesByConv[conv.id] || [];
+  const msg = msgs.find((m) => m.id === msgId);
+  const btn = msg?.inlineButtons?.[rowIdx]?.[colIdx];
+  if (!btn || btn.type === "disabled") return;
+
+  if (btn.type === "url" || btn.type === "urlAuth") {
+    if (btn.url) handleTelegramLinkOrUrl(btn.url);
+    return;
+  }
+
+  if (btn.type === "copy") {
+    const val = btn.copyText || btn.text;
+    navigator.clipboard?.writeText(val).then(
+      () => showToast(`Đã sao chép: ${val.slice(0, 60)}`),
+      () => showToast("Không thể sao chép.")
+    );
+    return;
+  }
+
+  if (btn.type === "switchBotInline") {
+    const handle = conv.username ? `@${conv.username} ` : "";
+    const prefill = `${handle}${btn.query || ""}`;
+    state.draftByConv[conv.id] = prefill;
+    scheduleRender({ composer: true });
+    requestAnimationFrame(() => {
+      const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+      if (ta) {
+        ta.value = prefill;
+        ta.focus();
+        syncComposerControls(ta);
+      }
+    });
+    return;
+  }
+
+  if (btn.type === "callback" || btn.type === "game" || btn.type === "webView" || btn.type === "simpleWebView") {
+    const key = `${msgId}:${rowIdx}:${colIdx}`;
+    state.pendingInlineBtnKey = key;
+    scheduleRender({ chatMessages: true });
+    if (inlineBtnTimer) window.clearTimeout(inlineBtnTimer);
+    inlineBtnTimer = window.setTimeout(() => {
+      if (state.pendingInlineBtnKey === key) {
+        state.pendingInlineBtnKey = null;
+        scheduleRender({ chatMessages: true });
+      }
+    }, 6000);
+    try {
+      await telegramApi.clickInlineButton({
+        accountId: conv.accountId,
+        peerId: conv.peerId,
+        messageId: msgId,
+        buttonType: btn.type,
+        dataOrUrl: btn.type === "webView" || btn.type === "simpleWebView" ? btn.url || "" : btn.data || "",
+      });
+    } catch (err) {
+      state.pendingInlineBtnKey = null;
+      scheduleRender({ chatMessages: true });
+      showToast(`Thao tác nút thất bại: ${String(err)}`);
+    }
+    return;
+  }
+
+  showToast(`Nút "${btn.text}" chưa được hỗ trợ (${btn.type}).`);
+}
+
+async function handleClickReplyKeyboard(rowIdx: number, colIdx: number) {
+  const conv = activeConversation();
+  if (!conv) return;
+  const kb = getActiveReplyKeyboard(conv.id);
+  const btn = kb?.rows?.[rowIdx]?.[colIdx];
+  if (!btn) return;
+  if (kb.singleUse) {
+    state.replyKeyboardCollapsedByConv[conv.id] = true;
+    scheduleRender({ composer: true });
+  }
+  if (btn.type === "simpleWebView" && btn.url && conv.platform === "telegram") {
+    try {
+      await telegramApi.clickInlineButton({
+        accountId: conv.accountId,
+        peerId: conv.peerId,
+        messageId: kb.sourceMsgId,
+        buttonType: "simpleWebView",
+        dataOrUrl: btn.url,
+      });
+    } catch (err) {
+      showToast(`Không mở được WebApp: ${String(err)}`);
+    }
+    return;
+  }
+  await sendQuickTextToActiveConv(btn.text);
 }
 
 async function stageFileForActiveConv(file: File) {
@@ -576,8 +723,11 @@ function handleBridgePush(push: BridgePushEvent) {
       if (activeConv?.platform === "telegram" && !refreshedOnSyncAccounts.has(activeConv.accountId)) {
         refreshedOnSyncAccounts.add(activeConv.accountId);
         telegramApi.fetchHistory(activeConv.accountId, activeConv.peerId, 50).catch(() => {});
+        if (activeConv.isBot && !activeConv.botInfo) {
+          telegramApi.fetchBotInfo(activeConv.accountId, activeConv.peerId).catch(() => {});
+        }
       }
-      scheduleRender({ header: true, convHeader: true, convList: true, chatHeader: true });
+      scheduleRender({ header: true, convHeader: true, convList: true, chatHeader: true, composer: true });
       break;
     }
     case "messages_updated": {
@@ -587,7 +737,52 @@ function handleBridgePush(push: BridgePushEvent) {
       state.messagesByConv[p.convId] = p.messages;
       if (state.selectedConvId === p.convId) {
         state.loadingMessages = false;
-        scheduleRender({ chatMessages: true, scrollToBottom: hadNone });
+        state.pendingInlineBtnKey = null;
+        scheduleRender({
+          chatMessages: true,
+          composer: true,
+          scrollToBottom: hadNone || !state.showScrollFab,
+        });
+      }
+      break;
+    }
+    case "callback_answer": {
+      const p = push.payload as {
+        convId?: string;
+        message?: string;
+        alert?: boolean;
+        url?: string;
+        error?: string;
+      };
+      state.pendingInlineBtnKey = null;
+      scheduleRender({ chatMessages: true });
+      if (p?.error) {
+        showToast(p.error);
+      } else if (p?.alert && p.message) {
+        const conv = activeConversation();
+        state.botAlert = { title: conv?.title || "Thông báo từ Bot", message: p.message };
+        scheduleRender({ modal: true });
+      } else if (p?.message) {
+        showToast(p.message);
+      }
+      if (p?.url) {
+        handleTelegramLinkOrUrl(p.url);
+      }
+      break;
+    }
+    case "username_resolved": {
+      const p = push.payload as {
+        accountId: string;
+        conversation: Conversation;
+        startParam?: string;
+      };
+      if (p?.conversation) {
+        upsertConversationLocal(p.conversation);
+        selectConversation(p.conversation.id).then(() => {
+          if (p.conversation.isBot && p.startParam) {
+            telegramApi.startBot(p.conversation.accountId, p.conversation.peerId, p.startParam).catch(() => {});
+          }
+        });
       }
       break;
     }
@@ -704,10 +899,19 @@ function handleBridgePush(push: BridgePushEvent) {
         upsertConversationLocal(p.conversation);
       }
       const isActiveConv = Boolean(p.message && state.selectedConvId === p.message.convId);
+      const hasKbChange = Boolean(
+        p.message &&
+          ((p.message.keyboardButtons && p.message.keyboardButtons.length > 0) ||
+            p.message.shouldHideKeyboardButtons)
+      );
+      if (isActiveConv && p.message?.keyboardButtons?.length) {
+        state.replyKeyboardCollapsedByConv[p.message.convId] = false;
+      }
       scheduleRender({
         header: true,
         convList: true,
         chatMessages: isActiveConv,
+        composer: isActiveConv && hasKbChange,
         scrollToBottom: isActiveConv && Boolean(p.message?.isSelf),
       });
       break;
@@ -952,6 +1156,15 @@ function bindEvents() {
     }
 
     if (
+      state.botMenuOpen &&
+      !rawTarget?.closest("#bot-cmd-popover") &&
+      !rawTarget?.closest('[data-action="toggle-bot-menu"]')
+    ) {
+      state.botMenuOpen = false;
+      scheduleRender({ composer: true });
+    }
+
+    if (
       state.mediaDrawerOpen &&
       !rawTarget?.closest("#media-drawer") &&
       !rawTarget?.closest('[data-action="open-drawer"]')
@@ -971,7 +1184,10 @@ function bindEvents() {
 
     if (!target) {
       if (rawTarget?.id === "modal-scrim") await closeAddModal();
-      else if (rawTarget?.id === "lightbox-scrim") {
+      else if (rawTarget?.id === "bot-alert-scrim") {
+        state.botAlert = null;
+        scheduleRender({ modal: true });
+      } else if (rawTarget?.id === "lightbox-scrim") {
         state.lightboxUrl = null;
         scheduleRender({ lightbox: true });
       }
@@ -1273,10 +1489,100 @@ function bindEvents() {
         break;
       }
       case "open-url":
+      case "open-tg-link":
         ev.preventDefault();
-        if (target.dataset.url) {
-          openExternalUrl(target.dataset.url).catch((err) => showToast(`Không mở được link: ${String(err)}`));
+        if (target.dataset.url) handleTelegramLinkOrUrl(target.dataset.url);
+        break;
+      case "open-tg-username": {
+        ev.preventDefault();
+        const handle = target.dataset.username || "";
+        const tgAccId = activeTelegramAccountId();
+        if (handle && tgAccId) {
+          showToast(`Đang mở @${handle}...`);
+          telegramApi.resolveUsername(tgAccId, handle).catch((err) => {
+            showToast(`Không mở được @${handle}: ${String(err)}`);
+          });
         }
+        break;
+      }
+      case "copy-code": {
+        ev.stopPropagation();
+        const val = target.dataset.copy || target.textContent || "";
+        if (val) {
+          navigator.clipboard?.writeText(val).then(
+            () => showToast(`Đã sao chép: ${val.slice(0, 60)}`),
+            () => showToast("Không thể sao chép.")
+          );
+        }
+        break;
+      }
+      case "reveal-spoiler":
+        target.classList.toggle("revealed");
+        break;
+      case "click-inline-btn": {
+        ev.stopPropagation();
+        const msgId = target.dataset.msgId || "";
+        const rowIdx = Number(target.dataset.row || 0);
+        const colIdx = Number(target.dataset.col || 0);
+        if (msgId) await handleClickInlineButton(msgId, rowIdx, colIdx);
+        break;
+      }
+      case "click-reply-kb": {
+        const rowIdx = Number(target.dataset.row || 0);
+        const colIdx = Number(target.dataset.col || 0);
+        await handleClickReplyKeyboard(rowIdx, colIdx);
+        break;
+      }
+      case "toggle-reply-kb": {
+        if (!state.selectedConvId) break;
+        const curr = Boolean(state.replyKeyboardCollapsedByConv[state.selectedConvId]);
+        state.replyKeyboardCollapsedByConv[state.selectedConvId] = !curr;
+        scheduleRender({ composer: true });
+        break;
+      }
+      case "toggle-bot-menu": {
+        state.botMenuOpen = !state.botMenuOpen;
+        const conv = activeConversation();
+        if (state.botMenuOpen && conv?.platform === "telegram" && !conv.botInfo) {
+          telegramApi.fetchBotInfo(conv.accountId, conv.peerId).catch(() => {});
+        }
+        scheduleRender({ composer: true });
+        break;
+      }
+      case "run-bot-command": {
+        ev.preventDefault();
+        const cmd = target.dataset.cmd || "";
+        state.botMenuOpen = false;
+        scheduleRender({ composer: true });
+        if (cmd) await sendQuickTextToActiveConv(cmd);
+        break;
+      }
+      case "open-bot-webapp": {
+        const conv = activeConversation();
+        const url = target.dataset.url || "";
+        if (conv?.platform === "telegram" && url) {
+          showToast("Đang mở ứng dụng Bot...");
+          telegramApi.openBotMenuWebView(conv.accountId, conv.peerId, url).catch((err) => {
+            showToast(`Không mở được WebApp: ${String(err)}`);
+          });
+        }
+        break;
+      }
+      case "start-bot": {
+        const conv = activeConversation();
+        if (conv?.platform === "telegram") {
+          try {
+            await telegramApi.startBot(conv.accountId, conv.peerId);
+            showToast(`Đã gửi lệnh /start tới ${conv.title}.`);
+          } catch (err) {
+            showToast(`Không khởi chạy được bot: ${String(err)}`);
+          }
+        }
+        break;
+      }
+      case "close-bot-alert":
+        state.botAlert = null;
+        scheduleRender({ modal: true });
         break;
     }
   });
@@ -1388,6 +1694,18 @@ function bindEvents() {
         scheduleRender({ chatMessages: true });
         return;
       }
+      if (state.botAlert) {
+        ev.preventDefault();
+        state.botAlert = null;
+        scheduleRender({ modal: true });
+        return;
+      }
+      if (state.botMenuOpen) {
+        ev.preventDefault();
+        state.botMenuOpen = false;
+        scheduleRender({ composer: true });
+        return;
+      }
       if (state.accountMenuOpen) {
         ev.preventDefault();
         state.accountMenuOpen = false;
@@ -1456,6 +1774,35 @@ async function boot() {
             triggerGifSearch("cat");
           }, 5500);
         }
+      }
+    } else if (e2e === "select_first_bot_conv") {
+      state.railView = "telegram";
+      scheduleRender({ header: true, convHeader: true, convList: true });
+      const target =
+        state.conversations.find((c) => c.platform === "telegram" && c.isBot && c.title.includes("Fujisan")) ||
+        state.conversations.find((c) => c.platform === "telegram" && c.isBot && c.title.includes("HMAI")) ||
+        state.conversations.find((c) => c.platform === "telegram" && c.isBot);
+      if (target) await selectConversation(target.id);
+    } else if (e2e && e2e.startsWith("select_peer:")) {
+      const targetPeer = e2e.slice("select_peer:".length).trim();
+      state.railView = "telegram";
+      scheduleRender({ header: true, convHeader: true, convList: true });
+      const target = state.conversations.find(
+        (c) => c.platform === "telegram" && c.peerId === targetPeer
+      );
+      if (target) await selectConversation(target.id);
+    } else if (e2e === "open_bot_menu") {
+      state.railView = "telegram";
+      scheduleRender({ header: true, convHeader: true, convList: true });
+      const target =
+        state.conversations.find((c) => c.platform === "telegram" && c.isBot && c.title.includes("Fujisan")) ||
+        state.conversations.find((c) => c.platform === "telegram" && c.isBot);
+      if (target) {
+        await selectConversation(target.id);
+        window.setTimeout(() => {
+          state.botMenuOpen = true;
+          scheduleRender({ composer: true });
+        }, 7000);
       }
     } else if (e2e === "select_first_zalo_conv") {
       state.railView = "zalo";

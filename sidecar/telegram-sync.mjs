@@ -194,6 +194,57 @@ export class TelegramSyncController {
           results: Array.isArray(data.results) ? data.results : [],
         });
         return { ok: true };
+      case "bot_info_ready": {
+        const peerId = String(data.peerId || "");
+        if (!peerId) return { ok: false };
+        const conv = this.store.setBotInfo(accountId, peerId, {
+          description: String(data.description || ""),
+          commands: Array.isArray(data.commands) ? data.commands : [],
+          menuButton: data.menuButton || { type: "commands", text: "", url: "" },
+        });
+        if (conv) {
+          this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+        }
+        return { ok: true };
+      }
+      case "callback_answer": {
+        const peerId = String(data.peerId || "");
+        const convId = peerId ? this.store.makeConvId(accountId, peerId) : "";
+        this.emitEvent("callback_answer", {
+          accountId,
+          peerId,
+          convId,
+          messageId: String(data.messageId || ""),
+          message: String(data.message || ""),
+          alert: Boolean(data.alert),
+          url: String(data.url || ""),
+          error: data.error ? String(data.error) : "",
+        });
+        return { ok: true };
+      }
+      case "username_resolved": {
+        const c = data.conversation;
+        if (!c || !c.peerId) return { ok: false };
+        const conv = this.store.upsertConversation({
+          accountId,
+          platform: "telegram",
+          peerId: String(c.peerId),
+          threadType: c.threadType || "user",
+          title: c.title || String(c.peerId),
+          username: c.username || "",
+          isBot: Boolean(c.isBot),
+          avatar: c.avatar || "",
+          canSend: c.canSend !== undefined ? Boolean(c.canSend) : true,
+          membersCount: Number(c.membersCount || 0),
+          isVerified: Boolean(c.isVerified),
+        });
+        this.emitEvent("username_resolved", {
+          accountId,
+          conversation: conv,
+          startParam: String(data.startParam || ""),
+        });
+        return { ok: true };
+      }
       case "typing": {
         const peerId = String(data.peerId || "");
         if (!peerId) return { ok: false };
@@ -377,7 +428,7 @@ export class TelegramSyncController {
         data.incrementUnread !== undefined
           ? Boolean(data.incrementUnread)
           : !data.message.isSelf;
-      const { message, conversation, replacedLocalId } = this.store.appendMessage(
+      const { message, conversation, isNew, replacedLocalId } = this.store.appendMessage(
         {
           ...data.message,
           accountId,
@@ -386,6 +437,12 @@ export class TelegramSyncController {
         },
         { incrementUnread: shouldInc }
       );
+      if (data.isFullEdit || !isNew) {
+        this.emitEvent("messages_updated", {
+          convId: message.convId,
+          messages: this.store.getMessages(message.convId),
+        });
+      }
       this.emitEvent("message_new", {
         message,
         conversation,

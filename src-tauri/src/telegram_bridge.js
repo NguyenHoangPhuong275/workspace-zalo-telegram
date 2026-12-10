@@ -22,8 +22,10 @@
   const gifsById = new Map();
   const libMediaAttempted = new Set();
   const libMediaQueue = [];
+  const botInfoFetched = new Set();
   const pendingCalls = new Map();
   const workerWaiters = [];
+  const apiReadyWaiters = [];
 
   let activeAvatarFetches = 0;
   let activeMediaFetches = 0;
@@ -37,6 +39,7 @@
   let callSeq = 0;
   let initialWorkerSynced = false;
   let syncInFlight = false;
+  let syncInFlightPromise = null;
   let fullSyncInFlight = false;
   let fullSyncDone = false;
   let lastSyncMs = 0;
@@ -411,16 +414,97 @@
     return n > 1e11 ? n : n * 1000;
   }
 
-  function normalizeMsg(msg) {
+  function extractEntities(rawEntities) {
+    if (!Array.isArray(rawEntities) || rawEntities.length === 0) return [];
+    const out = [];
+    for (let i = 0; i < rawEntities.length && out.length < 150; i++) {
+      const e = rawEntities[i];
+      if (!e || !e.type || typeof e.offset !== 'number' || typeof e.length !== 'number' || e.length <= 0) {
+        continue;
+      }
+      const item = { type: String(e.type), offset: e.offset, length: e.length };
+      if (e.url) item.url = String(e.url);
+      if (e.language) item.language = String(e.language);
+      if (e.userId) item.userId = String(e.userId);
+      out.push(item);
+    }
+    return out;
+  }
+
+  function extractInlineButtons(rawRows) {
+    if (!Array.isArray(rawRows) || rawRows.length === 0) return [];
+    const rows = [];
+    for (let r = 0; r < rawRows.length; r++) {
+      const row = rawRows[r];
+      if (!Array.isArray(row) || row.length === 0) continue;
+      const outRow = [];
+      for (let c = 0; c < row.length; c++) {
+        const b = row[c];
+        if (!b || !b.text) continue;
+        const act = (b.action && typeof b.action === 'object' ? b.action : b) || {};
+        const type = String(act.type || b.type || 'unsupported');
+        const btn = {
+          text: String(b.text),
+          type: type,
+        };
+        if (b.style && b.style.type) btn.style = String(b.style.type);
+        if (act.data !== undefined && act.data !== null) btn.data = String(act.data);
+        if (act.url) btn.url = String(act.url);
+        if (act.copyText !== undefined) btn.copyText = String(act.copyText);
+        if (act.query !== undefined) btn.query = String(act.query);
+        if (act.isSamePeer) btn.isSamePeer = true;
+        if (act.userId) btn.userId = String(act.userId);
+        outRow.push(btn);
+      }
+      if (outRow.length > 0) rows.push(outRow);
+    }
+    return rows;
+  }
+
+  function extractKeyboardButtons(rawRows) {
+    if (!Array.isArray(rawRows) || rawRows.length === 0) return [];
+    const rows = [];
+    for (let r = 0; r < rawRows.length; r++) {
+      const row = rawRows[r];
+      if (!Array.isArray(row) || row.length === 0) continue;
+      const outRow = [];
+      for (let c = 0; c < row.length; c++) {
+        const b = row[c];
+        if (!b || !b.text) continue;
+        const act = (b.action && typeof b.action === 'object' ? b.action : b) || {};
+        const btn = {
+          text: String(b.text),
+          type: String(act.type || b.type || 'command'),
+        };
+        if (b.style && b.style.type) btn.style = String(b.style.type);
+        if (act.url) btn.url = String(act.url);
+        outRow.push(btn);
+      }
+      if (outRow.length > 0) rows.push(outRow);
+    }
+    return rows;
+  }
+
+  function normalizeMsg(msg, isFullEdit) {
     if (!msg || msg.id === undefined || !msg.chatId) return null;
     const peerId = String(msg.chatId);
-    const isSelf = Boolean(msg.isOutgoing);
+    const hasOutgoingFlag = msg.isOutgoing !== undefined;
+    const isSelf = hasOutgoingFlag
+      ? Boolean(msg.isOutgoing)
+      : Boolean(selfUserId && msg.senderId && String(msg.senderId) === selfUserId);
     const senderId = String(msg.senderId || (isSelf ? selfUserId : peerId));
     const u = usersById.get(senderId);
     const chat = chatsById.get(peerId);
     const senderName = isSelf ? 'Bạn' : u ? userDisplayName(u) : (chat && chat.title) || senderId;
     const parsed = extractMsgContent(msg);
-    if (!parsed.text && !parsed.mediaType) return null;
+    const inlineButtons = extractInlineButtons(msg.inlineButtons);
+    const keyboardButtons = extractKeyboardButtons(msg.keyboardButtons);
+    if (!parsed.text && !parsed.mediaType && inlineButtons.length === 0 && keyboardButtons.length === 0) {
+      return null;
+    }
+
+    const rawEntities = msg.content && msg.content.text && msg.content.text.entities;
+    const entities = extractEntities(rawEntities);
 
     let replyTo = null;
     if (msg.replyInfo && msg.replyInfo.replyToMsgId) {
@@ -437,22 +521,32 @@
 
     const idStr = String(msg.id);
     const isPendingLocal = idStr.indexOf('.') !== -1;
-    return {
+    const out = {
       id: idStr,
       peerId: peerId,
       senderId: senderId,
       senderName: senderName,
       senderAvatar: avatarUrlById.get(senderId) || '',
       isSelf: isSelf,
+      preserveIsSelf: !hasOutgoingFlag && Boolean(isFullEdit),
+      isFullEdit: Boolean(isFullEdit),
+      isEdited: Boolean(msg.isEdited || isFullEdit),
       text: parsed.text,
+      entities: entities,
       mediaType: parsed.mediaType,
       mediaFetchUrl: parsed.mediaFetchUrl,
+      inlineButtons: inlineButtons,
+      keyboardButtons: keyboardButtons,
+      keyboardPlaceholder: msg.keyboardPlaceholder ? String(msg.keyboardPlaceholder) : '',
+      isKeyboardSingleUse: Boolean(msg.isKeyboardSingleUse),
+      shouldHideKeyboardButtons: Boolean(msg.shouldHideKeyboardButtons),
       reactions: extractReactions(msg.reactions),
       replyToId: replyTo ? replyTo.id : null,
       replyTo: replyTo,
       status: isPendingLocal ? 'sending' : 'delivered',
       timestamp: toMs(msg.date) || Date.now(),
     };
+    return out;
   }
 
   function waitForWorker(timeoutMs) {
@@ -473,6 +567,28 @@
     workerApiReady = true;
     while (workerWaiters.length > 0) {
       const fn = workerWaiters.shift();
+      try { fn(); } catch (_) {}
+    }
+  }
+
+  function waitForApiReady(timeoutMs) {
+    if (workerRef && apiFullyReady) return Promise.resolve(workerRef);
+    return new Promise(function (resolve) {
+      const timer = setTimeout(function () {
+        resolve(workerRef);
+      }, timeoutMs || 15000);
+      apiReadyWaiters.push(function () {
+        clearTimeout(timer);
+        resolve(workerRef);
+      });
+    });
+  }
+
+  function notifyApiReady() {
+    apiFullyReady = true;
+    notifyWorkerReady();
+    while (apiReadyWaiters.length > 0) {
+      const fn = apiReadyWaiters.shift();
       try { fn(); } catch (_) {}
     }
   }
@@ -1066,24 +1182,29 @@
   }
 
   async function syncFromWorker(isPeriodic, force) {
-    if (!workerRef || syncInFlight) return;
+    if (!workerRef) return;
+    if (syncInFlight && syncInFlightPromise) return syncInFlightPromise;
     if (!force && Date.now() - lastSyncMs < 4000) return;
     syncInFlight = true;
-    try {
-      const res = await callWorker('fetchChats', [{ limit: isPeriodic ? 40 : 100, withPinned: true }]);
-      lastSyncMs = Date.now();
-      if (!res || !Array.isArray(res.chats)) return;
-      processDialogsResponse(res, false, true);
+    syncInFlightPromise = (async function () {
+      try {
+        const res = await callWorker('fetchChats', [{ limit: isPeriodic ? 40 : 100, withPinned: true }]);
+        lastSyncMs = Date.now();
+        if (!res || !Array.isArray(res.chats)) return;
+        processDialogsResponse(res, false, true);
 
-      if (!isPeriodic && (force || !fullSyncDone)) {
-        // Kick off 100% pagination (all remaining active pages + all archived pages) asynchronously
-        syncAllDialogsInBackground(res);
+        if (!isPeriodic && (force || !fullSyncDone)) {
+          // Kick off 100% pagination (all remaining active pages + all archived pages) asynchronously
+          syncAllDialogsInBackground(res);
+        }
+      } catch (err) {
+        debugLog('syncFromWorker err=' + String((err && err.message) || err));
+      } finally {
+        syncInFlight = false;
+        syncInFlightPromise = null;
       }
-    } catch (err) {
-      debugLog('syncFromWorker err=' + String((err && err.message) || err));
-    } finally {
-      syncInFlight = false;
-    }
+    })();
+    return syncInFlightPromise;
   }
 
   async function syncFromIndexedDb() {
@@ -1221,8 +1342,8 @@
     } catch (_) {}
   }
 
-  function emitNormalizedMessage(raw, isFromNew, replaceLocalId) {
-    const nm = normalizeMsg(raw);
+  function emitNormalizedMessage(raw, isFromNew, replaceLocalId, isFullEdit) {
+    const nm = normalizeMsg(raw, isFullEdit);
     if (!nm) return;
     if (replaceLocalId !== undefined && replaceLocalId !== null) {
       nm.replaceLocalId = String(replaceLocalId);
@@ -1230,10 +1351,11 @@
     const c = chatsById.get(nm.peerId);
     const u = usersById.get(nm.peerId);
     if (nm.senderId) queueAvatarFetch(nm.senderId, false);
-    if (nm.mediaFetchUrl) queueMsgMediaFetch(nm.peerId, nm.id, nm.mediaFetchUrl, false);
+    if (nm.mediaFetchUrl) queueMsgMediaFetch(nm.peerId, nm.id, nm.mediaFetchUrl, Boolean(isFullEdit));
     pushSync({
       kind: 'new_message',
-      incrementUnread: Boolean(isFromNew) && !nm.isSelf,
+      isFullEdit: Boolean(isFullEdit),
+      incrementUnread: Boolean(isFromNew) && !nm.isSelf && !isFullEdit,
       conversation: c
         ? {
             peerId: nm.peerId,
@@ -1262,8 +1384,7 @@
     }
     switch (t) {
       case 'updateApiReady': {
-        apiFullyReady = true;
-        notifyWorkerReady();
+        notifyApiReady();
         if (isSessionAuthenticated) {
           setTimeout(function () { syncFromWorker(false, true); }, 250);
           setTimeout(function () { loadTelegramLibrary(false); }, 3200);
@@ -1340,9 +1461,9 @@
         break;
       }
       case 'updateMessage': {
-        if (upd.message && (upd.isFull || upd.isFromNew || upd.message.content)) {
+        if (upd.message && (upd.isFull || upd.isFromNew || upd.message.content || upd.message.inlineButtons)) {
           const raw = Object.assign({ id: upd.id, chatId: upd.chatId }, upd.message);
-          emitNormalizedMessage(raw, Boolean(upd.isFromNew), null);
+          emitNormalizedMessage(raw, Boolean(upd.isFromNew), null, Boolean(upd.isFull));
         }
         break;
       }
@@ -1488,10 +1609,22 @@
 
   async function ensureFullChat(peerId) {
     const id = String(peerId);
+    if (!workerRef || !apiFullyReady) {
+      await waitForApiReady(14000);
+    }
+    if (!workerRef) return null;
     let chat = resolveChatForWorker(id);
     if (needsFullAccessHash(id, chat)) {
-      await syncFromWorker(false, true);
+      await (syncInFlightPromise || syncFromWorker(false, true));
       chat = resolveChatForWorker(id);
+    }
+    if (needsFullAccessHash(id, chat) && fullSyncInFlight) {
+      const deadline = Date.now() + 6000;
+      while (fullSyncInFlight && Date.now() < deadline) {
+        await sleepMs(250);
+        chat = resolveChatForWorker(id);
+        if (!needsFullAccessHash(id, chat)) break;
+      }
     }
     return chat;
   }
@@ -1504,6 +1637,46 @@
       : undefined;
   }
 
+  async function fetchBotInfoInternal(peerId, force) {
+    const id = String(peerId);
+    if (!id || id.indexOf('-') === 0) return;
+    if (!force && botInfoFetched.has(id)) return;
+    const chat = await ensureFullChat(id);
+    const u = usersById.get(id);
+    if (!chat || (!isBotPeer(u) && !force)) return;
+    botInfoFetched.add(id);
+    try {
+      const res = await callWorker('fetchFullUser', [{ id: id, accessHash: chat.accessHash || (u && u.accessHash) || '' }]);
+      const bi = res && res.fullInfo && res.fullInfo.botInfo;
+      if (!bi) return;
+      const commands = Array.isArray(bi.commands)
+        ? bi.commands
+            .filter(function (c) { return c && c.command; })
+            .map(function (c) {
+              return { command: String(c.command), description: String(c.description || '') };
+            })
+        : [];
+      const menuButton = bi.menuButton
+        ? {
+            type: String(bi.menuButton.type || 'commands'),
+            text: bi.menuButton.text ? String(bi.menuButton.text) : '',
+            url: bi.menuButton.url ? String(bi.menuButton.url) : '',
+          }
+        : { type: 'commands', text: '', url: '' };
+      debugLog('botInfo peer=' + id + ' cmds=' + commands.length + ' menu=' + menuButton.type);
+      pushSync({
+        kind: 'bot_info_ready',
+        peerId: id,
+        description: String(bi.description || ''),
+        commands: commands,
+        menuButton: menuButton,
+      });
+    } catch (err) {
+      botInfoFetched.delete(id);
+      debugLog('fetchBotInfo err peer=' + id + ' ' + String(err));
+    }
+  }
+
   window.__ZT_TG_BRIDGE__ = {
     syncNow: function () {
       return syncFromWorker(false, true);
@@ -1514,6 +1687,9 @@
         const chat = await ensureFullChat(id);
         if (!chat) return;
         queueAvatarFetch(id, true);
+        if (isBotPeer(usersById.get(id))) {
+          fetchBotInfoInternal(id, false);
+        }
         const res = await callWorker('fetchMessages', [{ chat: chat, threadId: -1, limit: limit || 50 }]);
         if (!res) return;
         cacheUsersAny(res.users);
@@ -1539,9 +1715,179 @@
             mediaQueued++;
           }
         }
+        let inlineCount = 0;
+        let kbCount = 0;
+        for (let i = 0; i < list.length; i++) {
+          if (list[i].inlineButtons && list[i].inlineButtons.length) inlineCount++;
+          if (list[i].keyboardButtons && list[i].keyboardButtons.length) kbCount++;
+        }
+        debugLog('fetchHistory peer=' + id + ' count=' + list.length + ' inline=' + inlineCount + ' kb=' + kbCount);
         pushSync({ kind: 'history_batch', peerId: id, messages: list });
       } catch (err) {
         debugLog('fetchHistory err peer=' + peerId + ' ' + String(err));
+      }
+    },
+    fetchBotInfo: function (peerId) {
+      return fetchBotInfoInternal(peerId, true);
+    },
+    clickInlineButton: async function (peerId, messageId, buttonType, dataOrUrl) {
+      const id = String(peerId);
+      const msgNum = Number(messageId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) throw new Error('Không tìm thấy hội thoại Telegram.');
+        if (buttonType === 'webView' || buttonType === 'simpleWebView') {
+          const u = usersById.get(id);
+          const botObj = Object.assign({ id: id, accessHash: chat.accessHash || (u && u.accessHash) || '' }, u || chat);
+          let res = null;
+          if (buttonType === 'simpleWebView') {
+            res = await callWorker('requestSimpleWebView', [{ bot: botObj, url: String(dataOrUrl || '') }]);
+          } else {
+            res = await callWorker('requestWebView', [
+              { peer: chat, bot: botObj, url: String(dataOrUrl || ''), isFromBotMenu: false },
+            ]);
+          }
+          pushSync({
+            kind: 'callback_answer',
+            peerId: id,
+            messageId: String(messageId || ''),
+            url: (res && res.url) || String(dataOrUrl || ''),
+            message: '',
+            alert: false,
+          });
+          return;
+        }
+        if (!Number.isFinite(msgNum) || msgNum <= 0) return;
+        const ans = await callWorker('answerCallbackButton', [
+          {
+            chatId: chat.id,
+            accessHash: chat.accessHash,
+            messageId: msgNum,
+            data: buttonType === 'game' ? undefined : String(dataOrUrl || ''),
+            isGame: buttonType === 'game',
+          },
+        ]);
+        debugLog('callbackAnswer peer=' + id + ' msg=' + msgNum + ' res=' + JSON.stringify(ans || {}));
+        pushSync({
+          kind: 'callback_answer',
+          peerId: id,
+          messageId: String(messageId),
+          message: ans && ans.message ? String(ans.message) : '',
+          alert: Boolean(ans && ans.alert),
+          url: ans && ans.url ? String(ans.url) : '',
+        });
+      } catch (err) {
+        pushSync({
+          kind: 'callback_answer',
+          peerId: id,
+          messageId: String(messageId || ''),
+          message: '',
+          alert: false,
+          url: '',
+          error: String((err && err.message) || err || 'Không thực hiện được thao tác nút bot.'),
+        });
+      }
+    },
+    openBotMenuWebView: async function (peerId, url) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) throw new Error('Không tìm thấy bot.');
+        const u = usersById.get(id);
+        const botObj = Object.assign({ id: id, accessHash: chat.accessHash || (u && u.accessHash) || '' }, u || chat);
+        const res = await callWorker('requestWebView', [
+          { peer: chat, bot: botObj, url: String(url || ''), isFromBotMenu: true },
+        ]);
+        pushSync({
+          kind: 'callback_answer',
+          peerId: id,
+          messageId: '',
+          url: (res && res.url) || String(url || ''),
+          message: '',
+          alert: false,
+        });
+      } catch (err) {
+        pushSync({
+          kind: 'callback_answer',
+          peerId: id,
+          messageId: '',
+          url: String(url || ''),
+          message: '',
+          alert: false,
+          error: String((err && err.message) || err || 'Không mở được WebApp bot.'),
+        });
+      }
+    },
+    startBot: async function (peerId, startParam) {
+      const id = String(peerId);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) throw new Error('Không tìm thấy bot.');
+        const u = usersById.get(id);
+        const botObj = Object.assign({ id: id, accessHash: chat.accessHash || (u && u.accessHash) || '' }, u || chat);
+        const param = String(startParam || '').trim();
+        await callWorker('startBot', [{ bot: botObj, peer: chat, startParam: param }]);
+        fetchBotInfoInternal(id, true);
+      } catch (err) {
+        // Fallback: plain /start command
+        try {
+          const chat = await ensureFullChat(id);
+          if (chat) {
+            const cmd = startParam ? '/start ' + String(startParam).trim() : '/start';
+            await callWorker('sendMessage', [{ chat: chat, text: cmd }]);
+          }
+        } catch (err2) {
+          pushSync({
+            kind: 'send_failed',
+            peerId: id,
+            localId: '',
+            error: String((err2 && err2.message) || err || 'Không khởi chạy được bot.'),
+          });
+        }
+      }
+    },
+    resolveUsername: async function (username, startParam) {
+      try {
+        const clean = String(username || '').replace(/^@+/, '').trim();
+        if (!clean) return;
+        const resolved = await callWorker('getChatByUsername', [clean]);
+        if (!resolved || (!resolved.chat && !resolved.user)) {
+          pushSync({
+            kind: 'callback_answer',
+            peerId: '',
+            messageId: '',
+            error: 'Không tìm thấy tài khoản @' + clean + ' trên Telegram.',
+          });
+          return;
+        }
+        if (resolved.user) cacheUser(resolved.user);
+        if (resolved.chat) cacheChat(resolved.chat);
+        const c = resolved.chat || { id: resolved.user.id, type: 'chatTypePrivate' };
+        const u = resolved.user || usersById.get(String(c.id));
+        const pid = String(c.id);
+        queueAvatarFetch(pid, true);
+        pushSync({
+          kind: 'username_resolved',
+          startParam: String(startParam || ''),
+          conversation: {
+            peerId: pid,
+            threadType: mapThreadType(c),
+            title: c.title || (u ? userDisplayName(u) : '@' + clean),
+            username: extractUsername(c, u) || clean,
+            isBot: isBotPeer(u),
+            avatar: avatarUrlById.get(pid) || '',
+            canSend: canPostToChat(c),
+            membersCount: Number(c.membersCount || 0),
+            isVerified: Boolean(c.isVerified || (u && u.isVerified)),
+          },
+        });
+      } catch (err) {
+        pushSync({
+          kind: 'callback_answer',
+          peerId: '',
+          messageId: '',
+          error: String((err && err.message) || err || 'Không tra cứu được @username.'),
+        });
       }
     },
     sendText: async function (peerId, text, replyToId, attachmentMeta) {

@@ -216,6 +216,120 @@ test("UnifiedStore excludes muted channels from unreadTotal and supports avatars
   }
 });
 
+test("UnifiedStore persists Telegram bot inline keyboards, reply keyboards, entities, botInfo, and full edits", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    store.upsertAccount({
+      id: "tg_web_bot01",
+      platform: "telegram",
+      mode: "webview",
+      externalUserId: "9001",
+      label: "Tele Bot Test",
+      status: "online",
+    });
+
+    const conv = store.upsertConversation({
+      accountId: "tg_web_bot01",
+      platform: "telegram",
+      peerId: "5550001",
+      threadType: "user",
+      title: "Demo Shop Bot",
+      username: "demoshop_bot",
+      isBot: true,
+    });
+
+    store.setBotInfo("tg_web_bot01", "5550001", {
+      description: "Bot bán hàng tự động 24/7",
+      commands: [
+        { command: "start", description: "Mở menu chính" },
+        { command: "nap", description: "Nạp tiền" },
+      ],
+      menuButton: { type: "commands" },
+    });
+
+    // Initial bot message with inline buttons, reply keyboard, and formatting entities
+    store.appendMessage({
+      id: "801",
+      accountId: "tg_web_bot01",
+      platform: "telegram",
+      peerId: "5550001",
+      senderId: "5550001",
+      senderName: "Demo Shop Bot",
+      isSelf: false,
+      text: "Đơn hàng #DH123 đã sẵn sàng",
+      entities: [
+        { type: "MessageEntityBold", offset: 0, length: 8 },
+        { type: "MessageEntityCode", offset: 9, length: 6 },
+      ],
+      inlineButtons: [
+        [
+          { type: "callback", text: "Mua ngay", data: "buy_1", style: "primary" },
+          { type: "url", text: "Hướng dẫn", url: "https://example.com" },
+        ],
+      ],
+      keyboardButtons: [[{ type: "command", text: "🛒 Mua hàng" }, { type: "command", text: "💰 Nạp tiền" }]],
+      keyboardPlaceholder: "Chọn chức năng...",
+      isKeyboardSingleUse: false,
+      timestamp: 1700000100000,
+    });
+
+    // UpdateEditMessage omits isOutgoing -> preserveIsSelf must keep isSelf: false and swap inlineButtons
+    const editRes = store.appendMessage({
+      id: "801",
+      accountId: "tg_web_bot01",
+      platform: "telegram",
+      peerId: "5550001",
+      senderId: "5550001",
+      senderName: "Demo Shop Bot",
+      isSelf: true, // simulated wrong default when UpdateEditMessage lacks isOutgoing
+      preserveIsSelf: true,
+      isFullEdit: true,
+      isEdited: true,
+      text: "Đã chọn gói VIP",
+      entities: [{ type: "MessageEntityBold", offset: 0, length: 15 }],
+      inlineButtons: [[{ type: "callback", text: "⬅️ Quay lại", data: "back" }]],
+      timestamp: 1700000100000,
+    });
+    assert.equal(editRes.isNew, false);
+    assert.equal(editRes.message.isSelf, false);
+    assert.equal(editRes.message.isEdited, true);
+    assert.equal(editRes.message.text, "Đã chọn gói VIP");
+    assert.equal(editRes.message.inlineButtons.length, 1);
+    assert.equal(editRes.message.inlineButtons[0][0].data, "back");
+
+    // Persistence check across store reload
+    store.saveNow();
+    const reloaded = new UnifiedStore(dir);
+    const reloadedConv = reloaded.getConversation(conv.id);
+    assert.equal(reloadedConv.isBot, true);
+    assert.equal(reloadedConv.botInfo.commands.length, 2);
+    assert.equal(reloadedConv.botInfo.description, "Bot bán hàng tự động 24/7");
+    assert.equal(reloadedConv.activeReplyKeyboard.rows[0][0].text, "🛒 Mua hàng");
+    const reloadedMsgs = reloaded.getMessages(conv.id);
+    assert.equal(reloadedMsgs.length, 1);
+    assert.equal(reloadedMsgs[0].inlineButtons[0][0].text, "⬅️ Quay lại");
+    assert.equal(reloadedMsgs[0].entities[0].type, "MessageEntityBold");
+
+    // Newer ReplyKeyboardHide clears activeReplyKeyboard
+    reloaded.appendMessage({
+      id: "802",
+      accountId: "tg_web_bot01",
+      platform: "telegram",
+      peerId: "5550001",
+      senderId: "5550001",
+      senderName: "Demo Shop Bot",
+      isSelf: false,
+      text: "Đã ẩn bàn phím",
+      shouldHideKeyboardButtons: true,
+      timestamp: 1700000105000,
+    });
+    assert.equal(reloaded.getConversation(conv.id).activeReplyKeyboard, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo QR generation + cancel", async () => {
   const dir = makeTempDir();
   const child = spawn(process.execPath, [path.resolve("sidecar/server.mjs"), "--data-dir", dir, "--no-auto-reconnect"], {
@@ -434,6 +548,49 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     assert.equal(lib.availableReactions.length, 1);
     assert.equal(lib.savedGifs[0].mediaUrl, "http://ztmedia.localhost/lib_gif_gif_1.mp4");
     assert.equal(lib.stickerSets[0].title, "Pepe Pack");
+
+    // Telegram bot sync events: bot_info_ready, callback_answer, username_resolved
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "bot_info_ready",
+        peerId: "777000",
+        description: "Official helper",
+        commands: [{ command: "start", description: "Start" }],
+        menuButton: { type: "commands", text: "", url: "" },
+      },
+    });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "callback_answer",
+        peerId: "777000",
+        messageId: "102",
+        message: "Đã thêm vào giỏ hàng",
+        alert: false,
+      },
+    });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "username_resolved",
+        conversation: {
+          peerId: "777000",
+          threadType: "user",
+          title: "Demo Shop Bot",
+          username: "demoshop_bot",
+          isBot: true,
+        },
+        startParam: "ref_123",
+      },
+    });
+    const cbEv = await waitForEvent((e) => e.event === "callback_answer", 3000);
+    assert.equal(cbEv.payload.message, "Đã thêm vào giỏ hàng");
+    const resEv = await waitForEvent((e) => e.event === "username_resolved", 3000);
+    assert.equal(resEv.payload.conversation.id, `${tgWeb.account.id}:777000`);
+    assert.equal(resEv.payload.startParam, "ref_123");
+    const stateWithBotInfo = await rpc("get_state");
+    assert.equal(stateWithBotInfo.conversations[0].botInfo.commands[0].command, "start");
 
     // Modal QR flow for Telegram promotes pending account only upon login and cleans up on cancel
     const tgQrFlow = await rpc("telegram_start_qr", { label: "TG Modal" });

@@ -58,6 +58,10 @@ export interface AppState {
   gifSearchResults: TelegramGifItem[];
   gifSearchLoading: boolean;
   expandedReactionMsgId: string | null;
+  pendingInlineBtnKey: string | null;
+  botMenuOpen: boolean;
+  replyKeyboardCollapsedByConv: Record<string, boolean>;
+  botAlert: { title: string; message: string } | null;
   lightboxUrl: string | null;
   showScrollFab: boolean;
   editingTags: boolean;
@@ -95,6 +99,10 @@ export const state: AppState = {
   gifSearchResults: [],
   gifSearchLoading: false,
   expandedReactionMsgId: null,
+  pendingInlineBtnKey: null,
+  botMenuOpen: false,
+  replyKeyboardCollapsedByConv: {},
+  botAlert: null,
   lightboxUrl: null,
   showScrollFab: false,
   editingTags: false,

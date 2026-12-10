@@ -3,6 +3,22 @@ import { state } from "../state";
 import { escapeHtml } from "../utils";
 
 export function renderModalHtml(): string {
+  if (state.botAlert) {
+    return `
+      <div class="modal-scrim" id="bot-alert-scrim">
+        <div class="modal-card bot-alert-card" role="alertdialog" aria-modal="true">
+          <div class="modal-header">
+            <span class="modal-title">${escapeHtml(state.botAlert.title || "Thông báo từ Bot")}</span>
+            <button class="icon-btn" data-action="close-bot-alert" title="Đóng">${ICONS.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="bot-alert-text">${escapeHtml(state.botAlert.message)}</div>
+            <button class="btn-primary accent-telegram" data-action="close-bot-alert">OK</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (!state.modal.open) return "";
   const m = state.modal;
   const flow = m.flow;

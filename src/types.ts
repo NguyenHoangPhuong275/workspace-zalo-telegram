@@ -33,6 +33,51 @@ export interface AddModalState {
   error: string | null;
 }
 
+export interface MessageEntity {
+  type: string;
+  offset: number;
+  length: number;
+  url?: string;
+  language?: string;
+  userId?: string;
+}
+
+export interface InlineButtonItem {
+  text: string;
+  type: string;
+  style?: "primary" | "destructive" | "success" | string;
+  data?: string;
+  url?: string;
+  copyText?: string;
+  query?: string;
+  isSamePeer?: boolean;
+  userId?: string;
+}
+
+export interface KeyboardButtonItem {
+  text: string;
+  type: string;
+  style?: "primary" | "destructive" | "success" | string;
+  url?: string;
+}
+
+export interface BotCommandItem {
+  command: string;
+  description: string;
+}
+
+export interface BotMenuButtonInfo {
+  type: "webApp" | "commands" | string;
+  text: string;
+  url: string;
+}
+
+export interface BotInfo {
+  description: string;
+  commands: BotCommandItem[];
+  menuButton?: BotMenuButtonInfo;
+}
+
 export interface MessageReaction {
   emoji: string;
   count: number;
@@ -117,6 +162,13 @@ export interface PublicAccount {
   conversationCount: number;
 }
 
+export interface ActiveReplyKeyboard {
+  rows: KeyboardButtonItem[][];
+  placeholder: string;
+  singleUse: boolean;
+  sourceMsgId: string;
+}
+
 export interface Conversation {
   id: string;
   accountId: string;
@@ -138,6 +190,8 @@ export interface Conversation {
   isOnline?: boolean;
   membersCount?: number;
   isVerified?: boolean;
+  botInfo?: BotInfo | null;
+  activeReplyKeyboard?: ActiveReplyKeyboard | null;
   tags: string[];
 }
 
@@ -166,9 +220,16 @@ export interface ChatMessage {
   senderName: string;
   senderAvatar?: string;
   isSelf: boolean;
+  isEdited?: boolean;
   text: string;
+  entities?: MessageEntity[];
   mediaType: string | null;
   mediaUrl: string | null;
+  inlineButtons?: InlineButtonItem[][];
+  keyboardButtons?: KeyboardButtonItem[][];
+  keyboardPlaceholder?: string;
+  isKeyboardSingleUse?: boolean;
+  shouldHideKeyboardButtons?: boolean;
   timestamp: number;
   replyToId: string | null;
   replyTo?: ReplyPreview | null;
