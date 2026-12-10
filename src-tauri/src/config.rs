@@ -10,7 +10,17 @@ pub const MIN_WINDOW_WIDTH: f64 = 900.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 560.0;
 
 pub const TELEGRAM_WEB_URL: &str = "https://web.telegram.org/a/";
-const TELEGRAM_ALLOWED_DOMAINS: &[&str] = &["telegram.org", "t.me"];
+const TELEGRAM_ALLOWED_DOMAINS: &[&str] = &[
+    "telegram.org",
+    "t.me",
+    "telegram.me",
+    "telegram.dog",
+    "telesco.pe",
+    "telegram-cdn.org",
+    "cdn-telegram.org",
+];
+
+pub const SHELL_PROFILE_ID: [u8; 16] = *b"zthub_shell_ui01";
 
 pub const DATA_DIR_ENV_VAR: &str = "ZALO_TG_DATA_DIR";
 pub const SIDECAR_PATH_ENV_VAR: &str = "ZALO_TG_SIDECAR_PATH";
@@ -27,24 +37,47 @@ pub fn resolve_base_data_dir(env_override: Option<&str>, app_local_data_dir: Pat
     app_local_data_dir
 }
 
-pub fn webview_profile_dir(base_data_dir: &Path) -> PathBuf {
-    base_data_dir.join("webview-ui")
-}
-
-pub fn account_webview_profile_dir(base_data_dir: &Path, account_id: &str) -> Result<PathBuf, String> {
-    if !is_valid_webview_account_id(account_id) {
-        return Err(format!("Mã tài khoản WebView không hợp lệ: {account_id}"));
-    }
-    Ok(base_data_dir.join("profiles").join(account_id))
+pub fn shared_webview_data_dir(base_data_dir: &Path) -> PathBuf {
+    base_data_dir.join("webview-shared")
 }
 
 pub fn is_valid_webview_account_id(account_id: &str) -> bool {
-    !account_id.is_empty()
-        && account_id.len() <= 48
-        && account_id.starts_with("tg_web_")
-        && account_id
+    let Some(hex_part) = account_id.strip_prefix("tg_web_") else {
+        return false;
+    };
+    (8..=32).contains(&hex_part.len())
+        && hex_part
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+pub fn profile_id_for_account(account_id: &str) -> Result<[u8; 16], String> {
+    if !is_valid_webview_account_id(account_id) {
+        return Err(format!("Mã tài khoản WebView không hợp lệ: {account_id}"));
+    }
+    let hex_part = &account_id["tg_web_".len()..];
+    let mut out = [0u8; 16];
+    if hex_part.len() == 32 {
+        for (i, slot) in out.iter_mut().enumerate() {
+            let start = i * 2;
+            *slot = u8::from_str_radix(&hex_part[start..start + 2], 16)
+                .map_err(|e| format!("Mã hex tài khoản không hợp lệ: {e}"))?;
+        }
+    } else {
+        let mut h1: u64 = 0xcbf29ce484222325;
+        let mut h2: u64 = 0x84222325cbf29ce4;
+        for &b in hex_part.as_bytes() {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x100000001b3) ^ u64::from(b.rotate_left(3));
+        }
+        out[..8].copy_from_slice(&h1.to_le_bytes());
+        out[8..].copy_from_slice(&h2.to_le_bytes());
+    }
+    if out == SHELL_PROFILE_ID {
+        out[15] ^= 0xff;
+    }
+    Ok(out)
 }
 
 pub fn sidecar_data_dir(base_data_dir: &Path) -> PathBuf {
@@ -210,11 +243,20 @@ mod tests {
     }
 
     #[test]
-    fn webview_account_id_validation_prevents_path_traversal() {
+    fn webview_account_id_validation_and_profile_mapping_work() {
         assert!(is_valid_webview_account_id("tg_web_a1b2c3d4e5"));
+        assert!(is_valid_webview_account_id("tg_web_0123456789abcdef0123456789abcdef"));
         assert!(!is_valid_webview_account_id("../etc/passwd"));
         assert!(!is_valid_webview_account_id("tg_web_UPPER"));
+        assert!(!is_valid_webview_account_id("tg_web_nonhex_zz"));
         assert!(!is_valid_webview_account_id("zalo_123"));
+
+        let pid1 = profile_id_for_account("tg_web_0123456789abcdef0123456789abcdef").unwrap();
+        let pid2 = profile_id_for_account("tg_web_fedcba9876543210fedcba9876543210").unwrap();
+        let pid_legacy = profile_id_for_account("tg_web_a1b2c3d4e5").unwrap();
+        assert_ne!(pid1, pid2);
+        assert_ne!(pid1, SHELL_PROFILE_ID);
+        assert_ne!(pid_legacy, SHELL_PROFILE_ID);
     }
 
     #[test]

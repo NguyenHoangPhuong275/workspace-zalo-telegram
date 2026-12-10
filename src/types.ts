@@ -54,16 +54,9 @@ export interface ChatMessage {
   status: string;
 }
 
-export interface TelegramConfigPublic {
-  configured: boolean;
-  apiId: number | null;
-  apiHashPreview: string;
-}
-
 export interface BridgeStateResponse {
   accounts: PublicAccount[];
   conversations: Conversation[];
-  telegramConfig: TelegramConfigPublic;
 }
 
 export interface AuthFlowPayload {
@@ -75,8 +68,6 @@ export interface AuthFlowPayload {
     | "qr_scanned"
     | "qr_expired"
     | "qr_declined"
-    | "need_code"
-    | "need_password"
     | "authenticating"
     | "success"
     | "cancelled"
@@ -84,8 +75,6 @@ export interface AuthFlowPayload {
   qrImage?: string;
   expiresAt?: number;
   scannedUser?: { displayName: string; avatar: string };
-  isCodeViaApp?: boolean;
-  passwordHint?: string;
   account?: PublicAccount;
   error?: string;
   message?: string;

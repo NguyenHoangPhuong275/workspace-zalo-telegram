@@ -10,7 +10,6 @@ import type {
   Platform,
   PublicAccount,
   RuntimeStats,
-  TelegramConfigPublic,
 } from "./types";
 
 type RailView = "all" | "zalo" | "telegram" | "unread";
@@ -20,15 +19,9 @@ interface AddModalState {
   open: boolean;
   platform: Platform;
   zaloMethod: "qr" | "credentials";
-  telegramMethod: "web_qr" | "mtproto_qr" | "phone";
   label: string;
   zaloCookie: string;
   zaloImei: string;
-  tgApiId: string;
-  tgApiHash: string;
-  tgPhone: string;
-  tgCode: string;
-  tgPassword: string;
   flow: AuthFlowPayload | null;
   busy: boolean;
   error: string | null;
@@ -38,7 +31,6 @@ interface AppState {
   accounts: PublicAccount[];
   conversations: Conversation[];
   messagesByConv: Record<string, ChatMessage[]>;
-  telegramConfig: TelegramConfigPublic;
   runtimeStats: RuntimeStats | null;
   railView: RailView;
   selectedAccountId: string | null;
@@ -59,7 +51,6 @@ const state: AppState = {
   accounts: [],
   conversations: [],
   messagesByConv: {},
-  telegramConfig: { configured: false, apiId: null, apiHashPreview: "" },
   runtimeStats: null,
   railView: "all",
   selectedAccountId: null,
@@ -77,15 +68,9 @@ const state: AppState = {
     open: false,
     platform: "zalo",
     zaloMethod: "qr",
-    telegramMethod: "web_qr",
     label: "",
     zaloCookie: "",
     zaloImei: "",
-    tgApiId: "",
-    tgApiHash: "",
-    tgPhone: "",
-    tgCode: "",
-    tgPassword: "",
     flow: null,
     busy: false,
     error: null,
@@ -232,10 +217,6 @@ async function loadInitialState() {
     const res = await bridgeCall<BridgeStateResponse>("get_state");
     state.accounts = res.accounts || [];
     state.conversations = res.conversations || [];
-    state.telegramConfig = res.telegramConfig || { configured: false, apiId: null, apiHashPreview: "" };
-    if (state.telegramConfig.apiId && !state.modal.tgApiId) {
-      state.modal.tgApiId = String(state.telegramConfig.apiId);
-    }
     // Pre-initialize saved embedded Telegram WebView sessions in the background
     for (const acc of state.accounts) {
       if (acc.mode === "webview") {
@@ -333,11 +314,6 @@ function openAddModal(platform: Platform = "zalo") {
   state.modal.error = null;
   state.modal.flow = null;
   state.modal.busy = false;
-  state.modal.tgCode = "";
-  state.modal.tgPassword = "";
-  if (state.telegramConfig.apiId && !state.modal.tgApiId) {
-    state.modal.tgApiId = String(state.telegramConfig.apiId);
-  }
   invoke("set_overlay_open", { open: true }).catch(() => {});
   render();
 }
@@ -415,88 +391,8 @@ async function submitZaloCredentials() {
     state.modal.open = false;
     state.modal.zaloCookie = "";
     state.modal.zaloImei = "";
+    invoke("set_overlay_open", { open: false }).catch(() => {});
     showToast(`Đã thêm tài khoản Zalo: ${res.account?.displayName || ""}`);
-  } catch (err) {
-    state.modal.error = String(err);
-  } finally {
-    state.modal.busy = false;
-    render();
-  }
-}
-
-async function startTelegramQr() {
-  state.modal.busy = true;
-  state.modal.error = null;
-  state.modal.flow = {
-    flowId: "",
-    platform: "telegram",
-    state: "starting",
-    message: "Đang kết nối MTProto và tạo mã QR Telegram...",
-  };
-  render();
-  try {
-    const res = await bridgeCall<{ flowId: string }>("telegram_start_qr", {
-      label: state.modal.label,
-      apiId: state.modal.tgApiId ? Number(state.modal.tgApiId) : undefined,
-      apiHash: state.modal.tgApiHash || undefined,
-    });
-    if (state.modal.flow && !state.modal.flow.flowId) {
-      state.modal.flow.flowId = res.flowId;
-    }
-    const st = await bridgeCall<BridgeStateResponse>("get_state");
-    state.telegramConfig = st.telegramConfig;
-  } catch (err) {
-    state.modal.error = String(err);
-    state.modal.flow = null;
-  } finally {
-    state.modal.busy = false;
-    render();
-  }
-}
-
-async function startTelegramPhone() {
-  state.modal.busy = true;
-  state.modal.error = null;
-  state.modal.flow = {
-    flowId: "",
-    platform: "telegram",
-    state: "starting",
-    message: "Đang gửi yêu cầu mã OTP tới Telegram...",
-  };
-  render();
-  try {
-    const res = await bridgeCall<{ flowId: string }>("telegram_start_phone", {
-      label: state.modal.label,
-      phoneNumber: state.modal.tgPhone,
-      apiId: state.modal.tgApiId ? Number(state.modal.tgApiId) : undefined,
-      apiHash: state.modal.tgApiHash || undefined,
-    });
-    if (state.modal.flow && !state.modal.flow.flowId) {
-      state.modal.flow.flowId = res.flowId;
-    }
-    const st = await bridgeCall<BridgeStateResponse>("get_state");
-    state.telegramConfig = st.telegramConfig;
-  } catch (err) {
-    state.modal.error = String(err);
-    state.modal.flow = null;
-  } finally {
-    state.modal.busy = false;
-    render();
-  }
-}
-
-async function submitTelegramInput(kind: "code" | "password") {
-  if (!state.modal.flow?.flowId) return;
-  state.modal.busy = true;
-  state.modal.error = null;
-  render();
-  try {
-    await bridgeCall("auth_submit_input", {
-      flowId: state.modal.flow.flowId,
-      ...(kind === "code" ? { code: state.modal.tgCode } : { password: state.modal.tgPassword }),
-    });
-    if (kind === "code") state.modal.tgCode = "";
-    if (kind === "password") state.modal.tgPassword = "";
   } catch (err) {
     state.modal.error = String(err);
   } finally {
@@ -811,11 +707,11 @@ function renderChatPane(): string {
           <div class="empty-card">
             <div class="empty-title">Quản lý chat hợp nhất Zalo &amp; Telegram</div>
             <div class="empty-desc">
-              Kết nối tài khoản Zalo (QR hoặc Cookie/IMEI) và Telegram (QR hoặc SĐT + OTP qua MTProto) để gom toàn bộ hội thoại về một giao diện chat duy nhất.
+              Kết nối tài khoản Zalo và Telegram bằng mã QR để quản lý toàn bộ hội thoại và nhiều tài khoản trong một không gian làm việc duy nhất.
             </div>
             <div class="empty-actions">
               <button class="btn-primary accent-zalo" data-action="open-add" data-platform="zalo">＋ Thêm Zalo (QR)</button>
-              <button class="btn-primary accent-telegram" data-action="open-add" data-platform="telegram">＋ Thêm Telegram</button>
+              <button class="btn-primary accent-telegram" data-action="open-add" data-platform="telegram">＋ Thêm Telegram (QR)</button>
             </div>
           </div>
         </div>
@@ -990,90 +886,13 @@ function renderModal(): string {
       ${qrContent}
     `;
   } else {
-    let stepContent = "";
-    if (m.telegramMethod === "web_qr") {
-      stepContent = `
-        <div class="notice-box">
-          Mở trực tiếp mã QR đăng nhập chính thức của Telegram (không cần nhập <code>API ID</code> hay <code>API Hash</code>). Phiên đăng nhập của từng tài khoản được lưu độc lập.
-        </div>
-        <button class="btn-primary accent-telegram" id="btn-tg-direct-qr" data-action="tg-add-direct-qr" ${m.busy ? "disabled" : ""}>
-          ${m.busy ? "Đang mở khung mã QR..." : "Mở mã QR đăng nhập Telegram ngay"}
-        </button>
-      `;
-    } else {
-      const apiConfigSection = `
-        <div class="field-group">
-          <div class="field-label">
-            <span>Cấu hình Telegram MTProto API (nhập 1 lần)</span>
-            <button class="link-btn" data-action="open-url" data-url="https://my.telegram.org/apps">Lấy tại my.telegram.org ↗</button>
-          </div>
-          <div class="field-row">
-            <input id="input-tg-api-id" class="field-input" type="text" placeholder="API ID (số)" value="${escapeHtml(m.tgApiId)}" />
-            <input id="input-tg-api-hash" class="field-input" type="password" placeholder="${state.telegramConfig.configured ? `Đã lưu (${state.telegramConfig.apiHashPreview})` : "API Hash"}" value="${escapeHtml(m.tgApiHash)}" />
-          </div>
-        </div>
-      `;
-
-      if (flow && flow.state === "need_code") {
-        stepContent = `
-          ${apiConfigSection}
-          <div class="notice-box">${escapeHtml(flow.message || "Nhập mã OTP Telegram")}</div>
-          <div class="field-group">
-            <label class="field-label">Mã OTP Telegram</label>
-            <input id="input-tg-code" class="field-input" type="text" placeholder="VD: 12345" value="${escapeHtml(m.tgCode)}" />
-          </div>
-          <button class="btn-primary accent-telegram" data-action="tg-submit-code" ${m.busy ? "disabled" : ""}>Xác nhận mã OTP</button>
-        `;
-      } else if (flow && flow.state === "need_password") {
-        stepContent = `
-          ${apiConfigSection}
-          <div class="notice-box">${escapeHtml(flow.message || "Nhập mật khẩu xác thực 2 bước (2FA)")}</div>
-          <div class="field-group">
-            <label class="field-label">Mật khẩu 2FA Telegram</label>
-            <input id="input-tg-password" class="field-input" type="password" placeholder="Nhập mật khẩu 2FA" value="${escapeHtml(m.tgPassword)}" />
-          </div>
-          <button class="btn-primary accent-telegram" data-action="tg-submit-password" ${m.busy ? "disabled" : ""}>Xác nhận 2FA</button>
-        `;
-      } else if (m.telegramMethod === "mtproto_qr") {
-        stepContent = `
-          ${apiConfigSection}
-          ${
-            flow
-              ? `
-                <div class="qr-stage">
-                  ${flow.qrImage ? `<div class="qr-frame"><img src="${escapeHtml(flow.qrImage)}" alt="Telegram QR" /></div>` : ""}
-                  <div class="empty-desc">${escapeHtml(flow.message || "Đang tạo mã QR Telegram...")}</div>
-                  ${flow.state === "error" ? `<button class="btn-primary accent-telegram" data-action="tg-start-qr" ${m.busy ? "disabled" : ""}>Thử lại QR</button>` : ""}
-                </div>
-              `
-              : `
-                <button class="btn-primary accent-telegram" id="btn-tg-gen-qr" data-action="tg-start-qr" ${m.busy ? "disabled" : ""}>
-                  ${m.busy ? "Đang tạo mã QR..." : "Tạo mã QR qua MTProto"}
-                </button>
-              `
-          }
-        `;
-      } else {
-        stepContent = `
-          ${apiConfigSection}
-          <div class="field-group">
-            <label class="field-label">Số điện thoại (kèm mã quốc gia)</label>
-            <input id="input-tg-phone" class="field-input" type="text" placeholder="+84901234567" value="${escapeHtml(m.tgPhone)}" />
-          </div>
-          <button class="btn-primary accent-telegram" data-action="tg-start-phone" ${m.busy ? "disabled" : ""}>
-            ${m.busy ? "Đang gửi mã OTP..." : "Gửi mã OTP Telegram"}
-          </button>
-        `;
-      }
-    }
-
     bodyInner = `
-      <div class="method-tabs">
-        <button class="method-tab ${m.telegramMethod === "web_qr" ? "active" : ""}" data-action="set-tg-method" data-method="web_qr">Quét mã QR nhanh</button>
-        <button class="method-tab ${m.telegramMethod === "mtproto_qr" ? "active" : ""}" data-action="set-tg-method" data-method="mtproto_qr">MTProto QR</button>
-        <button class="method-tab ${m.telegramMethod === "phone" ? "active" : ""}" data-action="set-tg-method" data-method="phone">SĐT + OTP</button>
+      <button class="btn-primary accent-telegram" id="btn-tg-direct-qr" data-action="tg-add-direct-qr" ${m.busy ? "disabled" : ""}>
+        ${m.busy ? "Đang mở mã QR..." : "Quét mã QR đăng nhập Telegram"}
+      </button>
+      <div class="notice-box">
+        Quét mã QR trực tiếp bằng ứng dụng Telegram trên điện thoại. Mỗi tài khoản lưu phiên độc lập trên chung một tiến trình WebView2.
       </div>
-      ${stepContent}
     `;
   }
 
@@ -1097,7 +916,7 @@ function renderModal(): string {
               <span class="platform-pill telegram">T</span>
               <div>
                 <div class="platform-tab-title">Telegram</div>
-                <div class="platform-tab-sub">Quét QR ngay / SĐT</div>
+                <div class="platform-tab-sub">Quét mã QR</div>
               </div>
             </button>
           </div>
@@ -1206,11 +1025,6 @@ function bindEvents() {
         state.modal.error = null;
         render();
         break;
-      case "set-tg-method":
-        state.modal.telegramMethod = target.dataset.method as "web_qr" | "mtproto_qr" | "phone";
-        state.modal.error = null;
-        render();
-        break;
       case "tg-add-direct-qr":
         await addTelegramDirectQrAccount();
         break;
@@ -1219,18 +1033,6 @@ function bindEvents() {
         break;
       case "zalo-submit-creds":
         await submitZaloCredentials();
-        break;
-      case "tg-start-qr":
-        await startTelegramQr();
-        break;
-      case "tg-start-phone":
-        await startTelegramPhone();
-        break;
-      case "tg-submit-code":
-        await submitTelegramInput("code");
-        break;
-      case "tg-submit-password":
-        await submitTelegramInput("password");
         break;
       case "set-rail-view": {
         const view = (target.dataset.view as RailView) || "all";
@@ -1397,21 +1199,6 @@ function bindEvents() {
         break;
       case "input-zalo-imei":
         state.modal.zaloImei = el.value;
-        break;
-      case "input-tg-api-id":
-        state.modal.tgApiId = el.value;
-        break;
-      case "input-tg-api-hash":
-        state.modal.tgApiHash = el.value;
-        break;
-      case "input-tg-phone":
-        state.modal.tgPhone = el.value;
-        break;
-      case "input-tg-code":
-        state.modal.tgCode = el.value;
-        break;
-      case "input-tg-password":
-        state.modal.tgPassword = el.value;
         break;
     }
   });

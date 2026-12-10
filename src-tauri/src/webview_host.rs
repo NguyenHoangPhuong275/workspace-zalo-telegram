@@ -1,8 +1,8 @@
 use crate::commands::open_url_with_os;
 use crate::config::{
-    account_webview_profile_dir, browser_args_for_ui, is_allowed_telegram_url,
-    parse_unread_from_title, webview_profile_dir, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
-    MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RAIL_WIDTH_LOGICAL,
+    browser_args_for_ui, is_allowed_telegram_url, parse_unread_from_title,
+    profile_id_for_account, shared_webview_data_dir, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
+    MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RAIL_WIDTH_LOGICAL, SHELL_PROFILE_ID,
     SHELL_WEBVIEW_LABEL, TELEGRAM_WEB_URL,
 };
 use serde::Serialize;
@@ -18,6 +18,38 @@ use tauri::{
 use url::Url;
 
 pub const EMBED_TOP_BAR_HEIGHT_LOGICAL: f64 = 46.0;
+
+/// Routes unauthenticated Telegram WebA QR generation directly to Telegram's
+/// Asia-Pacific DC5 (Singapore, `zws5.web.telegram.org`, ~190ms RTT from Vietnam)
+/// instead of defaulting to DC2 Europe (~6,900ms handshake latency).
+/// Logged-in sessions (`node.sessionData` present) are never modified.
+const TELEGRAM_ASIA_DC_INIT_SCRIPT: &str = r#"
+(function () {
+  if (location.hostname !== 'web.telegram.org') return;
+  const origPost = Worker.prototype.postMessage;
+  function patchInitPayload(node, depth) {
+    if (!node || typeof node !== 'object' || depth > 5) return;
+    if ('isWebmSupported' in node && 'maxBufferSize' in node) {
+      if (!node.sessionData && !node.dcId) {
+        node.dcId = 5;
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) patchInitPayload(node[i], depth + 1);
+    } else {
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i++) patchInitPayload(node[keys[i]], depth + 1);
+    }
+  }
+  Worker.prototype.postMessage = function (message, transfer) {
+    try { patchInitPayload(message, 0); } catch (_) {}
+    return arguments.length > 1
+      ? origPost.call(this, message, transfer)
+      : origPost.call(this, message);
+  };
+})();
+"#;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,8 +105,8 @@ fn shell_rect(win_w: f64, win_h: f64) -> Rect {
 }
 
 pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), String> {
-    let ui_profile_dir = webview_profile_dir(&base_data_dir);
-    std::fs::create_dir_all(&ui_profile_dir).map_err(|e| e.to_string())?;
+    let shared_data_dir = shared_webview_data_dir(&base_data_dir);
+    std::fs::create_dir_all(&shared_data_dir).map_err(|e| e.to_string())?;
 
     let host_state = Arc::new(WebviewHostState::new(base_data_dir));
     app.manage(Arc::clone(&host_state));
@@ -93,7 +125,8 @@ pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), St
         WebviewUrl::App("index.html".into()),
     )
     .background_color(Color(13, 16, 20, 255))
-    .data_directory(ui_profile_dir);
+    .data_directory(shared_data_dir)
+    .profile_identifier(SHELL_PROFILE_ID);
 
     #[cfg(windows)]
     {
@@ -153,7 +186,7 @@ pub fn ensure_telegram_webview(
     host: &Arc<WebviewHostState>,
     account_id: &str,
 ) -> Result<(), String> {
-    let profile_dir = account_webview_profile_dir(&host.base_data_dir, account_id)?;
+    let profile_id = profile_id_for_account(account_id)?;
     if app.get_webview(account_id).is_some() {
         if let Ok(mut set) = host.spawned.lock() {
             set.insert(account_id.to_string());
@@ -161,7 +194,8 @@ pub fn ensure_telegram_webview(
         return Ok(());
     }
 
-    std::fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+    let shared_data_dir = shared_webview_data_dir(&host.base_data_dir);
+    std::fs::create_dir_all(&shared_data_dir).map_err(|e| e.to_string())?;
     let window = app
         .get_window(MAIN_WINDOW_LABEL)
         .ok_or_else(|| "Không tìm thấy cửa sổ chính.".to_string())?;
@@ -175,7 +209,9 @@ pub fn ensure_telegram_webview(
 
     let mut builder = WebviewBuilder::new(account_id, WebviewUrl::External(tg_url))
         .background_color(Color(13, 16, 20, 255))
-        .data_directory(profile_dir)
+        .data_directory(shared_data_dir)
+        .profile_identifier(profile_id)
+        .initialization_script(TELEGRAM_ASIA_DC_INIT_SCRIPT)
         .on_navigation(move |url| {
             if is_allowed_telegram_url(url) {
                 true

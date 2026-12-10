@@ -1,4 +1,4 @@
-// Redirect all accidental console.log/info/warn to stderr so stdout stays 100% pure JSON-RPC NDJSON
+// Redirect accidental console output to stderr so stdout remains pure NDJSON
 const writeErr = (...args) => {
   try {
     process.stderr.write(
@@ -17,7 +17,6 @@ import path from "node:path";
 import os from "node:os";
 import { UnifiedStore } from "./store.mjs";
 import { ZaloAdapter } from "./zalo-adapter.mjs";
-import { TelegramAdapter } from "./telegram-adapter.mjs";
 
 function parseArg(flag, fallback) {
   const idx = process.argv.indexOf(flag);
@@ -40,7 +39,6 @@ function emitEvent(event, payload) {
 
 const store = new UnifiedStore(dataDir);
 const zalo = new ZaloAdapter(store, emitEvent);
-const telegram = new TelegramAdapter(store, emitEvent);
 
 async function dispatch(method, params = {}) {
   switch (method) {
@@ -51,21 +49,10 @@ async function dispatch(method, params = {}) {
       return {
         accounts: store.listPublicAccounts(),
         conversations: store.listConversations(),
-        telegramConfig: store.getPublicTelegramConfig(),
       };
 
     case "get_messages": {
       const convId = String(params.convId || "");
-      const conv = store.getConversation(convId);
-      if (!conv) return { convId, messages: [] };
-      if (conv.platform === "telegram" && params.refresh !== false) {
-        try {
-          const messages = await telegram.fetchHistory(conv.accountId, conv.peerId, params.limit || 50);
-          return { convId, messages };
-        } catch (err) {
-          process.stderr.write(`[bridge] telegram fetchHistory failed: ${err.message}\n`);
-        }
-      }
       return { convId, messages: store.getMessages(convId) };
     }
 
@@ -78,21 +65,15 @@ async function dispatch(method, params = {}) {
       if (conv.platform === "zalo") {
         return await zalo.sendMessage(conv.accountId, conv.peerId, conv.threadType, text);
       }
-      if (conv.platform === "telegram") {
-        return await telegram.sendMessage(conv.accountId, conv.peerId, text);
-      }
-      throw new Error(`Nền tảng không hỗ trợ: ${conv.platform}`);
+      throw new Error(`Hội thoại thuộc phiên WebView trực tiếp: ${conv.platform}`);
     }
 
     case "mark_read": {
       const convId = String(params.convId || "");
       const conv = store.markConversationRead(convId);
-      if (conv && conv.platform === "telegram") {
-        await telegram.markRead(conv.accountId, conv.peerId);
-      }
       if (conv) {
-        const pub = store.toPublicAccount(store.getAccount(conv.accountId));
-        emitEvent("account_updated", pub);
+        const acc = store.getAccount(conv.accountId);
+        if (acc) emitEvent("account_updated", store.toPublicAccount(acc));
       }
       return { conversation: conv };
     }
@@ -122,12 +103,13 @@ async function dispatch(method, params = {}) {
     }
 
     case "telegram_add_webview_account": {
-      const id = `tg_web_${crypto.randomBytes(5).toString("hex")}`;
-      const existingWebCount = store
+      // 16 random bytes (32 hex chars) maps 1:1 to a 16-byte WebView2 profile_identifier
+      const id = `tg_web_${crypto.randomBytes(16).toString("hex")}`;
+      const existingCount = store
         .listAccountsRaw()
         .filter((a) => a.platform === "telegram").length;
       const rawLabel = String(params.label || "").trim();
-      const label = rawLabel || (existingWebCount === 0 ? "Telegram" : `Telegram #${existingWebCount + 1}`);
+      const label = rawLabel || (existingCount === 0 ? "Telegram" : `Telegram #${existingCount + 1}`);
       const account = store.upsertAccount({
         id,
         platform: "telegram",
@@ -146,7 +128,9 @@ async function dispatch(method, params = {}) {
       const acc = store.getAccount(accountId);
       if (!acc || acc.mode !== "webview") return { account: null };
       if (params.status) acc.status = String(params.status);
-      if (params.unreadCount !== undefined) acc.unreadOverride = Math.max(0, Number(params.unreadCount) || 0);
+      if (params.unreadCount !== undefined) {
+        acc.unreadOverride = Math.max(0, Number(params.unreadCount) || 0);
+      }
       if (acc.status === "online") acc.lastSyncAt = Date.now();
       store.scheduleSave();
       const pub = store.toPublicAccount(acc);
@@ -154,39 +138,9 @@ async function dispatch(method, params = {}) {
       return { account: pub };
     }
 
-    case "telegram_save_api_config": {
-      const apiId = Number(params.apiId);
-      const apiHash = String(params.apiHash || "").trim();
-      if (!Number.isInteger(apiId) || apiId <= 0 || !apiHash) {
-        throw new Error("API ID phải là số nguyên dương và API Hash không được rỗng.");
-      }
-      return { telegramConfig: store.setTelegramConfig(apiId, apiHash) };
-    }
-
-    case "telegram_start_qr":
-      return await telegram.startQrLogin({
-        label: params.label || "",
-        apiId: params.apiId,
-        apiHash: params.apiHash,
-      });
-
-    case "telegram_start_phone":
-      return await telegram.startPhoneLogin({
-        label: params.label || "",
-        phoneNumber: params.phoneNumber,
-        apiId: params.apiId,
-        apiHash: params.apiHash,
-      });
-
-    case "auth_submit_input":
-      return telegram.submitAuthInput(String(params.flowId || ""), {
-        code: params.code,
-        password: params.password,
-      });
-
     case "auth_cancel": {
       const flowId = String(params.flowId || "");
-      const cancelled = zalo.cancelFlow(flowId) || telegram.cancelFlow(flowId);
+      const cancelled = zalo.cancelFlow(flowId);
       return { flowId, cancelled };
     }
 
@@ -195,8 +149,7 @@ async function dispatch(method, params = {}) {
       const acc = store.getAccount(accountId);
       if (!acc) throw new Error("Không tìm thấy tài khoản.");
       if (acc.platform === "zalo") return await zalo.syncAccount(accountId);
-      if (acc.platform === "telegram") return await telegram.syncAccount(accountId);
-      throw new Error(`Nền tảng không hỗ trợ: ${acc.platform}`);
+      return { synced: true };
     }
 
     case "account_reconnect": {
@@ -208,18 +161,13 @@ async function dispatch(method, params = {}) {
         const account = await zalo.connectWithCredentials(accountId, acc.credentials, acc.label);
         return { account };
       }
-      if (acc.platform === "telegram") {
-        const account = await telegram.connectSavedAccount(accountId);
-        return { account };
-      }
-      throw new Error(`Nền tảng không hỗ trợ: ${acc.platform}`);
+      return { account: store.toPublicAccount(acc) };
     }
 
     case "account_remove": {
       const accountId = String(params.accountId || "");
       const acc = store.getAccount(accountId);
       if (acc?.platform === "zalo") await zalo.disconnectAccount(accountId);
-      if (acc?.platform === "telegram") await telegram.disconnectAccount(accountId);
       const removed = store.removeAccount(accountId);
       emitEvent("account_removed", {
         accountId,
@@ -230,7 +178,7 @@ async function dispatch(method, params = {}) {
     }
 
     case "shutdown": {
-      await Promise.allSettled([zalo.shutdown(), telegram.shutdown()]);
+      await zalo.shutdown();
       store.saveNow();
       setTimeout(() => process.exit(0), 30);
       return { ok: true };
@@ -267,7 +215,7 @@ rl.on("line", async (line) => {
 });
 
 rl.on("close", async () => {
-  await Promise.allSettled([zalo.shutdown(), telegram.shutdown()]);
+  await zalo.shutdown();
   store.saveNow();
   process.exit(0);
 });
@@ -279,9 +227,7 @@ process.on("unhandledRejection", (err) => {
   process.stderr.write(`[sidecar] unhandledRejection: ${err?.stack || err}\n`);
 });
 
-// Announce readiness immediately, then reconnect saved accounts asynchronously
 emitEvent("ready", { pid: process.pid, dataDir });
 if (!noAutoReconnect) {
   zalo.reconnectSavedAccounts();
-  telegram.reconnectSavedAccounts();
 }

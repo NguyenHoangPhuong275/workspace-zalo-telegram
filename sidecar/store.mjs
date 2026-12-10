@@ -9,10 +9,6 @@ export class UnifiedStore {
     this.filePath = path.join(dataDir, "unified-store.json");
     this.state = {
       version: 1,
-      telegramConfig: {
-        apiId: null,
-        apiHash: "",
-      },
       accounts: {},
       conversations: {},
       messages: {},
@@ -28,15 +24,10 @@ export class UnifiedStore {
       const raw = fs.readFileSync(this.filePath, "utf8").replace(/^\uFEFF/, "");
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
-        this.state.telegramConfig = {
-          apiId: parsed.telegramConfig?.apiId ?? null,
-          apiHash: parsed.telegramConfig?.apiHash ?? "",
-        };
         this.state.accounts = parsed.accounts && typeof parsed.accounts === "object" ? parsed.accounts : {};
         this.state.conversations =
           parsed.conversations && typeof parsed.conversations === "object" ? parsed.conversations : {};
         this.state.messages = parsed.messages && typeof parsed.messages === "object" ? parsed.messages : {};
-        // On cold start, mark previously online accounts as connecting/offline until adapters connect
         for (const acc of Object.values(this.state.accounts)) {
           acc.status = "offline";
           acc.error = null;
@@ -68,28 +59,6 @@ export class UnifiedStore {
     } catch (err) {
       process.stderr.write(`[store] failed to save ${this.filePath}: ${err.message}\n`);
     }
-  }
-
-  setTelegramConfig(apiId, apiHash) {
-    this.state.telegramConfig = {
-      apiId: Number(apiId),
-      apiHash: String(apiHash).trim(),
-    };
-    this.saveNow();
-    return this.getPublicTelegramConfig();
-  }
-
-  getTelegramConfig() {
-    return { ...this.state.telegramConfig };
-  }
-
-  getPublicTelegramConfig() {
-    const { apiId, apiHash } = this.state.telegramConfig;
-    return {
-      configured: Boolean(apiId && apiHash),
-      apiId: apiId || null,
-      apiHashPreview: apiHash ? `${apiHash.slice(0, 4)}••••${apiHash.slice(-4)}` : "",
-    };
   }
 
   upsertAccount(account) {
@@ -288,20 +257,6 @@ export class UnifiedStore {
 
     this.scheduleSave();
     return { message: normalized, conversation: conv, isNew };
-  }
-
-  replaceMessages(convId, messages) {
-    const existing = this.state.messages[convId] || [];
-    const byId = new Map();
-    for (const m of existing) byId.set(String(m.id), m);
-    for (const m of messages) byId.set(String(m.id), m);
-    const merged = [...byId.values()].sort((a, b) => a.timestamp - b.timestamp);
-    if (merged.length > MAX_MESSAGES_PER_CONV) {
-      merged.splice(0, merged.length - MAX_MESSAGES_PER_CONV);
-    }
-    this.state.messages[convId] = merged;
-    this.scheduleSave();
-    return merged;
   }
 
   getMessages(convId) {

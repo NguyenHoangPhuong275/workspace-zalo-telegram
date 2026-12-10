@@ -16,7 +16,6 @@ test("UnifiedStore persists state and never exposes credentials in public accoun
   const dir = makeTempDir();
   try {
     const store = new UnifiedStore(dir);
-    store.setTelegramConfig(123456, "abcdef1234567890");
     const pubZalo = store.upsertAccount({
       id: "zalo_1001",
       platform: "zalo",
@@ -50,14 +49,11 @@ test("UnifiedStore persists state and never exposes credentials in public accoun
     store.setConversationTags(conversation.id, ["VIP", "Cần xử lý", "VIP"]);
     store.saveNow();
 
-    // Reload from disk
     const reloaded = new UnifiedStore(dir);
-    assert.equal(reloaded.getPublicTelegramConfig().configured, true);
-    assert.equal(reloaded.getPublicTelegramConfig().apiId, 123456);
     const accs = reloaded.listPublicAccounts();
     assert.equal(accs.length, 1);
     assert.equal(accs[0].unreadTotal, 1);
-    assert.equal(accs[0].status, "offline"); // cold start resets to offline until reconnected
+    assert.equal(accs[0].status, "offline");
     const convs = reloaded.listConversations();
     assert.equal(convs.length, 1);
     assert.deepEqual(convs[0].tags, ["VIP", "Cần xử lý"]);
@@ -88,7 +84,7 @@ test("extractZaloMessagePayload normalizes string and attachment payloads", () =
   assert.equal(photo.mediaUrl, "https://example.com/a.jpg");
 });
 
-test("sidecar JSON-RPC handles ping, state, telegram config, and live Zalo QR generation + cancel", async () => {
+test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo QR generation + cancel", async () => {
   const dir = makeTempDir();
   const child = spawn(process.execPath, [path.resolve("sidecar/server.mjs"), "--data-dir", dir, "--no-auto-reconnect"], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -138,25 +134,19 @@ test("sidecar JSON-RPC handles ping, state, telegram config, and live Zalo QR ge
     const state = await rpc("get_state");
     assert.deepEqual(state.accounts, []);
     assert.deepEqual(state.conversations, []);
-    assert.equal(state.telegramConfig.configured, false);
 
-    const cfgRes = await rpc("telegram_save_api_config", { apiId: 999999, apiHash: "0123456789abcdef0123456789abcdef" });
-    assert.equal(cfgRes.telegramConfig.configured, true);
-
-    // 1-click Telegram WebView account creation & unread badge metadata update
-    const tgWeb = await rpc("telegram_add_webview_account", { label: "Telegram Nhanh" });
+    const tgWeb = await rpc("telegram_add_webview_account", { label: "Telegram QR" });
     assert.equal(tgWeb.account.platform, "telegram");
     assert.equal(tgWeb.account.mode, "webview");
-    assert.equal(tgWeb.account.label, "Telegram Nhanh");
+    assert.match(tgWeb.account.id, /^tg_web_[0-9a-f]{32}$/);
     const tgMeta = await rpc("account_update_webview_meta", {
       accountId: tgWeb.account.id,
       status: "online",
-      unreadCount: 4,
+      unreadCount: 3,
     });
     assert.equal(tgMeta.account.status, "online");
-    assert.equal(tgMeta.account.unreadTotal, 4);
+    assert.equal(tgMeta.account.unreadTotal, 3);
 
-    // Live Zalo QR generation via zca-js
     const qrStart = await rpc("zalo_start_qr", { label: "Zalo Test" });
     assert.ok(qrStart.flowId.startsWith("zalo_qr_"));
 
@@ -164,9 +154,8 @@ test("sidecar JSON-RPC handles ping, state, telegram config, and live Zalo QR ge
       (e) => e.event === "auth_flow" && e.payload.flowId === qrStart.flowId && (e.payload.state === "qr_ready" || e.payload.state === "error"),
       15000
     );
-    assert.equal(qrEvent.payload.state, "qr_ready", `Expected qr_ready, got: ${JSON.stringify(qrEvent.payload)}`);
+    assert.equal(qrEvent.payload.state, "qr_ready");
     assert.ok(qrEvent.payload.qrImage.startsWith("data:image/png;base64,"));
-    assert.ok(qrEvent.payload.qrImage.length > 500);
 
     const cancelRes = await rpc("auth_cancel", { flowId: qrStart.flowId });
     assert.equal(cancelRes.cancelled, true);

@@ -8,16 +8,14 @@
   - **Cột 1 (Account Rail):** Quản lý đa tài khoản Zalo & Telegram, bộ lọc hộp thư chung (`Tất cả hội thoại`, `Zalo`, `Telegram`, `Chưa đọc`), trạng thái kết nối trực tiếp và đồng hồ đo RAM thời gian thực (`Private MB` / `Working Set MB`).
   - **Cột 2 (Unified Conversations):** Danh sách hội thoại gộp chung theo thời gian thực, tìm kiếm nhanh (`Ctrl+K`), lọc theo cá nhân/nhóm/chưa đọc, gắn thẻ phân loại (`VIP`, `Kỹ thuật`...).
   - **Cột 3 (Workspace / Chat View):** Khung đọc và trả lời tin nhắn thống nhất, hoặc khung phiên Telegram Web cô lập theo từng tài khoản.
-- **Luồng `+ Thêm tài khoản` linh hoạt:**
+- **Luồng `+ Thêm tài khoản` qua mã QR:**
   - **Zalo:** Quét mã QR trực tiếp (`zca-js`) hoặc nhập `Cookie + IMEI`, tự lưu phiên và đồng bộ bạn bè, nhóm, tin nhắn realtime qua WebSocket.
-  - **Telegram (3 chế độ):**
-    1. **Quét mã QR nhanh (mặc định):** Mở trực tiếp mã QR chính thức của Telegram trong vùng WebView2 cô lập (`profiles/tg_web_*`), **không cần nhập `API ID` hay `API Hash`**, tự đồng bộ số tin chưa đọc lên thanh tài khoản.
-    2. **MTProto QR:** Đăng nhập QR qua giao thức MTProto (`telegram` / GramJS) để gộp từng hội thoại vào Cột 2.
-    3. **SĐT + OTP (+ 2FA):** Đăng nhập MTProto bằng số điện thoại.
+  - **Telegram:** Quét mã QR trực tiếp (không cần nhập `API ID`, `API Hash` hay SĐT/OTP), tự lưu phiên độc lập theo từng tài khoản và đồng bộ số tin chưa đọc lên thanh tài khoản theo thời gian thực.
 - **Bảo mật & Tối ưu tài nguyên:**
+  - **Đa profile trên chung một tiến trình WebView2 (`profile_identifier`):** Giao diện vỏ (`shell`) và toàn bộ các tài khoản Telegram WebView2 dùng chung một `data_directory` với `profile_identifier` 16-byte riêng biệt cho từng tài khoản — cô lập hoàn toàn cookie/IndexedDB/cache nhưng dùng chung duy nhất một cụm tiến trình Browser/GPU/Network của WebView2.
   - Giao tiếp giữa Rust và Node.js sidecar qua ống dẫn `stdin`/`stdout` NDJSON cục bộ (`CREATE_NO_WINDOW`, không mở cổng mạng).
-  - Tauri IPC (`src-tauri/capabilities/default.json`) chỉ cấp quyền cho `"webviews": ["shell"]`; các child WebView2 bên ngoài không có quyền gọi Tauri IPC và bị giới hạn tên miền nghiêm ngặt.
-  - Tự động dọn toàn bộ tiến trình con khi đóng ứng dụng.
+  - Tauri IPC (`src-tauri/capabilities/default.json`) chỉ cấp quyền cho `"webviews": ["shell"]`; các child WebView2 bên ngoài không có quyền gọi Tauri IPC và bị giới hạn tên miền nghiêm ngặt (`telegram.org`, `t.me`).
+  - Tự động dọn toàn bộ tiến trình con khi đóng ứng dụng và xóa dữ liệu profile WebView2 khi gỡ tài khoản.
 
 ## Yêu cầu môi trường (Windows 10/11)
 

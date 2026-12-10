@@ -50,9 +50,51 @@ public static class WinTGCapture {
 [void][WinTGCapture]::SetProcessDPIAware()
 New-Item -ItemType Directory -Path $ScreenshotDir -Force | Out-Null
 
+function Get-DescendantTreeStats {
+    param([int]$RootPid)
+    $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name
+    $children = @{}
+    foreach ($p in $all) {
+        $pidInt = [int]$p.ProcessId
+        $ppidInt = [int]$p.ParentProcessId
+        if ($pidInt -ne $ppidInt) {
+            if (-not $children.ContainsKey($ppidInt)) { $children[$ppidInt] = New-Object System.Collections.ArrayList }
+            [void]$children[$ppidInt].Add($pidInt)
+        }
+    }
+    $visited = New-Object 'System.Collections.Generic.HashSet[int]'
+    $queue = New-Object 'System.Collections.Generic.Queue[int]'
+    [void]$visited.Add($RootPid)
+    $queue.Enqueue($RootPid)
+    $rows = @()
+    while ($queue.Count -gt 0) {
+        $curr = $queue.Dequeue()
+        $proc = Get-Process -Id $curr -ErrorAction SilentlyContinue
+        if ($proc) {
+            $rows += [PSCustomObject]@{
+                PID = $curr
+                Name = $proc.ProcessName
+                PrivateMB = [math]::Round($proc.PrivateMemorySize64 / 1MB, 2)
+                WorkingSetMB = [math]::Round($proc.WorkingSet64 / 1MB, 2)
+            }
+        }
+        if ($children.ContainsKey($curr)) {
+            foreach ($c in $children[$curr]) {
+                if ($visited.Add($c)) { $queue.Enqueue($c) }
+            }
+        }
+    }
+    return [PSCustomObject]@{
+        ProcessCount = $rows.Count
+        TotalPrivateMB = [math]::Round(($rows | Measure-Object PrivateMB -Sum).Sum, 2)
+        TotalWorkingSetMB = [math]::Round(($rows | Measure-Object WorkingSetMB -Sum).Sum, 2)
+        Processes = $rows
+    }
+}
+
 function Run-Shot {
-    param([string]$Action, [int]$WaitSec, [string]$OutName)
-    $tmp = Join-Path $env:TEMP ("tg_qr_verify_" + [guid]::NewGuid().ToString("N").Substring(0,6))
+    param([string]$Action, [int]$WaitSec, [string]$OutName, [string]$DataDir = "", [switch]$KeepDir)
+    $tmp = if ($DataDir) { $DataDir } else { Join-Path $env:TEMP ("tg_qr_verify_" + [guid]::NewGuid().ToString("N").Substring(0,6)) }
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     $env:ZALO_TG_DATA_DIR = $tmp
     $env:ZALO_TG_NO_AUTO_RECONNECT = "1"
@@ -67,18 +109,23 @@ function Run-Shot {
         }
         if ($hwnd -eq [IntPtr]::Zero) { throw "Window not found for $Action" }
         Start-Sleep -Seconds $WaitSec
+        $stats = Get-DescendantTreeStats -RootPid $p.Id
         [WinTGCapture]::CapturePrintWindow($hwnd, (Join-Path $ScreenshotDir $OutName))
-        Write-Output "CAPTURED $OutName"
+        Write-Output "=== CAPTURED $OutName ($Action after ${WaitSec}s) ==="
+        Write-Output "Procs: $($stats.ProcessCount) | Private: $($stats.TotalPrivateMB) MB | WS: $($stats.TotalWorkingSetMB) MB"
+        $stats.Processes | Format-Table -AutoSize
     } finally {
         if ($p -and -not $p.HasExited) {
             $p.CloseMainWindow() | Out-Null
             if (-not $p.WaitForExit(3000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
         }
-        Start-Sleep -Milliseconds 600
-        Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 700
+        if (-not $KeepDir) {
+            Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
         Remove-Item Env:ZALO_TG_E2E_ACTION -ErrorAction SilentlyContinue
     }
 }
 
 Run-Shot -Action "open_tg_modal" -WaitSec 4 -OutName "telegram_modal_direct_qr.png"
-Run-Shot -Action "open_tg_direct_qr" -WaitSec 12 -OutName "telegram_embedded_qr_live.png"
+Run-Shot -Action "open_tg_direct_qr" -WaitSec 22 -OutName "telegram_embedded_qr_live.png"

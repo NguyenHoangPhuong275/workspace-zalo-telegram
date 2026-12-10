@@ -1,4 +1,4 @@
-use crate::config::is_safe_external_url;
+use crate::config::{is_safe_external_url, profile_id_for_account};
 use crate::metrics::{collect_process_tree_memory, RuntimeStats};
 use crate::sidecar::SidecarManager;
 use crate::webview_host::{
@@ -99,14 +99,26 @@ pub async fn close_account_webview(
     account_id: String,
 ) -> Result<(), String> {
     let host = Arc::clone(&host);
+    let profile_id = profile_id_for_account(&account_id).ok();
+    let app_for_close = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let app_inner = app.clone();
-        dispatch_main_thread(&app, move || {
+        let app_inner = app_for_close.clone();
+        dispatch_main_thread(&app_for_close, move || {
             remove_telegram_webview(&app_inner, &host, &account_id)
-        })
+        })?;
+        if profile_id.is_some() {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Ok::<(), String>(())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    #[cfg(any(target_vendor = "apple", windows))]
+    if let Some(pid) = profile_id {
+        let _ = app.remove_profile(pid).await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
