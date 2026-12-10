@@ -34,6 +34,7 @@ export interface Conversation {
   lastMessageSender: string;
   unreadCount: number;
   pinned: boolean;
+  canSend?: boolean;
   tags: string[];
 }
 

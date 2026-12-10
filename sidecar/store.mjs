@@ -165,6 +165,12 @@ export class UnifiedStore {
       unreadCount:
         conv.unreadCount !== undefined ? Math.max(0, Number(conv.unreadCount)) : existing.unreadCount || 0,
       pinned: conv.pinned !== undefined ? Boolean(conv.pinned) : Boolean(existing.pinned),
+      canSend:
+        conv.canSend !== undefined
+          ? Boolean(conv.canSend)
+          : existing.canSend !== undefined
+            ? Boolean(existing.canSend)
+            : true,
       tags: Array.isArray(conv.tags) ? conv.tags : existing.tags || [],
     };
     this.state.conversations[convId] = merged;
@@ -203,6 +209,12 @@ export class UnifiedStore {
   appendMessage(msg, { incrementUnread = false } = {}) {
     const convId = msg.convId || this.makeConvId(msg.accountId, msg.peerId);
     const list = this.state.messages[convId] || [];
+    if (msg.replaceLocalId) {
+      const localIdx = list.findIndex((m) => String(m.id) === String(msg.replaceLocalId));
+      if (localIdx !== -1 && String(msg.replaceLocalId) !== String(msg.id)) {
+        list.splice(localIdx, 1);
+      }
+    }
     const idx = list.findIndex((m) => String(m.id) === String(msg.id));
     const normalized = {
       id: String(msg.id),
@@ -301,6 +313,17 @@ export class UnifiedStore {
     }
     this.scheduleSave();
     return normalized;
+  }
+
+  removeMessage(convId, msgId) {
+    if (!msgId) return false;
+    const list = this.state.messages[convId];
+    if (!Array.isArray(list)) return false;
+    const idx = list.findIndex((m) => String(m.id) === String(msgId));
+    if (idx === -1) return false;
+    list.splice(idx, 1);
+    this.scheduleSave();
+    return true;
   }
 
   getMessages(convId) {

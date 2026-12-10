@@ -31,7 +31,9 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
   const usersById = new Map();
   const chatsById = new Map();
   const pendingCalls = new Map();
+  const workerWaiters = [];
   let workerRef = null;
+  let workerApiReady = false;
   let selfUserId = '';
   let callSeq = 0;
   let initialWorkerSynced = false;
@@ -60,6 +62,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     const id = String(u.id);
     const prev = usersById.get(id) || {};
     const merged = Object.assign({}, prev, u);
+    if (!merged.accessHash && prev.accessHash) merged.accessHash = prev.accessHash;
     usersById.set(id, merged);
     if (merged.isSelf) selfUserId = id;
   }
@@ -71,6 +74,40 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     const merged = Object.assign({}, prev, c);
     if (!merged.accessHash && prev.accessHash) merged.accessHash = prev.accessHash;
     chatsById.set(id, merged);
+  }
+
+  function resolveChatForWorker(peerId) {
+    const id = String(peerId);
+    const c = chatsById.get(id);
+    const u = usersById.get(id);
+    if (!c && !u) return null;
+    const merged = Object.assign({ id: id }, c || {});
+    if (!merged.accessHash && u && u.accessHash) {
+      merged.accessHash = String(u.accessHash);
+    }
+    if (!merged.type) {
+      merged.type = id.indexOf('-') === 0 ? 'chatTypeSupergroup' : 'chatTypePrivate';
+    }
+    return merged;
+  }
+
+  function canPostToChat(chat) {
+    if (!chat) return true;
+    if (chat.isForbidden || chat.isRestricted || chat.isNotJoined) return false;
+    const t = String(chat.type || '');
+    if (t === 'chatTypeChannel') {
+      return Boolean(chat.isCreator || (chat.adminRights && chat.adminRights.postMessages));
+    }
+    if (chat.currentUserBannedRights && chat.currentUserBannedRights.sendMessages) return false;
+    if (
+      chat.defaultBannedRights &&
+      chat.defaultBannedRights.sendMessages &&
+      !chat.isCreator &&
+      !chat.adminRights
+    ) {
+      return false;
+    }
+    return true;
   }
 
   function mapThreadType(chat) {
@@ -137,9 +174,32 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     };
   }
 
-  function callWorker(name, args) {
+  function waitForWorker(timeoutMs) {
+    if (workerRef && workerApiReady) return Promise.resolve(workerRef);
     return new Promise(function (resolve, reject) {
-      if (!workerRef) {
+      const timer = setTimeout(function () {
+        if (workerRef) resolve(workerRef);
+        else reject(new Error('Phiên Telegram đang khởi động, vui lòng thử lại sau vài giây.'));
+      }, timeoutMs || 15000);
+      workerWaiters.push(function () {
+        clearTimeout(timer);
+        resolve(workerRef);
+      });
+    });
+  }
+
+  function notifyWorkerReady() {
+    workerApiReady = true;
+    while (workerWaiters.length > 0) {
+      const fn = workerWaiters.shift();
+      try { fn(); } catch (_) {}
+    }
+  }
+
+  async function callWorker(name, args) {
+    const w = await waitForWorker(15000);
+    return new Promise(function (resolve, reject) {
+      if (!w) {
         reject(new Error('Phiên Telegram chưa sẵn sàng.'));
         return;
       }
@@ -147,14 +207,14 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       const timer = setTimeout(function () {
         if (pendingCalls.has(messageId)) {
           pendingCalls.delete(messageId);
-          reject(new Error('Hết thời gian chờ worker Telegram: ' + name));
+          reject(new Error('Hết thời gian chờ phản hồi từ Telegram (' + name + ').'));
         }
       }, 20000);
       pendingCalls.set(messageId, {
         resolve: function (v) { clearTimeout(timer); resolve(v); },
         reject: function (e) { clearTimeout(timer); reject(e); },
       });
-      origPost.call(workerRef, {
+      origPost.call(w, {
         payloads: [{ type: 'callMethod', messageId: messageId, name: name, args: args }],
       });
     });
@@ -223,6 +283,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
           lastMessageSender: lm ? (lm.isSelf ? 'Bạn' : lm.senderName) : '',
           unreadCount: findUnreadForChat(res, peerId, c),
           pinned: pinnedSet.has(peerId),
+          canSend: canPostToChat(c),
         });
       }
 
@@ -319,6 +380,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
                 lastMessageSender: latest ? (latest.isSelf ? 'Bạn' : latest.senderName) : '',
                 unreadCount: unread,
                 pinned: pinnedSet.has(peerId),
+                canSend: canPostToChat(c),
               });
             }
 
@@ -400,6 +462,9 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
         const raw = upd.message || (upd.id !== undefined && upd.chatId ? upd : null);
         const nm = normalizeMsg(raw);
         if (nm) {
+          if (t === 'updateMessageSendSucceeded' && upd.localId !== undefined) {
+            nm.replaceLocalId = String(upd.localId);
+          }
           const c = chatsById.get(nm.peerId);
           const u = usersById.get(nm.peerId);
           pushSync({
@@ -409,11 +474,22 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
                   peerId: nm.peerId,
                   threadType: mapThreadType(c),
                   title: c.title || (u ? userDisplayName(u) : nm.peerId),
+                  canSend: canPostToChat(c),
                 }
               : null,
             message: nm,
           });
         }
+        break;
+      }
+      case 'updateMessageSendFailed':
+      case 'updateScheduledMessageSendFailed': {
+        pushSync({
+          kind: 'send_failed',
+          peerId: upd.chatId ? String(upd.chatId) : '',
+          localId: upd.localId !== undefined ? String(upd.localId) : '',
+          error: String(upd.error || 'Telegram từ chối gửi tin nhắn vào hội thoại này.'),
+        });
         break;
       }
     }
@@ -430,12 +506,16 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       for (let i = 0; i < payloads.length; i++) {
         const p = payloads[i];
         if (!p) continue;
-        if (p.type === 'methodResponse' && p.messageId && pendingCalls.has(p.messageId)) {
-          const entry = pendingCalls.get(p.messageId);
-          pendingCalls.delete(p.messageId);
-          if (p.error) entry.reject(p.error);
-          else entry.resolve(p.response);
+        if (p.type === 'methodResponse') {
+          if (!workerApiReady) notifyWorkerReady();
+          if (p.messageId && pendingCalls.has(p.messageId)) {
+            const entry = pendingCalls.get(p.messageId);
+            pendingCalls.delete(p.messageId);
+            if (p.error) entry.reject(p.error);
+            else entry.resolve(p.response);
+          }
         } else if (p.type === 'updates' && Array.isArray(p.updates)) {
+          if (!workerApiReady) notifyWorkerReady();
           for (let j = 0; j < p.updates.length; j++) handleWorkerUpdate(p.updates[j]);
         }
       }
@@ -481,42 +561,60 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       return syncFromWorker();
     },
     fetchHistory: async function (peerId, limit) {
-      const id = String(peerId);
-      let chat = chatsById.get(id);
-      if (!chat) {
-        await syncFromWorker();
-        chat = chatsById.get(id);
-      }
-      if (!chat) return;
-      const res = await callWorker('fetchMessages', [{ chat: chat, threadId: -1, limit: limit || 50 }]);
-      if (!res) return;
-      if (Array.isArray(res.users)) {
-        for (let i = 0; i < res.users.length; i++) cacheUser(res.users[i]);
-      }
-      const list = [];
-      if (Array.isArray(res.messages)) {
-        for (let i = 0; i < res.messages.length; i++) {
-          const nm = normalizeMsg(res.messages[i]);
-          if (nm) list.push(nm);
+      try {
+        const id = String(peerId);
+        let chat = resolveChatForWorker(id);
+        if (!chat || (!id.startsWith('-') && !chat.accessHash)) {
+          await syncFromWorker();
+          chat = resolveChatForWorker(id);
         }
-      }
-      pushSync({ kind: 'history_batch', peerId: id, messages: list });
+        if (!chat) return;
+        const res = await callWorker('fetchMessages', [{ chat: chat, threadId: -1, limit: limit || 50 }]);
+        if (!res) return;
+        if (Array.isArray(res.users)) {
+          for (let i = 0; i < res.users.length; i++) cacheUser(res.users[i]);
+        }
+        const list = [];
+        if (Array.isArray(res.messages)) {
+          for (let i = 0; i < res.messages.length; i++) {
+            const nm = normalizeMsg(res.messages[i]);
+            if (nm) list.push(nm);
+          }
+        }
+        pushSync({ kind: 'history_batch', peerId: id, messages: list });
+      } catch (_) {}
     },
     sendText: async function (peerId, text) {
       const id = String(peerId);
-      let chat = chatsById.get(id);
-      if (!chat) {
-        await syncFromWorker();
-        chat = chatsById.get(id);
+      try {
+        let chat = resolveChatForWorker(id);
+        if (!chat || (!id.startsWith('-') && !chat.accessHash)) {
+          await syncFromWorker();
+          chat = resolveChatForWorker(id);
+        }
+        if (!chat) {
+          throw new Error('Không tìm thấy hội thoại Telegram trong phiên hiện tại.');
+        }
+        if (!canPostToChat(chat)) {
+          throw new Error('Kênh thông báo chỉ đọc (bạn không có quyền đăng bài vào kênh này).');
+        }
+        await callWorker('sendMessage', [{ chat: chat, text: String(text) }]);
+      } catch (err) {
+        pushSync({
+          kind: 'send_failed',
+          peerId: id,
+          localId: '',
+          error: String((err && err.message) || err || 'Không gửi được tin nhắn Telegram.'),
+        });
       }
-      if (!chat) throw new Error('Không tìm thấy hội thoại Telegram trong phiên hiện tại.');
-      await callWorker('sendMessage', [{ chat: chat, text: String(text) }]);
     },
     markRead: async function (peerId) {
-      const id = String(peerId);
-      const chat = chatsById.get(id);
-      if (!chat) return;
-      await callWorker('markMessageListRead', [{ chat: chat, threadId: -1, maxId: 0 }]);
+      try {
+        const id = String(peerId);
+        let chat = resolveChatForWorker(id);
+        if (!chat || (!id.startsWith('-') && !chat.accessHash)) return;
+        await callWorker('markMessageListRead', [{ chat: chat, threadId: -1, maxId: 0 }]);
+      } catch (_) {}
     },
   };
 

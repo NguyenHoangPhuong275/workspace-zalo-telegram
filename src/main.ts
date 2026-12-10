@@ -109,6 +109,12 @@ function initials(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
+function formatBadge(n: number): string {
+  if (n >= 100000) return `${Math.floor(n / 1000)}k`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(n);
+}
+
 function formatShortTime(ts: number): string {
   if (!ts) return "";
   const d = new Date(ts);
@@ -218,14 +224,16 @@ async function loadInitialState() {
     state.accounts = res.accounts || [];
     state.conversations = res.conversations || [];
     render();
-    // Defer background Telegram sync session startup so the main UI renders instantaneously
+    // Defer background Telegram sync session startup until right after the first painted UI frame
     const webAccounts = state.accounts.filter((a) => a.mode === "webview").map((a) => a.id);
     if (webAccounts.length > 0) {
-      window.setTimeout(() => {
-        for (const id of webAccounts) {
-          invoke("ensure_account_webview", { accountId: id }).catch(() => {});
-        }
-      }, 750);
+      requestAnimationFrame(() => {
+        window.setTimeout(() => {
+          for (const id of webAccounts) {
+            invoke("ensure_account_webview", { accountId: id }).catch(() => {});
+          }
+        }, 120);
+      });
     }
   } catch (err) {
     showToast(`Lỗi tải dữ liệu bridge: ${String(err)}`);
@@ -502,6 +510,11 @@ function handleBridgePush(push: BridgePushEvent) {
       }
       break;
     }
+    case "send_failed": {
+      const p = push.payload as { error?: string };
+      showToast(`Không gửi được tin: ${p?.error || "Lỗi gửi tin Telegram"}`);
+      break;
+    }
     case "message_new": {
       const p = push.payload as { message: ChatMessage; conversation: Conversation };
       if (p.message) appendMessageLocal(p.message);
@@ -598,7 +611,7 @@ function renderRail(): string {
                   </div>
                 </div>
                 <div class="account-actions">
-                  ${acc.unreadTotal > 0 ? `<span class="count-badge unread">${acc.unreadTotal}</span>` : ""}
+                  ${acc.unreadTotal > 0 ? `<span class="count-badge unread">${formatBadge(acc.unreadTotal)}</span>` : ""}
                   ${acc.mode === "webview" ? `<button class="icon-btn" title="Mở khung Telegram gốc / Quét QR" data-action="open-tg-webview" data-account-id="${escapeHtml(acc.id)}">⊞</button>` : ""}
                   <button class="icon-btn" title="${acc.status === "online" ? "Đồng bộ lại" : "Kết nối lại"}" data-action="sync-or-reconnect" data-account-id="${escapeHtml(acc.id)}">↻</button>
                   <button class="icon-btn danger" title="Gỡ tài khoản" data-action="remove-account" data-account-id="${escapeHtml(acc.id)}">×</button>
@@ -634,19 +647,19 @@ function renderRail(): string {
       <nav class="nav-list">
         <button class="nav-item ${!state.selectedAccountId && state.railView === "all" ? "active" : ""}" data-action="set-rail-view" data-view="all">
           <span class="nav-item-left"><span class="platform-pill all">*</span><span>Tất cả hội thoại</span></span>
-          ${totalUnread > 0 ? `<span class="count-badge unread">${totalUnread}</span>` : `<span class="count-badge">${state.conversations.length}</span>`}
+          ${totalUnread > 0 ? `<span class="count-badge unread">${formatBadge(totalUnread)}</span>` : `<span class="count-badge">${state.conversations.length}</span>`}
         </button>
         <button class="nav-item ${!state.selectedAccountId && state.railView === "zalo" ? "active" : ""}" data-action="set-rail-view" data-view="zalo">
           <span class="nav-item-left"><span class="platform-pill zalo">Z</span><span>Zalo</span></span>
-          ${zaloUnread > 0 ? `<span class="count-badge unread">${zaloUnread}</span>` : ""}
+          ${zaloUnread > 0 ? `<span class="count-badge unread">${formatBadge(zaloUnread)}</span>` : ""}
         </button>
         <button class="nav-item ${!state.selectedAccountId && state.railView === "telegram" ? "active" : ""}" data-action="set-rail-view" data-view="telegram">
           <span class="nav-item-left"><span class="platform-pill telegram">T</span><span>Telegram</span></span>
-          ${tgUnread > 0 ? `<span class="count-badge unread">${tgUnread}</span>` : ""}
+          ${tgUnread > 0 ? `<span class="count-badge unread">${formatBadge(tgUnread)}</span>` : ""}
         </button>
         <button class="nav-item ${!state.selectedAccountId && state.railView === "unread" ? "active" : ""}" data-action="set-rail-view" data-view="unread">
           <span class="nav-item-left"><span class="platform-pill all">!</span><span>Chưa đọc</span></span>
-          ${totalUnread > 0 ? `<span class="count-badge unread">${totalUnread}</span>` : ""}
+          ${totalUnread > 0 ? `<span class="count-badge unread">${formatBadge(totalUnread)}</span>` : ""}
         </button>
       </nav>
 
@@ -715,7 +728,7 @@ function renderConversationColumn(): string {
                   </div>
                   <div class="conv-preview-row">
                     <span class="conv-preview">${escapeHtml(c.lastMessageText || "Chưa có tin nhắn")}</span>
-                    ${c.unreadCount > 0 ? `<span class="count-badge unread">${c.unreadCount}</span>` : ""}
+                    ${c.unreadCount > 0 ? `<span class="count-badge unread">${formatBadge(c.unreadCount)}</span>` : ""}
                   </div>
                   <div class="conv-meta-row">
                     <span class="account-tag">${escapeHtml(acc?.label || c.platform)}</span>
@@ -860,33 +873,43 @@ function renderChatPane(): string {
       </div>
 
       <footer class="composer-wrap">
-        <div class="composer-context">
-          <span>
-            Đang trả lời qua <strong>${conv.platform === "zalo" ? "Zalo" : "Telegram"} · ${escapeHtml(acc?.label || "")}</strong>
-          </span>
-          ${
-            isOffline && acc
-              ? `<button class="link-btn" data-action="sync-or-reconnect" data-account-id="${escapeHtml(acc.id)}">Tài khoản đang ngoại tuyến — Kết nối lại</button>`
-              : `<span>Enter gửi · Shift+Enter xuống dòng</span>`
-          }
-        </div>
-        <div class="composer-box">
-          <textarea
-            id="composer-input"
-            class="composer-textarea"
-            rows="1"
-            placeholder="Nhập tin nhắn gửi tới ${escapeHtml(conv.title)}..."
-            ${state.sendingMessage ? "disabled" : ""}
-          >${escapeHtml(draft)}</textarea>
-          <button
-            class="btn-send ${conv.platform}"
-            id="btn-send-msg"
-            data-action="send-msg"
-            ${state.sendingMessage || !draft.trim() ? "disabled" : ""}
-          >
-            ${state.sendingMessage ? "Đang gửi..." : "Gửi"}
-          </button>
-        </div>
+        ${
+          conv.canSend === false
+            ? `
+              <div class="notice-box">
+                Kênh thông báo chỉ đọc trên Telegram — tài khoản của bạn không có quyền đăng bài vào kênh này.
+              </div>
+            `
+            : `
+              <div class="composer-context">
+                <span>
+                  Đang trả lời qua <strong>${conv.platform === "zalo" ? "Zalo" : "Telegram"} · ${escapeHtml(acc?.label || "")}</strong>
+                </span>
+                ${
+                  isOffline && acc
+                    ? `<button class="link-btn" data-action="sync-or-reconnect" data-account-id="${escapeHtml(acc.id)}">Tài khoản đang ngoại tuyến — Kết nối lại</button>`
+                    : `<span>Enter gửi · Shift+Enter xuống dòng</span>`
+                }
+              </div>
+              <div class="composer-box">
+                <textarea
+                  id="composer-input"
+                  class="composer-textarea"
+                  rows="1"
+                  placeholder="Nhập tin nhắn gửi tới ${escapeHtml(conv.title)}..."
+                  ${state.sendingMessage ? "disabled" : ""}
+                >${escapeHtml(draft)}</textarea>
+                <button
+                  class="btn-send ${conv.platform}"
+                  id="btn-send-msg"
+                  data-action="send-msg"
+                  ${state.sendingMessage || !draft.trim() ? "disabled" : ""}
+                >
+                  ${state.sendingMessage ? "Đang gửi..." : "Gửi"}
+                </button>
+              </div>
+            `
+        }
       </footer>
     </main>
   `;

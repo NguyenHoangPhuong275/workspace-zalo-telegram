@@ -177,6 +177,7 @@ async function dispatch(method, params = {}) {
                 lastMessageSender: c.lastMessageSender !== undefined ? String(c.lastMessageSender) : undefined,
                 unreadCount: c.unreadCount !== undefined ? Number(c.unreadCount) : undefined,
                 pinned: c.pinned !== undefined ? Boolean(c.pinned) : undefined,
+                canSend: c.canSend !== undefined ? Boolean(c.canSend) : undefined,
               });
             }
           }
@@ -256,6 +257,22 @@ async function dispatch(method, params = {}) {
             emitEvent("conversations_updated", { conversations: store.listConversations() });
             emitEvent("account_updated", store.toPublicAccount(acc));
           }
+          return { ok: true };
+        }
+
+        case "send_failed": {
+          const peerId = String(data.peerId || "");
+          const convId = peerId ? store.makeConvId(accountId, peerId) : "";
+          const localId = String(data.localId || "");
+          if (convId && localId && store.removeMessage(convId, localId)) {
+            emitEvent("messages_updated", { convId, messages: store.getMessages(convId) });
+          }
+          emitEvent("send_failed", {
+            accountId,
+            peerId,
+            convId,
+            error: String(data.error || "Không gửi được tin nhắn Telegram."),
+          });
           return { ok: true };
         }
 

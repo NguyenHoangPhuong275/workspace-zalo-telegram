@@ -204,6 +204,42 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     const msgsAfter = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
     assert.equal(msgsAfter.messages.length, 2);
 
+    // Optimistic local message replaced by confirmed server message ID without duplication
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "new_message",
+        message: {
+          id: "0.000001",
+          peerId: "777000",
+          senderId: "9001",
+          senderName: "Bạn",
+          isSelf: true,
+          text: "Reply from unified hub",
+          timestamp: 1700000010000,
+        },
+      },
+    });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "new_message",
+        message: {
+          id: "103",
+          replaceLocalId: "0.000001",
+          peerId: "777000",
+          senderId: "9001",
+          senderName: "Bạn",
+          isSelf: true,
+          text: "Reply from unified hub",
+          timestamp: 1700000010500,
+        },
+      },
+    });
+    const msgsDedup = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
+    assert.equal(msgsDedup.messages.length, 3);
+    assert.equal(msgsDedup.messages[2].id, "103");
+
     const qrStart = await rpc("zalo_start_qr", { label: "Zalo Test" });
     assert.ok(qrStart.flowId.startsWith("zalo_qr_"));
 
