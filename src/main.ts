@@ -34,7 +34,6 @@ interface AppState {
   runtimeStats: RuntimeStats | null;
   railView: RailView;
   selectedAccountId: string | null;
-  activeWebviewAccountId: string | null;
   subFilter: ConvSubFilter;
   searchQuery: string;
   selectedConvId: string | null;
@@ -54,7 +53,6 @@ const state: AppState = {
   runtimeStats: null,
   railView: "all",
   selectedAccountId: null,
-  activeWebviewAccountId: null,
   subFilter: "all",
   searchQuery: "",
   selectedConvId: null,
@@ -240,16 +238,6 @@ async function loadInitialState() {
   }
 }
 
-async function setActiveEmbeddedAccount(accountId: string | null) {
-  state.activeWebviewAccountId = accountId;
-  try {
-    await invoke("activate_account_webview", { accountId });
-  } catch (err) {
-    showToast(`Không mở được khung Telegram: ${String(err)}`);
-  }
-  render();
-}
-
 async function pollRuntimeStats() {
   try {
     state.runtimeStats = await invoke<RuntimeStats>("get_runtime_stats");
@@ -348,44 +336,52 @@ function openAddModal(platform: Platform = "zalo") {
   state.modal.error = null;
   state.modal.flow = null;
   state.modal.busy = false;
-  invoke("set_overlay_open", { open: true }).catch(() => {});
   render();
 }
 
-async function closeAddModal() {
+async function cancelActiveModalFlow() {
   if (state.modal.flow?.flowId && state.modal.flow.state !== "success") {
+    const flowId = state.modal.flow.flowId;
     try {
-      await bridgeCall("auth_cancel", { flowId: state.modal.flow.flowId });
+      const res = await bridgeCall<{ closeWebviewId?: string }>("auth_cancel", { flowId });
+      if (res?.closeWebviewId) {
+        invoke("close_account_webview", { accountId: res.closeWebviewId }).catch(() => {});
+      }
     } catch {}
   }
+}
+
+async function closeAddModal() {
+  await cancelActiveModalFlow();
   state.modal.open = false;
   state.modal.flow = null;
   state.modal.busy = false;
   state.modal.error = null;
-  invoke("set_overlay_open", { open: false }).catch(() => {});
   render();
 }
 
-async function addTelegramDirectQrAccount() {
+async function startTelegramQr() {
+  await cancelActiveModalFlow();
   state.modal.busy = true;
   state.modal.error = null;
+  state.modal.flow = {
+    flowId: "",
+    platform: "telegram",
+    state: "starting",
+    message: "Đang yêu cầu mã QR từ máy chủ Telegram...",
+  };
   render();
   try {
-    const res = await bridgeCall<{ account: PublicAccount }>("telegram_add_webview_account", {
+    const res = await bridgeCall<{ flowId: string; accountId: string }>("telegram_start_qr", {
       label: state.modal.label,
     });
-    const acc = res.account;
-    if (acc) {
-      upsertAccountLocal(acc);
-      state.modal.open = false;
-      state.modal.label = "";
-      state.selectedAccountId = acc.id;
-      await invoke("set_overlay_open", { open: false }).catch(() => {});
-      await setActiveEmbeddedAccount(acc.id);
-      showToast(`Quét mã QR Telegram để đăng nhập vào ${acc.label}.`);
+    if (state.modal.flow) {
+      state.modal.flow.flowId = res.flowId;
     }
+    await invoke("ensure_account_webview", { accountId: res.accountId });
   } catch (err) {
     state.modal.error = String(err);
+    state.modal.flow = null;
   } finally {
     state.modal.busy = false;
     render();
@@ -425,7 +421,6 @@ async function submitZaloCredentials() {
     state.modal.open = false;
     state.modal.zaloCookie = "";
     state.modal.zaloImei = "";
-    invoke("set_overlay_open", { open: false }).catch(() => {});
     showToast(`Đã thêm tài khoản Zalo: ${res.account?.displayName || ""}`);
   } catch (err) {
     state.modal.error = String(err);
@@ -450,7 +445,6 @@ function handleBridgePush(push: BridgePushEvent) {
             state.modal.open = false;
             state.modal.flow = null;
             state.modal.label = "";
-            invoke("set_overlay_open", { open: false }).catch(() => {});
             showToast(`Đã kết nối ${payload.account.platform === "zalo" ? "Zalo" : "Telegram"}: ${payload.account.displayName}`);
           }
           render();
@@ -471,9 +465,6 @@ function handleBridgePush(push: BridgePushEvent) {
       state.accounts = p.accounts || [];
       state.conversations = p.conversations || [];
       if (state.selectedAccountId === p.accountId) state.selectedAccountId = null;
-      if (state.activeWebviewAccountId === p.accountId) {
-        state.activeWebviewAccountId = null;
-      }
       invoke("close_account_webview", { accountId: p.accountId }).catch(() => {});
       if (state.selectedConvId && !state.conversations.some((c) => c.id === state.selectedConvId)) {
         state.selectedConvId = null;
@@ -502,12 +493,7 @@ function handleBridgePush(push: BridgePushEvent) {
       break;
     }
     case "telegram_qr_authenticated": {
-      const p = push.payload as { accountId: string };
-      if (p?.accountId && state.activeWebviewAccountId === p.accountId) {
-        state.selectedAccountId = null;
-        setActiveEmbeddedAccount(null).catch(() => {});
-        showToast("Đã đăng nhập Telegram! Đang gộp hội thoại vào Hộp thư chung...");
-      }
+      showToast("Đã đăng nhập Telegram! Đang đồng bộ danh sách hội thoại...");
       break;
     }
     case "send_failed": {
@@ -592,12 +578,6 @@ function renderRail(): string {
       : state.accounts
           .map((acc) => {
             const isActive = state.selectedAccountId === acc.id;
-            const subText =
-              acc.conversationCount > 0
-                ? `${acc.conversationCount} chat`
-                : acc.mode === "webview"
-                  ? "Quét QR / Đồng bộ"
-                  : "0 chat";
             return `
               <div class="account-card ${isActive ? "active" : ""}" data-action="select-account" data-account-id="${escapeHtml(acc.id)}">
                 ${renderAvatar(acc.label, acc.avatar, acc.platform)}
@@ -607,12 +587,11 @@ function renderRail(): string {
                     <span class="account-name" title="${escapeHtml(acc.displayName)}">${escapeHtml(acc.label)}</span>
                   </div>
                   <div class="account-sub" title="${escapeHtml(acc.error || statusLabel(acc.status))}">
-                    ${escapeHtml(acc.error ? "Lỗi phiên" : statusLabel(acc.status))} · ${escapeHtml(subText)}
+                    ${escapeHtml(acc.error ? "Lỗi phiên" : statusLabel(acc.status))} · ${acc.conversationCount} chat
                   </div>
                 </div>
                 <div class="account-actions">
                   ${acc.unreadTotal > 0 ? `<span class="count-badge unread">${formatBadge(acc.unreadTotal)}</span>` : ""}
-                  ${acc.mode === "webview" ? `<button class="icon-btn" title="Mở khung Telegram gốc / Quét QR" data-action="open-tg-webview" data-account-id="${escapeHtml(acc.id)}">⊞</button>` : ""}
                   <button class="icon-btn" title="${acc.status === "online" ? "Đồng bộ lại" : "Kết nối lại"}" data-action="sync-or-reconnect" data-account-id="${escapeHtml(acc.id)}">↻</button>
                   <button class="icon-btn danger" title="Gỡ tài khoản" data-action="remove-account" data-account-id="${escapeHtml(acc.id)}">×</button>
                 </div>
@@ -863,7 +842,6 @@ function renderChatPane(): string {
         </div>
         <div class="chat-header-actions">
           ${tagEditorHtml}
-          ${conv.platform === "telegram" ? `<button class="btn-secondary" data-action="open-tg-webview" data-account-id="${escapeHtml(conv.accountId)}" title="Mở giao diện Telegram đầy đủ">Mở khung Telegram</button>` : ""}
           <button class="btn-secondary" data-action="refresh-messages" title="Tải lại tin nhắn">↻</button>
         </div>
       </header>
@@ -971,11 +949,27 @@ function renderModal(): string {
     `;
   } else {
     bodyInner = `
-      <button class="btn-primary accent-telegram" id="btn-tg-direct-qr" data-action="tg-add-direct-qr" ${m.busy ? "disabled" : ""}>
-        ${m.busy ? "Đang mở mã QR..." : "Quét mã QR đăng nhập Telegram"}
-      </button>
+      ${
+        flow
+          ? `
+            <div class="qr-stage">
+              ${flow.qrImage ? `<div class="qr-frame"><img src="${escapeHtml(flow.qrImage)}" alt="Telegram QR" /></div>` : ""}
+              <div class="empty-desc">${escapeHtml(flow.message || "Đang tạo mã QR Telegram...")}</div>
+              ${
+                flow.state === "error"
+                  ? `<button class="btn-primary accent-telegram" data-action="tg-start-qr" ${m.busy ? "disabled" : ""}>Tạo lại mã QR</button>`
+                  : ""
+              }
+            </div>
+          `
+          : `
+            <button class="btn-primary accent-telegram" id="btn-tg-direct-qr" data-action="tg-start-qr" ${m.busy ? "disabled" : ""}>
+              ${m.busy ? "Đang tạo mã QR..." : "Tạo mã QR đăng nhập Telegram"}
+            </button>
+          `
+      }
       <div class="notice-box">
-        Quét mã QR trực tiếp bằng ứng dụng Telegram trên điện thoại. Mỗi tài khoản lưu phiên độc lập trên chung một tiến trình WebView2.
+        Mở Telegram trên điện thoại (Cài đặt &gt; Thiết bị &gt; Liên kết thiết bị) để quét mã QR. Toàn bộ hội thoại sẽ tự gộp trực tiếp vào giao diện chung giống Zalo.
       </div>
     `;
   }
@@ -1018,28 +1012,6 @@ function renderModal(): string {
   `;
 }
 
-function renderEmbeddedTelegramWorkspace(acc: PublicAccount): string {
-  return `
-    <section class="embed-workspace">
-      <header class="embed-topbar">
-        <div class="chat-header-left">
-          <span class="platform-pill telegram">T</span>
-          <span class="chat-header-title">${escapeHtml(acc.label)}</span>
-          <span class="chat-header-sub">
-            <span class="dot ${acc.status}"></span>
-            <span>${escapeHtml(statusLabel(acc.status))} · Phiên Telegram QR trực tiếp</span>
-          </span>
-        </div>
-        <div class="chat-header-actions">
-          <button class="btn-secondary" data-action="reload-webview" data-account-id="${escapeHtml(acc.id)}">↻ Tải lại</button>
-          <button class="btn-secondary" data-action="exit-webview">← Hộp thư chung</button>
-        </div>
-      </header>
-      <div class="embed-stage-placeholder">Đang nạp giao diện Telegram chính thức...</div>
-    </section>
-  `;
-}
-
 function render() {
   const root = document.getElementById("app");
   if (!root) return;
@@ -1048,15 +1020,11 @@ function render() {
   const activeId = activeEl?.id || "";
   const selStart = activeEl && "selectionStart" in activeEl ? (activeEl as HTMLInputElement).selectionStart : null;
 
-  const activeWebAcc = state.activeWebviewAccountId ? accountById(state.activeWebviewAccountId) : undefined;
-  const rightContent = activeWebAcc
-    ? renderEmbeddedTelegramWorkspace(activeWebAcc)
-    : `${renderConversationColumn()}${renderChatPane()}`;
-
   root.innerHTML = `
-    <div class="hub-layout ${activeWebAcc ? "embedded-mode" : ""}">
+    <div class="hub-layout">
       ${renderRail()}
-      ${rightContent}
+      ${renderConversationColumn()}
+      ${renderChatPane()}
     </div>
     ${renderModal()}
     ${state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : ""}
@@ -1095,9 +1063,7 @@ function bindEvents() {
         break;
       case "set-modal-platform": {
         const nextPlatform = target.dataset.platform as Platform;
-        if (state.modal.flow?.flowId && state.modal.flow.state !== "success") {
-          bridgeCall("auth_cancel", { flowId: state.modal.flow.flowId }).catch(() => {});
-        }
+        await cancelActiveModalFlow();
         state.modal.platform = nextPlatform;
         state.modal.flow = null;
         state.modal.error = null;
@@ -1109,8 +1075,8 @@ function bindEvents() {
         state.modal.error = null;
         render();
         break;
-      case "tg-add-direct-qr":
-        await addTelegramDirectQrAccount();
+      case "tg-start-qr":
+        await startTelegramQr();
         break;
       case "zalo-start-qr":
         await startZaloQr();
@@ -1122,58 +1088,13 @@ function bindEvents() {
         const view = (target.dataset.view as RailView) || "all";
         state.selectedAccountId = null;
         state.railView = view;
-        if (view === "telegram") {
-          const hasSyncedTg = state.conversations.some((c) => c.platform === "telegram");
-          const firstWebTg = state.accounts.find((a) => a.platform === "telegram" && a.mode === "webview");
-          if (!hasSyncedTg && firstWebTg) {
-            state.selectedAccountId = firstWebTg.id;
-            await setActiveEmbeddedAccount(firstWebTg.id);
-            break;
-          }
-        }
-        await setActiveEmbeddedAccount(null);
+        render();
         break;
       }
       case "select-account": {
         const id = target.dataset.accountId || null;
-        const acc = id ? accountById(id) : undefined;
-        if (acc?.mode === "webview" && (acc.conversationCount || 0) === 0) {
-          if (state.activeWebviewAccountId === acc.id) {
-            state.selectedAccountId = null;
-            await setActiveEmbeddedAccount(null);
-          } else {
-            state.selectedAccountId = acc.id;
-            await setActiveEmbeddedAccount(acc.id);
-          }
-        } else {
-          state.selectedAccountId = state.selectedAccountId === id ? null : id;
-          await setActiveEmbeddedAccount(null);
-        }
-        break;
-      }
-      case "open-tg-webview": {
-        ev.stopPropagation();
-        const accountId = target.dataset.accountId;
-        if (!accountId) break;
-        if (state.activeWebviewAccountId === accountId) {
-          state.selectedAccountId = null;
-          await setActiveEmbeddedAccount(null);
-        } else {
-          state.selectedAccountId = accountId;
-          await setActiveEmbeddedAccount(accountId);
-        }
-        break;
-      }
-      case "reload-webview": {
-        const accountId = target.dataset.accountId;
-        if (accountId) {
-          invoke("reload_account_webview", { accountId }).catch(() => {});
-        }
-        break;
-      }
-      case "exit-webview": {
-        state.selectedAccountId = null;
-        await setActiveEmbeddedAccount(null);
+        state.selectedAccountId = state.selectedAccountId === id ? null : id;
+        render();
         break;
       }
       case "sync-or-reconnect": {
@@ -1344,7 +1265,15 @@ async function boot() {
       openAddModal("telegram");
     } else if (e2e === "open_tg_direct_qr") {
       openAddModal("telegram");
-      await addTelegramDirectQrAccount();
+      await startTelegramQr();
+    } else if (e2e === "select_first_tg_conv") {
+      state.railView = "telegram";
+      const firstWritableTg =
+        state.conversations.find((c) => c.platform === "telegram" && c.title === "Rex") ||
+        state.conversations.find((c) => c.platform === "telegram" && c.canSend !== false);
+      if (firstWritableTg) {
+        await selectConversation(firstWritableTg.id);
+      }
     }
   } catch {}
 }

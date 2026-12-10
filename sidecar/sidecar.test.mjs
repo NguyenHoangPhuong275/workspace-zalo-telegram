@@ -240,6 +240,13 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     assert.equal(msgsDedup.messages.length, 3);
     assert.equal(msgsDedup.messages[2].id, "103");
 
+    // Modal QR flow for Telegram promotes pending account only upon login and cleans up on cancel
+    const tgQrFlow = await rpc("telegram_start_qr", { label: "TG Modal" });
+    assert.match(tgQrFlow.accountId, /^tg_web_[0-9a-f]{32}$/);
+    const tgCancel = await rpc("auth_cancel", { flowId: tgQrFlow.flowId });
+    assert.equal(tgCancel.cancelled, true);
+    assert.equal(tgCancel.closeWebviewId, tgQrFlow.accountId);
+
     const qrStart = await rpc("zalo_start_qr", { label: "Zalo Test" });
     assert.ok(qrStart.flowId.startsWith("zalo_qr_"));
 

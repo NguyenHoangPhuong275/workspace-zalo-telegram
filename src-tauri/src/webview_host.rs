@@ -2,7 +2,7 @@ use crate::commands::open_url_with_os;
 use crate::config::{
     browser_args_for_ui, is_allowed_telegram_url, parse_unread_from_title,
     profile_id_for_account, shared_webview_data_dir, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
-    MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RAIL_WIDTH_LOGICAL, SHELL_PROFILE_ID,
+    MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, SHELL_PROFILE_ID,
     SHELL_WEBVIEW_LABEL, TELEGRAM_WEB_URL,
 };
 use serde::Serialize;
@@ -17,12 +17,11 @@ use tauri::{
 };
 use url::Url;
 
-pub const EMBED_TOP_BAR_HEIGHT_LOGICAL: f64 = 46.0;
-
-/// 1. Routes unauthenticated Telegram WebA QR generation directly to DC5 Singapore (`zws5.web.telegram.org`).
-/// 2. Hooks Telegram WebA's IndexedDB (`tt-data`) and GramJS MTProto Worker to sync dialogs,
-///    unread counts, and realtime messages into the Unified Chat Hub via `http://ztsync.localhost/push`,
-///    and exposes `window.__ZT_TG_BRIDGE__` (`fetchHistory`, `sendText`, `markRead`, `syncNow`) for 2-way chat.
+/// Headless background protocol bridge for Telegram WebA:
+/// 1. Routes unauthenticated QR generation to DC5 Singapore (`zws5.web.telegram.org`).
+/// 2. Extracts the QR SVG/Canvas data URL during login so the QR renders directly inside our unified Add Account modal.
+/// 3. Suppresses all DOM/image/video/sticker rendering once authenticated to minimize WebView2 RAM.
+/// 4. Syncs dialogs, unread counts, history, and 2-way messages into the Unified Chat Hub via `ztsync://`.
 const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
 (function () {
   if (location.hostname !== 'web.telegram.org') return;
@@ -37,12 +36,89 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
   let selfUserId = '';
   let callSeq = 0;
   let initialWorkerSynced = false;
+  let isSessionAuthenticated = false;
+  let qrPollTimer = null;
+  let lastQrDataUrl = '';
 
   function pushSync(payload) {
     try {
       fetch('http://ztsync.localhost/push', {
         method: 'POST',
         body: JSON.stringify(payload),
+      }).catch(function () {});
+    } catch (_) {}
+  }
+
+  function extractQrDataUrl() {
+    const box = document.querySelector('.qr-container');
+    if (!box) return null;
+    const canvas = box.querySelector('canvas');
+    if (canvas && canvas.width > 40) {
+      try {
+        return canvas.toDataURL('image/png');
+      } catch (_) {}
+    }
+    const svg = box.querySelector('svg');
+    if (svg) {
+      try {
+        const clone = svg.cloneNode(true);
+        if (!clone.getAttribute('xmlns')) {
+          clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        }
+        if (!clone.getAttribute('width')) clone.setAttribute('width', '260');
+        if (!clone.getAttribute('height')) clone.setAttribute('height', '260');
+        const xml = new XMLSerializer().serializeToString(clone);
+        if (xml && xml.length > 240) {
+          return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function stopQrWatcher() {
+    if (qrPollTimer) {
+      clearInterval(qrPollTimer);
+      qrPollTimer = null;
+    }
+  }
+
+  function startQrWatcher() {
+    if (isSessionAuthenticated || qrPollTimer) return;
+    qrPollTimer = setInterval(function () {
+      if (isSessionAuthenticated) {
+        stopQrWatcher();
+        return;
+      }
+      const dataUrl = extractQrDataUrl();
+      if (dataUrl && dataUrl !== lastQrDataUrl) {
+        lastQrDataUrl = dataUrl;
+        pushSync({ kind: 'qr_ready', qrImage: dataUrl });
+      }
+    }, 400);
+  }
+
+  function activateHeadlessLowMemoryMode() {
+    isSessionAuthenticated = true;
+    stopQrWatcher();
+    try {
+      if (!document.getElementById('zt-headless-style')) {
+        const st = document.createElement('style');
+        st.id = 'zt-headless-style';
+        st.textContent =
+          '*, *::before, *::after { animation: none !important; transition: none !important; } ' +
+          '#root, img, video, audio, canvas, svg { display: none !important; }';
+        (document.head || document.documentElement).appendChild(st);
+      }
+      const mediaEls = document.querySelectorAll('video, audio');
+      for (let i = 0; i < mediaEls.length; i++) {
+        try {
+          mediaEls[i].pause();
+          mediaEls[i].removeAttribute('src');
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
       }).catch(function () {});
     } catch (_) {}
   }
@@ -385,6 +461,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
             }
 
             if (conversations.length > 0 || selfUserId) {
+              activateHeadlessLowMemoryMode();
               const selfObj = selfUserId ? usersById.get(selfUserId) : null;
               pushSync({
                 kind: 'sync_snapshot',
@@ -411,8 +488,15 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     switch (t) {
       case 'updateAuthorizationState': {
         if (upd.authorizationState === 'authorizationStateWaitQrCode') {
+          isSessionAuthenticated = false;
+          const existingStyle = document.getElementById('zt-headless-style');
+          if (existingStyle && existingStyle.parentNode) {
+            existingStyle.parentNode.removeChild(existingStyle);
+          }
           pushSync({ kind: 'auth_state', state: 'wait_qr' });
+          startQrWatcher();
         } else if (upd.authorizationState === 'authorizationStateReady') {
+          activateHeadlessLowMemoryMode();
           pushSync({ kind: 'auth_state', state: 'ready' });
           setTimeout(syncFromWorker, 600);
         }
@@ -536,7 +620,9 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       if (workerInstance) attachWorker(workerInstance);
       if (!node.sessionData && !node.dcId) {
         node.dcId = 5;
+        startQrWatcher();
       } else if (node.sessionData) {
+        activateHeadlessLowMemoryMode();
         setTimeout(syncFromWorker, 1500);
       }
       return;
@@ -634,8 +720,6 @@ pub struct EmbeddedWebviewEvent {
 pub struct WebviewHostState {
     pub base_data_dir: PathBuf,
     pub spawned: Mutex<HashSet<String>>,
-    pub active_account_id: Mutex<Option<String>>,
-    pub overlay_open: Mutex<bool>,
 }
 
 impl WebviewHostState {
@@ -643,8 +727,6 @@ impl WebviewHostState {
         Self {
             base_data_dir,
             spawned: Mutex::new(HashSet::new()),
-            active_account_id: Mutex::new(None),
-            overlay_open: Mutex::new(false),
         }
     }
 }
@@ -654,18 +736,6 @@ fn window_logical_size(window: &Window) -> Result<(f64, f64), String> {
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let logical: LogicalSize<f64> = phys.to_logical(scale);
     Ok((logical.width.max(320.0), logical.height.max(240.0)))
-}
-
-fn embedded_rect(win_w: f64, win_h: f64) -> Rect {
-    let w = (win_w - RAIL_WIDTH_LOGICAL).max(200.0);
-    let h = (win_h - EMBED_TOP_BAR_HEIGHT_LOGICAL).max(180.0);
-    Rect {
-        position: Position::Logical(LogicalPosition::new(
-            RAIL_WIDTH_LOGICAL,
-            EMBED_TOP_BAR_HEIGHT_LOGICAL,
-        )),
-        size: Size::Logical(LogicalSize::new(w, h)),
-    }
 }
 
 fn shell_rect(win_w: f64, win_h: f64) -> Rect {
@@ -758,22 +828,6 @@ pub fn relayout_all(app: &AppHandle) -> Result<(), String> {
     if let Some(shell) = app.get_webview(SHELL_WEBVIEW_LABEL) {
         let _ = shell.set_bounds(shell_rect(w, h));
     }
-
-    let Some(host) = app.try_state::<Arc<WebviewHostState>>() else {
-        return Ok(());
-    };
-    let ids: Vec<String> = host
-        .spawned
-        .lock()
-        .map(|s| s.iter().cloned().collect())
-        .unwrap_or_default();
-
-    let rect = embedded_rect(w, h);
-    for id in ids {
-        if let Some(wv) = app.get_webview(&id) {
-            let _ = wv.set_bounds(rect);
-        }
-    }
     Ok(())
 }
 
@@ -857,70 +911,18 @@ pub fn ensure_telegram_webview(
         builder = builder.additional_browser_args(browser_args_for_ui());
     }
 
-    let (w, h) = window_logical_size(&window)?;
-    let eb = embedded_rect(w, h);
+    // Permanently hidden 1x1 headless background engine — never displayed as a legacy web view
     let wv = window
         .add_child(
             builder,
-            LogicalPosition::new(RAIL_WIDTH_LOGICAL, EMBED_TOP_BAR_HEIGHT_LOGICAL),
-            match eb.size {
-                Size::Logical(ls) => ls,
-                _ => LogicalSize::new((w - RAIL_WIDTH_LOGICAL).max(200.0), (h - EMBED_TOP_BAR_HEIGHT_LOGICAL).max(180.0)),
-            },
+            LogicalPosition::new(0.0, 0.0),
+            LogicalSize::new(1.0, 1.0),
         )
-        .map_err(|e| format!("Không thể tạo khung Telegram WebView2: {e}"))?;
-
-    let overlay = host.overlay_open.lock().map(|g| *g).unwrap_or(false);
-    let is_active = host
-        .active_account_id
-        .lock()
-        .map(|g| g.as_deref() == Some(account_id))
-        .unwrap_or(false);
-
-    if !overlay && is_active {
-        let _ = wv.show();
-        let _ = wv.set_focus();
-    } else {
-        let _ = wv.hide();
-    }
+        .map_err(|e| format!("Không thể khởi tạo phiên nền Telegram: {e}"))?;
+    let _ = wv.hide();
 
     if let Ok(mut set) = host.spawned.lock() {
         set.insert(account_id.to_string());
-    }
-    sync_visibility(app, host)
-}
-
-pub fn sync_visibility(app: &AppHandle, host: &Arc<WebviewHostState>) -> Result<(), String> {
-    let overlay = host.overlay_open.lock().map(|g| *g).unwrap_or(false);
-    let active = host
-        .active_account_id
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or(None);
-    let ids: Vec<String> = host
-        .spawned
-        .lock()
-        .map(|s| s.iter().cloned().collect())
-        .unwrap_or_default();
-
-    let win_dims = app
-        .get_window(MAIN_WINDOW_LABEL)
-        .and_then(|win| window_logical_size(&win).ok());
-
-    for id in ids {
-        let Some(wv) = app.get_webview(&id) else {
-            continue;
-        };
-        let should_show = !overlay && active.as_deref() == Some(id.as_str());
-        if should_show {
-            if let Some((w, h)) = win_dims {
-                let _ = wv.set_bounds(embedded_rect(w, h));
-            }
-            let _ = wv.show();
-            let _ = wv.set_focus();
-        } else {
-            let _ = wv.hide();
-        }
     }
     Ok(())
 }
@@ -930,11 +932,6 @@ pub fn remove_telegram_webview(
     host: &Arc<WebviewHostState>,
     account_id: &str,
 ) -> Result<(), String> {
-    if let Ok(mut active) = host.active_account_id.lock() {
-        if active.as_deref() == Some(account_id) {
-            *active = None;
-        }
-    }
     if let Ok(mut set) = host.spawned.lock() {
         set.remove(account_id);
     }

@@ -39,6 +39,44 @@ function emitEvent(event, payload) {
 
 const store = new UnifiedStore(dataDir);
 const zalo = new ZaloAdapter(store, emitEvent);
+// Pending unauthenticated Telegram QR flows: flowId (= accountId) -> { accountId, rawLabel }
+const pendingTelegramFlows = new Map();
+
+function promotePendingTelegramAccount(accountId) {
+  if (store.getAccount(accountId)) {
+    return store.getAccount(accountId);
+  }
+  const pending = pendingTelegramFlows.get(accountId);
+  if (!pending) return null;
+  pendingTelegramFlows.delete(accountId);
+
+  const existingCount = store
+    .listAccountsRaw()
+    .filter((a) => a.platform === "telegram").length;
+  const rawLabel = String(pending.rawLabel || "").trim();
+  const label = rawLabel || (existingCount === 0 ? "Telegram" : `Telegram #${existingCount + 1}`);
+  store.upsertAccount({
+    id: accountId,
+    platform: "telegram",
+    mode: "webview",
+    customLabel: Boolean(rawLabel),
+    label,
+    displayName: label,
+    status: "online",
+    unreadOverride: 0,
+  });
+  const acc = store.getAccount(accountId);
+  if (acc) {
+    emitEvent("auth_flow", {
+      flowId: accountId,
+      platform: "telegram",
+      state: "success",
+      account: store.toPublicAccount(acc),
+      message: "Đã đăng nhập Telegram thành công.",
+    });
+  }
+  return acc;
+}
 
 async function dispatch(method, params = {}) {
   switch (method) {
@@ -102,6 +140,13 @@ async function dispatch(method, params = {}) {
       return { account };
     }
 
+    case "telegram_start_qr": {
+      const accountId = `tg_web_${crypto.randomBytes(16).toString("hex")}`;
+      const rawLabel = String(params.label || "").trim();
+      pendingTelegramFlows.set(accountId, { accountId, rawLabel, createdAt: Date.now() });
+      return { flowId: accountId, accountId };
+    }
+
     case "telegram_add_webview_account": {
       // 16 random bytes (32 hex chars) maps 1:1 to a 16-byte WebView2 profile_identifier
       const id = `tg_web_${crypto.randomBytes(16).toString("hex")}`;
@@ -127,7 +172,33 @@ async function dispatch(method, params = {}) {
     case "telegram_webview_sync": {
       const accountId = String(params.accountId || "");
       const data = params.data && typeof params.data === "object" ? params.data : {};
-      const acc = store.getAccount(accountId);
+
+      if (data.kind === "qr_ready") {
+        if (pendingTelegramFlows.has(accountId) && data.qrImage) {
+          emitEvent("auth_flow", {
+            flowId: accountId,
+            platform: "telegram",
+            state: "qr_ready",
+            qrImage: String(data.qrImage),
+            message:
+              "Mở Telegram trên điện thoại (Cài đặt > Thiết bị > Liên kết thiết bị) và quét mã QR.",
+          });
+        }
+        return { ok: true };
+      }
+
+      let acc = store.getAccount(accountId);
+      if (!acc && pendingTelegramFlows.has(accountId)) {
+        if (
+          (data.kind === "auth_state" && data.state === "ready") ||
+          (data.kind === "sync_snapshot" &&
+            (data.selfUser || (Array.isArray(data.conversations) && data.conversations.length > 0)))
+        ) {
+          acc = promotePendingTelegramAccount(accountId);
+        } else {
+          return { ok: true };
+        }
+      }
       if (!acc || acc.platform !== "telegram") return { ok: false };
 
       switch (data.kind) {
@@ -298,6 +369,10 @@ async function dispatch(method, params = {}) {
 
     case "auth_cancel": {
       const flowId = String(params.flowId || "");
+      if (pendingTelegramFlows.has(flowId)) {
+        pendingTelegramFlows.delete(flowId);
+        return { flowId, cancelled: true, closeWebviewId: flowId };
+      }
       const cancelled = zalo.cancelFlow(flowId);
       return { flowId, cancelled };
     }

@@ -2,7 +2,7 @@ use crate::config::{is_safe_external_url, profile_id_for_account};
 use crate::metrics::{collect_process_tree_memory, RuntimeStats};
 use crate::sidecar::SidecarState;
 use crate::webview_host::{
-    ensure_telegram_webview, remove_telegram_webview, sync_visibility, WebviewHostState,
+    ensure_telegram_webview, remove_telegram_webview, WebviewHostState,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -56,29 +56,6 @@ pub async fn ensure_account_webview(
 }
 
 #[tauri::command]
-pub async fn activate_account_webview(
-    app: AppHandle,
-    host: State<'_, Arc<WebviewHostState>>,
-    account_id: Option<String>,
-) -> Result<(), String> {
-    let host = Arc::clone(&host);
-    tauri::async_runtime::spawn_blocking(move || {
-        let app_inner = app.clone();
-        dispatch_main_thread(&app, move || {
-            if let Ok(mut active) = host.active_account_id.lock() {
-                *active = account_id.clone();
-            }
-            if let Some(ref id) = account_id {
-                ensure_telegram_webview(&app_inner, &host, id)?;
-            }
-            sync_visibility(&app_inner, &host)
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
 pub async fn reload_account_webview(app: AppHandle, account_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let app_inner = app.clone();
@@ -120,26 +97,6 @@ pub async fn close_account_webview(
         let _ = app.remove_profile(pid).await;
     }
     Ok(())
-}
-
-#[tauri::command]
-pub async fn set_overlay_open(
-    app: AppHandle,
-    host: State<'_, Arc<WebviewHostState>>,
-    open: bool,
-) -> Result<(), String> {
-    let host = Arc::clone(&host);
-    tauri::async_runtime::spawn_blocking(move || {
-        let app_inner = app.clone();
-        dispatch_main_thread(&app, move || {
-            if let Ok(mut g) = host.overlay_open.lock() {
-                *g = open;
-            }
-            sync_visibility(&app_inner, &host)
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

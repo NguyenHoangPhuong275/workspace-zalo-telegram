@@ -89,10 +89,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::bridge_call,
             commands::ensure_account_webview,
-            commands::activate_account_webview,
             commands::reload_account_webview,
             commands::close_account_webview,
-            commands::set_overlay_open,
             commands::telegram_fetch_history,
             commands::telegram_send_message,
             commands::telegram_mark_read,
