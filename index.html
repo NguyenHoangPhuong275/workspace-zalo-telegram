@@ -1,9 +1,17 @@
 <!doctype html>
-<html lang="vi">
+<html lang="vi" data-theme="obsidian">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Zalo &amp; Telegram Chat Hub</title>
+    <script>
+      try {
+        var t = localStorage.getItem("zt_hub_theme");
+        if (t === "obsidian" || t === "midnight" || t === "daylight") {
+          document.documentElement.setAttribute("data-theme", t);
+        }
+      } catch (e) {}
+    </script>
     <style>
       html, body, #app {
         margin: 0;
@@ -11,10 +19,17 @@
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: #0e1621;
-        color: #f5f5f5;
-        font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        background: #08090d;
+        color: #f1f3f7;
+        font-family: "Segoe UI Variable Text", "Inter", "Segoe UI", system-ui, sans-serif;
         font-size: 13.5px;
+      }
+      html[data-theme="midnight"], html[data-theme="midnight"] body {
+        background: #090e18;
+      }
+      html[data-theme="daylight"], html[data-theme="daylight"] body {
+        background: #eaedf3;
+        color: #111827;
       }
       .boot-shell {
         display: flex;
@@ -23,25 +38,24 @@
         height: 100%;
       }
       .boot-header {
-        height: 52px;
+        height: 48px;
         flex-shrink: 0;
-        padding: 0 14px;
-        background: #0e1621;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        padding: 0 12px 0 14px;
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 16px;
       }
       .boot-brand {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 9px;
       }
       .boot-mark {
         width: 28px;
         height: 28px;
-        border-radius: 8px;
-        background: linear-gradient(135deg, #0068ff 0%, #2aabee 100%);
+        border-radius: 9px;
+        background: linear-gradient(135deg, #2563eb 0%, #2ea6ff 100%);
         display: grid;
         place-items: center;
         font-family: "Cascadia Code", Consolas, monospace;
@@ -52,24 +66,46 @@
       .boot-body {
         flex: 1;
         display: grid;
-        grid-template-columns: 340px 1fr;
+        grid-template-columns: 66px 322px 1fr;
+        gap: 8px;
+        padding: 0 8px 8px 0;
         min-height: 0;
       }
+      .boot-rail {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding-top: 8px;
+        gap: 10px;
+      }
+      .boot-rail-dot {
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        background: rgba(255, 255, 255, 0.04);
+      }
+      .boot-card {
+        border-radius: 14px;
+        background: #111319;
+        border: 1px solid rgba(255, 255, 255, 0.06);
+      }
+      html[data-theme="daylight"] .boot-card {
+        background: #ffffff;
+        border-color: rgba(15, 23, 42, 0.08);
+      }
       .boot-sidebar {
-        background: #17212b;
-        border-right: 1px solid rgba(255, 255, 255, 0.06);
-        padding: 12px;
+        padding: 14px 12px;
         display: flex;
         flex-direction: column;
         gap: 10px;
       }
       .boot-bar {
-        height: 36px;
+        height: 34px;
         border-radius: 10px;
         background: rgba(255, 255, 255, 0.04);
       }
-      .boot-stage {
-        background: #0e1621;
+      html[data-theme="daylight"] .boot-bar {
+        background: rgba(15, 23, 42, 0.05);
       }
     </style>
   </head>
@@ -79,21 +115,29 @@
         <div class="boot-header">
           <div class="boot-brand">
             <div class="boot-mark">ZT</div>
-            <div style="font-weight:700;font-size:14px">Chat Hub</div>
+            <div style="font-weight:700;font-size:14px;letter-spacing:-0.01em">Chat Hub</div>
           </div>
+          <div class="boot-bar" style="width:320px;max-width:40%;height:32px;border-radius:10px"></div>
           <div style="display:flex;gap:8px">
-            <div class="boot-bar" style="width:130px;height:34px"></div>
-            <div class="boot-bar" style="width:124px;height:34px"></div>
+            <div class="boot-bar" style="width:120px;height:32px"></div>
+            <div class="boot-bar" style="width:118px;height:32px"></div>
           </div>
         </div>
         <div class="boot-body">
-          <div class="boot-sidebar">
-            <div style="font-weight:700;font-size:14.5px">Tất cả hội thoại</div>
-            <div class="boot-bar" style="border-radius:18px"></div>
-            <div class="boot-bar" style="height:58px"></div>
-            <div class="boot-bar" style="height:58px"></div>
+          <div class="boot-rail">
+            <div class="boot-rail-dot"></div>
+            <div class="boot-rail-dot"></div>
+            <div class="boot-rail-dot"></div>
+            <div class="boot-rail-dot"></div>
           </div>
-          <div class="boot-stage"></div>
+          <div class="boot-card boot-sidebar">
+            <div style="font-weight:700;font-size:14.5px">Tất cả hội thoại</div>
+            <div class="boot-bar" style="height:32px"></div>
+            <div class="boot-bar" style="height:60px"></div>
+            <div class="boot-bar" style="height:60px"></div>
+            <div class="boot-bar" style="height:60px"></div>
+          </div>
+          <div class="boot-card"></div>
         </div>
       </div>
     </div>

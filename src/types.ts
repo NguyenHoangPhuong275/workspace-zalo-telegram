@@ -7,6 +7,7 @@ export type RailView = "all" | "zalo" | "telegram" | "unread";
 export type ConvSubFilter = "all" | "unread" | "user" | "group";
 export type MediaDrawerTab = "emoji" | "sticker" | "gif";
 export type InfoDrawerTab = "members" | "media" | "files" | "links" | "pinned";
+export type AppTheme = "obsidian" | "midnight" | "daylight";
 
 export interface RenderFlags {
   header?: boolean;

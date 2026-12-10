@@ -2,6 +2,7 @@ import { EMOJI_CATEGORIES } from "./emoji";
 import { isTempLocalId } from "./utils";
 import type {
   AddModalState,
+  AppTheme,
   ChatInfoData,
   ChatMessage,
   ContextMenuState,
@@ -26,6 +27,26 @@ import type {
   TypingEntry,
   ZaloStickerItem,
 } from "./types";
+
+const THEME_STORAGE_KEY = "zt_hub_theme";
+
+function loadSavedTheme(): AppTheme {
+  try {
+    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === "obsidian" || raw === "midnight" || raw === "daylight") return raw;
+  } catch {}
+  return "obsidian";
+}
+
+export function applyAppTheme(theme: AppTheme, persist = true) {
+  state.theme = theme;
+  document.documentElement.setAttribute("data-theme", theme);
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {}
+  }
+}
 
 export const ALL_REGIONS: RenderFlags = {
   header: true,
@@ -78,6 +99,9 @@ export interface AppState {
   selectedAccountId: string | null;
   accountMenuOpen: boolean;
   soundMenuOpen: boolean;
+  themeMenuOpen: boolean;
+  theme: AppTheme;
+  sidebarCollapsed: boolean;
   subFilter: ConvSubFilter;
   searchQuery: string;
   convRenderLimit: number;
@@ -161,6 +185,9 @@ export const state: AppState = {
   selectedAccountId: null,
   accountMenuOpen: false,
   soundMenuOpen: false,
+  themeMenuOpen: false,
+  theme: loadSavedTheme(),
+  sidebarCollapsed: false,
   subFilter: "all",
   searchQuery: "",
   convRenderLimit: 120,

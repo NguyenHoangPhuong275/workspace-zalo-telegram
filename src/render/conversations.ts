@@ -109,7 +109,8 @@ export function renderConversationListHtml(list: Conversation[]): string {
         .join("");
 
       return `
-        <button class="conv-item ${isActive ? "active" : ""}" data-action="select-conv" data-conv-id="${escapeHtml(c.id)}">
+        <button class="conv-item ${isActive ? "active" : ""}" data-platform="${c.platform}" data-action="select-conv" data-conv-id="${escapeHtml(c.id)}">
+          <span class="conv-active-bar"></span>
           ${renderAvatar(c.title, c.avatar, c.platform, { size: "lg", seed: c.peerId, isOnline: Boolean(c.isOnline) })}
           <div class="conv-body">
             <div class="conv-top-row">

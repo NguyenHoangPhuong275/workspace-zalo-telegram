@@ -1,10 +1,11 @@
 import { ICONS } from "../icons";
 import { soundEngine } from "../sound";
 import { accountById, state } from "../state";
+import type { AppTheme } from "../types";
 import { escapeHtml, formatBadge, statusLabel } from "../utils";
 import { renderAvatar } from "./avatar";
 
-export function renderHeaderHtml(): string {
+function computeUnreadCounts() {
   const activeConvs = state.conversations.filter((c) => !c.isMuted && !c.isArchived);
   const convUnread = activeConvs.reduce((s, c) => s + (c.unreadCount || 0), 0);
   const webviewOnlyUnread = state.accounts
@@ -18,8 +19,81 @@ export function renderHeaderHtml(): string {
     activeConvs
       .filter((c) => c.platform === "telegram")
       .reduce((s, c) => s + (c.unreadCount || 0), 0) + webviewOnlyUnread;
-  const onlineCount = state.accounts.filter((a) => a.status === "online").length;
+  return { totalUnread, zaloUnread, tgUnread };
+}
 
+export function renderHeaderBrandHtml(): string {
+  const onlineCount = state.accounts.filter((a) => a.status === "online").length;
+  return `
+    <div class="brand-cluster">
+      <div class="brand-mark">ZT</div>
+      <div class="brand-text">
+        <span class="brand-title">Chat Hub</span>
+        <span class="brand-status-pill ${onlineCount > 0 ? "online" : ""}" title="${onlineCount}/${state.accounts.length} tài khoản trực tuyến">
+          <span class="dot ${onlineCount > 0 ? "online" : "offline"}"></span>
+          <span>${onlineCount}/${state.accounts.length}</span>
+        </span>
+      </div>
+    </div>
+  `;
+}
+
+export function renderSpaceRailHtml(): string {
+  const { totalUnread, zaloUnread, tgUnread } = computeUnreadCounts();
+  const isAll = !state.selectedAccountId && state.railView === "all";
+  const isZalo = !state.selectedAccountId && state.railView === "zalo";
+  const isTg = !state.selectedAccountId && state.railView === "telegram";
+  const isUnread = !state.selectedAccountId && state.railView === "unread";
+
+  return `
+    <nav class="space-rail-top" aria-label="Không gian hộp thư">
+      <button class="space-btn all ${isAll ? "active" : ""}" data-action="set-rail-view" data-view="all" title="Tất cả hội thoại">
+        <span class="space-notch"></span>
+        <span class="space-icon">${ICONS.inbox}</span>
+        <span class="space-label">Tất cả</span>
+        ${totalUnread > 0 ? `<span class="space-badge">${formatBadge(totalUnread)}</span>` : ""}
+      </button>
+
+      <button class="space-btn zalo ${isZalo ? "active" : ""}" data-action="set-rail-view" data-view="zalo" title="Hội thoại Zalo">
+        <span class="space-notch"></span>
+        <span class="space-icon platform-dot zalo">${ICONS.zaloMark}</span>
+        <span class="space-label">Zalo</span>
+        ${zaloUnread > 0 ? `<span class="space-badge zalo">${formatBadge(zaloUnread)}</span>` : ""}
+      </button>
+
+      <button class="space-btn telegram ${isTg ? "active" : ""}" data-action="set-rail-view" data-view="telegram" title="Hội thoại Telegram">
+        <span class="space-notch"></span>
+        <span class="space-icon platform-dot telegram">${ICONS.telegramMark}</span>
+        <span class="space-label">Tele</span>
+        ${tgUnread > 0 ? `<span class="space-badge telegram">${formatBadge(tgUnread)}</span>` : ""}
+      </button>
+
+      <button class="space-btn unread ${isUnread ? "active" : ""}" data-action="set-rail-view" data-view="unread" title="Hội thoại chưa đọc">
+        <span class="space-notch"></span>
+        <span class="space-icon">${ICONS.unread}</span>
+        <span class="space-label">Chưa đọc</span>
+        ${totalUnread > 0 ? `<span class="space-badge">${formatBadge(totalUnread)}</span>` : ""}
+      </button>
+    </nav>
+
+    <div class="space-rail-bottom">
+      <div class="space-divider"></div>
+      <button class="space-util-btn" data-action="open-new-chat" title="Bắt đầu cuộc trò chuyện mới (SĐT Zalo / @username Telegram)">
+        ${ICONS.compose}
+      </button>
+      <button
+        class="space-util-btn ${state.sidebarCollapsed ? "active" : ""}"
+        data-action="toggle-sidebar"
+        title="${state.sidebarCollapsed ? "Hiện danh sách hội thoại (Ctrl+\\)" : "Chế độ tập trung / Thu gọn cột trái (Ctrl+\\)"}"
+      >
+        ${ICONS.sidebarToggle}
+      </button>
+    </div>
+  `;
+}
+
+export function renderHeaderRightHtml(): string {
+  const onlineCount = state.accounts.filter((a) => a.status === "online").length;
   const selectedAcc = state.selectedAccountId ? accountById(state.selectedAccountId) : null;
 
   let triggerVisual = "";
@@ -113,49 +187,24 @@ export function renderHeaderHtml(): string {
     `
     : "";
 
+  const themeIcon = state.theme === "daylight" ? ICONS.sun : state.theme === "midnight" ? ICONS.moon : ICONS.palette;
+
   return `
-    <div class="header-left">
-      <div class="brand-cluster">
-        <div class="brand-mark">ZT</div>
-        <div class="brand-text">
-          <div class="brand-title">Chat Hub</div>
-          <div class="brand-sub">
-            <span class="dot ${onlineCount > 0 ? "online" : "offline"}"></span>
-            <span>${onlineCount}/${state.accounts.length}</span>
-          </div>
-        </div>
+    <div class="header-tool-group">
+      <div class="theme-dropdown-wrap" id="theme-dropdown-wrap">
+        <button
+          class="header-icon-trigger ${state.themeMenuOpen ? "open" : ""}"
+          data-action="toggle-theme-menu"
+          title="Đổi giao diện (Obsidian / Midnight / Daylight)"
+        >
+          ${themeIcon}
+        </button>
+        ${renderThemeMenuHtml()}
       </div>
 
-      <span class="header-sep"></span>
-
-      <nav class="header-nav" aria-label="Bộ lọc hộp thư">
-        <button class="header-tab ${!state.selectedAccountId && state.railView === "all" ? "active" : ""}" data-action="set-rail-view" data-view="all">
-          <span class="header-tab-icon">${ICONS.inbox}</span>
-          <span>Tất cả</span>
-          ${totalUnread > 0 ? `<span class="count-badge unread">${formatBadge(totalUnread)}</span>` : ""}
-        </button>
-        <button class="header-tab ${!state.selectedAccountId && state.railView === "zalo" ? "active" : ""}" data-action="set-rail-view" data-view="zalo">
-          <span class="platform-pill zalo">${ICONS.zaloMark}</span>
-          <span>Zalo</span>
-          ${zaloUnread > 0 ? `<span class="count-badge unread">${formatBadge(zaloUnread)}</span>` : ""}
-        </button>
-        <button class="header-tab ${!state.selectedAccountId && state.railView === "telegram" ? "active" : ""}" data-action="set-rail-view" data-view="telegram">
-          <span class="platform-pill telegram">${ICONS.telegramMark}</span>
-          <span>Telegram</span>
-          ${tgUnread > 0 ? `<span class="count-badge unread">${formatBadge(tgUnread)}</span>` : ""}
-        </button>
-        <button class="header-tab ${!state.selectedAccountId && state.railView === "unread" ? "active" : ""}" data-action="set-rail-view" data-view="unread">
-          <span class="header-tab-icon">${ICONS.unread}</span>
-          <span>Chưa đọc</span>
-          ${totalUnread > 0 ? `<span class="count-badge unread">${formatBadge(totalUnread)}</span>` : ""}
-        </button>
-      </nav>
-    </div>
-
-    <div class="header-right">
       <div class="sound-dropdown-wrap" id="sound-dropdown-wrap">
         <button
-          class="sound-trigger-btn ${state.soundMenuOpen ? "open" : ""} ${soundEngine.getSettings().enabled ? "" : "muted"}"
+          class="header-icon-trigger ${state.soundMenuOpen ? "open" : ""} ${soundEngine.getSettings().enabled ? "" : "muted"}"
           data-action="toggle-sound-menu"
           title="Cài đặt hiệu ứng âm thanh"
         >
@@ -163,26 +212,58 @@ export function renderHeaderHtml(): string {
         </button>
         ${renderSoundMenuHtml()}
       </div>
+    </div>
 
-      <div class="account-dropdown-wrap" id="account-dropdown-wrap">
-        <button
-          class="account-dropdown-trigger ${state.accountMenuOpen ? "open" : ""} ${selectedAcc ? "filtered" : ""}"
-          id="btn-account-dropdown"
-          data-action="toggle-account-menu"
-          aria-expanded="${state.accountMenuOpen ? "true" : "false"}"
-          title="Chọn hoặc quản lý tài khoản"
-        >
-          ${triggerVisual}
-          <span class="account-trigger-label">${triggerLabel}</span>
-          <span class="account-trigger-chevron">${ICONS.chevronDown}</span>
-        </button>
-        ${dropdownMenu}
-      </div>
-
-      <button class="btn-header-add" id="btn-add-account" data-action="open-add" data-platform="zalo">
-        ${ICONS.plus}
-        <span>Thêm tài khoản</span>
+    <div class="account-dropdown-wrap" id="account-dropdown-wrap">
+      <button
+        class="account-dropdown-trigger ${state.accountMenuOpen ? "open" : ""} ${selectedAcc ? "filtered" : ""}"
+        id="btn-account-dropdown"
+        data-action="toggle-account-menu"
+        aria-expanded="${state.accountMenuOpen ? "true" : "false"}"
+        title="Chọn hoặc quản lý tài khoản"
+      >
+        ${triggerVisual}
+        <span class="account-trigger-label">${triggerLabel}</span>
+        <span class="account-trigger-chevron">${ICONS.chevronDown}</span>
       </button>
+      ${dropdownMenu}
+    </div>
+
+    <button class="btn-header-add" id="btn-add-account" data-action="open-add" data-platform="zalo">
+      ${ICONS.plus}
+      <span>Thêm tài khoản</span>
+    </button>
+  `;
+}
+
+function renderThemeMenuHtml(): string {
+  if (!state.themeMenuOpen) return "";
+  const items: { id: AppTheme; title: string; sub: string; swatchClass: string }[] = [
+    { id: "obsidian", title: "Obsidian Carbon", sub: "Than chì tối giản (Mặc định)", swatchClass: "obsidian" },
+    { id: "midnight", title: "Midnight Slate", sub: "Xanh đêm sâu dịu mắt", swatchClass: "midnight" },
+    { id: "daylight", title: "Daylight Porcelain", sub: "Sáng tinh gọn ban ngày", swatchClass: "daylight" },
+  ];
+  return `
+    <div class="theme-dropdown-menu" id="theme-dropdown-menu" role="menu">
+      <div class="account-dropdown-head">
+        <span>Chủ đề giao diện</span>
+      </div>
+      <div class="theme-menu-list">
+        ${items
+          .map(
+            (it) => `
+              <button class="theme-option ${state.theme === it.id ? "active" : ""}" data-action="set-theme" data-theme="${it.id}">
+                <span class="theme-swatch ${it.swatchClass}"></span>
+                <span class="theme-option-meta">
+                  <span class="theme-option-title">${it.title}</span>
+                  <span class="theme-option-sub">${it.sub}</span>
+                </span>
+                ${state.theme === it.id ? `<span class="account-active-check">${ICONS.check}</span>` : ""}
+              </button>
+            `
+          )
+          .join("")}
+      </div>
     </div>
   `;
 }

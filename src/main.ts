@@ -20,7 +20,7 @@ import { renderContextMenuHtml } from "./render/context-menu";
 import { renderInfoDrawerHtml } from "./render/info-drawer";
 import { patchLibraryMediaUrlInPlace, renderMediaDrawerHtml } from "./render/media-drawer";
 import { renderLightboxHtml, renderModalHtml } from "./render/overlays";
-import { renderHeaderHtml } from "./render/header";
+import { renderHeaderBrandHtml, renderHeaderRightHtml, renderSpaceRailHtml } from "./render/header";
 import { soundEngine, type SoundKind, type SoundTheme } from "./sound";
 import {
   ALL_REGIONS,
@@ -28,6 +28,7 @@ import {
   activeConversation,
   activeTelegramAccountId,
   appendMessageLocal,
+  applyAppTheme,
   clearRegionHtml,
   filteredConversations,
   formatTypingText,
@@ -41,6 +42,7 @@ import {
   upsertConversationLocal,
 } from "./state";
 import type {
+  AppTheme,
   AuthFlowPayload,
   BridgePushEvent,
   BridgeStateResponse,
@@ -1517,25 +1519,37 @@ function mountAppShell() {
   if (!root) return;
   root.innerHTML = `
     <div class="hub-shell">
-      <header class="app-header" id="region-header"></header>
+      <header class="app-header">
+        <div class="header-left" id="region-header-brand"></div>
+        <div class="header-search-wrap">
+          <span class="search-icon">${ICONS.search}</span>
+          <input
+            id="search-input"
+            class="header-search-input"
+            type="text"
+            placeholder="Tìm hội thoại, tin nhắn, @username, thẻ..."
+          />
+          <button
+            id="btn-clear-search"
+            class="search-clear-btn"
+            style="display:none;"
+            title="Xóa tìm kiếm"
+            data-action="clear-search"
+          >${ICONS.close}</button>
+          <kbd class="search-kbd" id="search-kbd-hint">Ctrl+K</kbd>
+        </div>
+        <div class="header-right" id="region-header-right"></div>
+      </header>
       <div class="hub-body" id="hub-body">
-        <section class="conv-column">
+        <aside class="space-rail" id="region-rail"></aside>
+        <section class="conv-column" id="conv-column">
           <div class="conv-header">
             <div class="conv-header-top">
-              <span class="conv-heading" id="conv-heading">Tất cả hội thoại</span>
-              <div style="display:flex;align-items:center;gap:6px;">
+              <div class="conv-title-group">
+                <span class="conv-heading" id="conv-heading">Tất cả hội thoại</span>
                 <span class="conv-count-label" id="conv-count-label">0</span>
-                <button class="icon-btn" title="Bắt đầu cuộc trò chuyện mới (SĐT Zalo / @username Telegram)" data-action="open-new-chat">${ICONS.compose}</button>
               </div>
-            </div>
-            <div class="search-wrap">
-              <span class="search-icon">${ICONS.search}</span>
-              <input
-                id="search-input"
-                class="search-input"
-                type="text"
-                placeholder="Tìm hội thoại, tin nhắn, thẻ... (Ctrl+K)"
-              />
+              <button class="icon-btn" title="Bắt đầu cuộc trò chuyện mới (SĐT Zalo / @username Telegram)" data-action="open-new-chat">${ICONS.compose}</button>
             </div>
             <div class="filter-pills" id="region-filter-pills"></div>
           </div>
@@ -1619,7 +1633,10 @@ function flushRender(flags: RenderFlags) {
   const activeConv = activeConversation();
 
   if (flags.header) {
-    setRegionHtml("header", document.getElementById("region-header"), renderHeaderHtml());
+    setRegionHtml("headerBrand", document.getElementById("region-header-brand"), renderHeaderBrandHtml());
+    setRegionHtml("headerRight", document.getElementById("region-header-right"), renderHeaderRightHtml());
+    setRegionHtml("rail", document.getElementById("region-rail"), renderSpaceRailHtml());
+    document.getElementById("hub-body")?.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
   }
 
   const filtered = flags.convHeader || flags.convList ? filteredConversations() : null;
@@ -1943,6 +1960,14 @@ function bindEvents() {
     }
 
     if (
+      state.themeMenuOpen &&
+      !rawTarget?.closest("#theme-dropdown-wrap")
+    ) {
+      state.themeMenuOpen = false;
+      scheduleRender({ header: true });
+    }
+
+    if (
       state.botMenuOpen &&
       !rawTarget?.closest("#bot-cmd-popover") &&
       !rawTarget?.closest('[data-action="toggle-bot-menu"]')
@@ -2027,13 +2052,50 @@ function bindEvents() {
       case "toggle-account-menu":
         state.accountMenuOpen = !state.accountMenuOpen;
         state.soundMenuOpen = false;
+        state.themeMenuOpen = false;
         scheduleRender({ header: true });
         break;
       case "toggle-sound-menu":
         state.soundMenuOpen = !state.soundMenuOpen;
         state.accountMenuOpen = false;
+        state.themeMenuOpen = false;
         scheduleRender({ header: true });
         break;
+      case "toggle-theme-menu":
+        state.themeMenuOpen = !state.themeMenuOpen;
+        state.accountMenuOpen = false;
+        state.soundMenuOpen = false;
+        scheduleRender({ header: true });
+        break;
+      case "set-theme": {
+        const nextTheme = (target.dataset.theme as AppTheme) || "obsidian";
+        applyAppTheme(nextTheme);
+        state.themeMenuOpen = false;
+        soundEngine.play("click");
+        scheduleRender({ header: true });
+        break;
+      }
+      case "toggle-sidebar":
+        state.sidebarCollapsed = !state.sidebarCollapsed;
+        soundEngine.play("click");
+        scheduleRender({ header: true });
+        break;
+      case "clear-search": {
+        state.searchQuery = "";
+        state.remoteSearchResults = [];
+        state.remoteSearchLoading = false;
+        const si = document.getElementById("search-input") as HTMLInputElement | null;
+        if (si) {
+          si.value = "";
+          si.focus();
+        }
+        const cb = document.getElementById("btn-clear-search");
+        if (cb) cb.style.display = "none";
+        const kh = document.getElementById("search-kbd-hint");
+        if (kh) kh.style.display = "";
+        scheduleRender({ convList: true });
+        break;
+      }
       case "sound-toggle-enabled": {
         const cur = soundEngine.getSettings();
         const next = soundEngine.updateSettings({ enabled: !cur.enabled });
@@ -2915,6 +2977,14 @@ function bindEvents() {
       case "search-input": {
         state.searchQuery = el.value;
         const q = el.value.trim();
+        const cb = document.getElementById("btn-clear-search");
+        if (cb) cb.style.display = el.value.length > 0 ? "inline-flex" : "none";
+        const kh = document.getElementById("search-kbd-hint");
+        if (kh) kh.style.display = el.value.length > 0 ? "none" : "";
+        if (state.sidebarCollapsed && el.value.length > 0) {
+          state.sidebarCollapsed = false;
+          scheduleRender({ header: true });
+        }
         if (chatSearchTimer) window.clearTimeout(chatSearchTimer);
         if (q.length < 2) {
           state.remoteSearchResults = [];
@@ -3017,7 +3087,17 @@ function bindEvents() {
   document.addEventListener("keydown", async (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
       ev.preventDefault();
+      if (state.sidebarCollapsed) {
+        state.sidebarCollapsed = false;
+        scheduleRender({ header: true });
+      }
       document.getElementById("search-input")?.focus();
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "\\") {
+      ev.preventDefault();
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      scheduleRender({ header: true });
       return;
     }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f" && activeConversation()) {
@@ -3125,9 +3205,11 @@ function bindEvents() {
         scheduleRender({ composer: true });
         return;
       }
-      if (state.accountMenuOpen) {
+      if (state.accountMenuOpen || state.soundMenuOpen || state.themeMenuOpen) {
         ev.preventDefault();
         state.accountMenuOpen = false;
+        state.soundMenuOpen = false;
+        state.themeMenuOpen = false;
         scheduleRender({ header: true });
         return;
       }
@@ -3164,6 +3246,7 @@ function bindEvents() {
 }
 
 async function boot() {
+  applyAppTheme(state.theme);
   setRenderFlusher(flushRender);
   mountAppShell();
   flushRender(ALL_REGIONS);
@@ -3299,6 +3382,44 @@ async function boot() {
           patchTypingInPlace(target.id);
         }, 3800);
       }
+    } else if (e2e === "verify_redesign_obsidian" || e2e === "verify_redesign_daylight" || e2e === "verify_redesign_midnight") {
+      const targetTheme: AppTheme =
+        e2e === "verify_redesign_daylight"
+          ? "daylight"
+          : e2e === "verify_redesign_midnight"
+            ? "midnight"
+            : "obsidian";
+      applyAppTheme(targetTheme, false);
+      state.railView = "all";
+      scheduleRender({ header: true, convHeader: true, convList: true });
+      const target =
+        state.conversations.find((c) => c.platform === "telegram" && c.title === "Vibe Chat") ||
+        state.conversations.find((c) => c.platform === "telegram" && c.canSend !== false) ||
+        state.conversations[0];
+      if (target) {
+        await selectConversation(target.id);
+        if (e2e === "verify_redesign_obsidian") {
+          window.setTimeout(() => {
+            state.infoDrawerOpen = true;
+            state.infoDrawerTab = "members";
+            fetchChatInfoForConv(target);
+            state.typingByConv[target.id] = [
+              { senderId: "demo_1", senderName: "Gau Sama", actionType: "typing", expiresAt: Date.now() + 25000 },
+            ];
+            scheduleRender({ chatHeader: true, infoDrawer: true });
+            patchTypingInPlace(target.id);
+          }, 4200);
+        } else if (e2e === "verify_redesign_daylight") {
+          window.setTimeout(() => {
+            state.themeMenuOpen = true;
+            scheduleRender({ header: true });
+          }, 3800);
+        }
+      }
+    } else if (e2e === "verify_redesign_empty") {
+      applyAppTheme("obsidian", false);
+      state.selectedConvId = null;
+      scheduleRender(ALL_REGIONS);
     } else if (e2e === "select_first_zalo_conv") {
       state.railView = "zalo";
       scheduleRender({ header: true, convHeader: true, convList: true });

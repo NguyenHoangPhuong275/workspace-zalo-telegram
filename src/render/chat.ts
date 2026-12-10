@@ -217,7 +217,20 @@ function renderChatBannersHtml(conv: Conversation): string {
 }
 
 export function renderMessagesHtml(conv: Conversation | undefined): string {
-  if (!conv) return "";
+  if (!conv) {
+    return `
+      <div class="empty-chat-stage">
+        <div class="empty-chat-emblem">ZT</div>
+        <div class="empty-chat-title">Không gian hội thoại hợp nhất</div>
+        <div class="empty-chat-sub">Chọn một cuộc trò chuyện bên trái để nhắn tin trực tiếp trên Zalo và Telegram.</div>
+        <div class="empty-chat-hints">
+          <span class="empty-hint-chip"><kbd>Ctrl+K</kbd> Tìm nhanh</span>
+          <span class="empty-hint-chip"><kbd>Ctrl+F</kbd> Tìm trong chat</span>
+          <span class="empty-hint-chip"><kbd>Ctrl+\\</kbd> Tập trung</span>
+        </div>
+      </div>
+    `;
+  }
 
   const msgs = state.messagesByConv[conv.id] || [];
   const isGroupLike = conv.threadType !== "user";
@@ -607,7 +620,7 @@ export function renderComposerHtml(conv: Conversation | undefined): string {
         : ""
     }
     <input id="composer-file-input" type="file" hidden />
-    <div class="composer-bar">
+    <div class="composer-bar" data-platform="${conv.platform}">
       ${
         webAppMenu
           ? `<button class="bot-webapp-btn" title="Mở ứng dụng bot" data-action="open-bot-webapp" data-url="${escapeHtml(webAppMenu.url)}">${ICONS.webApp}<span>${escapeHtml(webAppMenu.text || "Ứng dụng")}</span></button>`

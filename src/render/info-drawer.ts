@@ -44,9 +44,9 @@ export function renderInfoDrawerHtml(conv: Conversation | undefined): string {
 
   const allTabs: { id: InfoDrawerTab; label: string; count: number; show: boolean }[] = [
     { id: "members", label: "Thành viên", count: members.length || conv.membersCount || 0, show: isGroup },
-    { id: "media", label: "Ảnh/Video", count: mediaList.length, show: true },
+    { id: "media", label: "Ảnh", count: mediaList.length, show: true },
     { id: "files", label: "Tệp", count: filesList.length, show: true },
-    { id: "links", label: "Liên kết", count: linksList.length, show: true },
+    { id: "links", label: "Link", count: linksList.length, show: true },
     { id: "pinned", label: "Ghim", count: pinned.length, show: true },
   ];
   const tabs = allTabs.filter((t) => t.show);
