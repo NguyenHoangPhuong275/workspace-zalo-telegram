@@ -34,6 +34,8 @@ export const telegramApi = {
   loadLibrary: (accountId: string) => invoke<void>("telegram_load_library", { accountId }),
   loadStickerSet: (accountId: string, setId: string, accessHash: string) =>
     invoke<void>("telegram_load_sticker_set", { accountId, setId, accessHash }),
+  searchChats: (accountId: string, query: string) =>
+    invoke<void>("telegram_search_chats", { accountId, query }),
   searchGifs: (accountId: string, query: string) =>
     invoke<void>("telegram_search_gifs", { accountId, query }),
   sendSticker: (accountId: string, peerId: string, stickerId: string, replyToId: string | null) =>

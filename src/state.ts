@@ -13,6 +13,7 @@ import type {
   StagedAttachment,
   TelegramGifItem,
   TelegramLibraryState,
+  TelegramSearchResult,
 } from "./types";
 
 export const ALL_REGIONS: RenderFlags = {
@@ -38,6 +39,9 @@ export interface AppState {
   accountMenuOpen: boolean;
   subFilter: ConvSubFilter;
   searchQuery: string;
+  convRenderLimit: number;
+  remoteSearchResults: TelegramSearchResult[];
+  remoteSearchLoading: boolean;
   selectedConvId: string | null;
   loadingMessages: boolean;
   sendingMessage: boolean;
@@ -72,6 +76,9 @@ export const state: AppState = {
   accountMenuOpen: false,
   subFilter: "all",
   searchQuery: "",
+  convRenderLimit: 120,
+  remoteSearchResults: [],
+  remoteSearchLoading: false,
   selectedConvId: null,
   loadingMessages: false,
   sendingMessage: false,
@@ -175,7 +182,8 @@ export function getLibraryForAccount(accountId: string | null): TelegramLibraryS
 }
 
 export function filteredConversations(): Conversation[] {
-  const q = state.searchQuery.trim().toLowerCase();
+  const rawQ = state.searchQuery.trim().toLowerCase();
+  const cleanQ = rawQ.replace(/^@+/, "");
   return state.conversations.filter((c) => {
     if (state.selectedAccountId && c.accountId !== state.selectedAccountId) return false;
     if (state.railView === "zalo" && c.platform !== "zalo") return false;
@@ -186,10 +194,12 @@ export function filteredConversations(): Conversation[] {
     if (state.subFilter === "user" && c.threadType !== "user") return false;
     if (state.subFilter === "group" && c.threadType === "user") return false;
 
-    if (q) {
+    if (rawQ) {
       const acc = accountById(c.accountId);
       const hay = [
         c.title,
+        c.username || "",
+        c.username ? `@${c.username}` : "",
         c.lastMessageText,
         c.lastMessageSender,
         acc?.label || "",
@@ -197,7 +207,7 @@ export function filteredConversations(): Conversation[] {
       ]
         .join(" ")
         .toLowerCase();
-      if (!hay.includes(q)) return false;
+      if (!hay.includes(rawQ) && (!cleanQ || !hay.includes(cleanQ))) return false;
     }
     return true;
   });

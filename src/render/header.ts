@@ -4,7 +4,7 @@ import { escapeHtml, formatBadge, statusLabel } from "../utils";
 import { renderAvatar } from "./avatar";
 
 export function renderHeaderHtml(): string {
-  const activeConvs = state.conversations.filter((c) => !c.isMuted);
+  const activeConvs = state.conversations.filter((c) => !c.isMuted && !c.isArchived);
   const convUnread = activeConvs.reduce((s, c) => s + (c.unreadCount || 0), 0);
   const webviewOnlyUnread = state.accounts
     .filter((a) => a.mode === "webview" && (a.conversationCount || 0) === 0)

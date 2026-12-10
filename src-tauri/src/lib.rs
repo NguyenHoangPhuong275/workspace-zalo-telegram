@@ -249,6 +249,7 @@ pub fn run() {
             commands::telegram_sync_account,
             commands::telegram_load_library,
             commands::telegram_load_sticker_set,
+            commands::telegram_search_chats,
             commands::telegram_search_gifs,
             commands::telegram_send_sticker,
             commands::telegram_send_gif,

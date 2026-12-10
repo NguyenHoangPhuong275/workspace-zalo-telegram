@@ -112,6 +112,28 @@ async function dispatch(method, params = {}) {
       return { conversation: conv };
     }
 
+    case "upsert_conversation": {
+      const accountId = String(params.accountId || "");
+      const peerId = String(params.peerId || "");
+      if (!accountId || !peerId) throw new Error("Thiếu accountId hoặc peerId.");
+      const conv = store.upsertConversation({
+        accountId,
+        platform: String(params.platform || "telegram"),
+        peerId,
+        threadType: String(params.threadType || "user"),
+        title: String(params.title || peerId),
+        username: params.username !== undefined ? String(params.username) : undefined,
+        isBot: params.isBot !== undefined ? Boolean(params.isBot) : undefined,
+        isArchived: params.isArchived !== undefined ? Boolean(params.isArchived) : undefined,
+        avatar: String(params.avatar || ""),
+        canSend: params.canSend !== undefined ? Boolean(params.canSend) : true,
+        membersCount: params.membersCount !== undefined ? Number(params.membersCount) : undefined,
+        isVerified: params.isVerified !== undefined ? Boolean(params.isVerified) : undefined,
+      });
+      emitEvent("conversations_updated", { conversations: store.listConversations() });
+      return { conversation: conv };
+    }
+
     case "set_conversation_tags": {
       const convId = String(params.convId || "");
       const tags = Array.isArray(params.tags) ? params.tags : [];

@@ -48,11 +48,13 @@ import type {
   RenderFlags,
   TelegramGifItem,
   TelegramLibraryState,
+  TelegramSearchResult,
   TypingEventPayload,
 } from "./types";
 import { escapeHtml, isTempLocalId } from "./utils";
 
 let gifSearchTimer: number | null = null;
+let chatSearchTimer: number | null = null;
 const typingTimers = new Map<string, number>();
 const refreshedOnSyncAccounts = new Set<string>();
 const requestedLibAccounts = new Set<string>();
@@ -67,7 +69,16 @@ function ensureLibraryRequested(accountId: string | null, force = false) {
 
 function scrollMessagesToBottom(smooth = false) {
   requestAnimationFrame(() => {
-    const scroller = document.getElementById("messages-scroll");
+    const convList = document.getElementById("conv-list");
+  convList?.addEventListener("scroll", () => {
+    const nearBottom = convList.scrollHeight - convList.scrollTop - convList.clientHeight < 420;
+    if (nearBottom && !state.searchQuery.trim() && state.convRenderLimit < state.conversations.length) {
+      state.convRenderLimit += 120;
+      scheduleRender({ convList: true });
+    }
+  });
+
+  const scroller = document.getElementById("messages-scroll");
     if (!scroller) return;
     if (smooth) {
       scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
@@ -620,6 +631,22 @@ function handleBridgePush(push: BridgePushEvent) {
       }
       break;
     }
+    case "chat_search_results": {
+      const p = push.payload as {
+        accountId: string;
+        query: string;
+        results: Omit<TelegramSearchResult, "accountId">[];
+      };
+      if (!p) break;
+      if (p.query.trim().toLowerCase() !== state.searchQuery.trim().toLowerCase()) break;
+      state.remoteSearchResults = (p.results || []).map((r) => ({
+        ...r,
+        accountId: p.accountId,
+      }));
+      state.remoteSearchLoading = false;
+      scheduleRender({ convList: true });
+      break;
+    }
     case "typing": {
       const p = push.payload as TypingEventPayload;
       if (!p?.convId) break;
@@ -731,6 +758,15 @@ function mountAppShell() {
     <div id="region-lightbox"></div>
     <div id="region-toast"></div>
   `;
+
+  const convList = document.getElementById("conv-list");
+  convList?.addEventListener("scroll", () => {
+    const nearBottom = convList.scrollHeight - convList.scrollTop - convList.clientHeight < 420;
+    if (nearBottom && !state.searchQuery.trim() && state.convRenderLimit < state.conversations.length) {
+      state.convRenderLimit += 120;
+      scheduleRender({ convList: true });
+    }
+  });
 
   const scroller = document.getElementById("messages-scroll");
   scroller?.addEventListener("scroll", () => {
@@ -977,11 +1013,13 @@ function bindEvents() {
       case "select-all-accounts":
         state.selectedAccountId = null;
         state.accountMenuOpen = false;
+        state.convRenderLimit = 120;
         scheduleRender({ header: true, convHeader: true, convList: true });
         break;
       case "set-rail-view":
         state.selectedAccountId = null;
         state.accountMenuOpen = false;
+        state.convRenderLimit = 120;
         state.railView = (target.dataset.view as RailView) || "all";
         scheduleRender({ header: true, convHeader: true, convList: true });
         break;
@@ -989,6 +1027,7 @@ function bindEvents() {
         const id = target.dataset.accountId || null;
         state.selectedAccountId = state.selectedAccountId === id ? null : id;
         state.accountMenuOpen = false;
+        state.convRenderLimit = 120;
         scheduleRender({ header: true, convHeader: true, convList: true });
         break;
       }
@@ -1030,11 +1069,42 @@ function bindEvents() {
       }
       case "set-subfilter":
         state.subFilter = (target.dataset.filter as ConvSubFilter) || "all";
+        state.convRenderLimit = 120;
         scheduleRender({ convHeader: true, convList: true });
         break;
       case "select-conv":
         if (target.dataset.convId) await selectConversation(target.dataset.convId);
         break;
+      case "open-search-result": {
+        const accountId = target.dataset.accountId || "";
+        const peerId = target.dataset.peerId || "";
+        const match = state.remoteSearchResults.find(
+          (r) => r.accountId === accountId && r.peerId === peerId
+        );
+        if (!match) break;
+        try {
+          const res = await bridgeCall<{ conversation: Conversation }>("upsert_conversation", {
+            accountId: match.accountId,
+            platform: "telegram",
+            peerId: match.peerId,
+            threadType: match.threadType,
+            title: match.title,
+            username: match.username,
+            isBot: match.isBot,
+            avatar: match.avatar,
+            canSend: match.canSend,
+            membersCount: match.membersCount,
+            isVerified: match.isVerified,
+          });
+          if (res.conversation) {
+            upsertConversationLocal(res.conversation);
+            await selectConversation(res.conversation.id);
+          }
+        } catch (err) {
+          showToast(`Không mở được hội thoại: ${String(err)}`);
+        }
+        break;
+      }
       case "refresh-messages":
         if (state.selectedConvId) await selectConversation(state.selectedConvId);
         break;
@@ -1239,10 +1309,33 @@ function bindEvents() {
     const el = ev.target as HTMLInputElement | HTMLTextAreaElement | null;
     if (!el) return;
     switch (el.id) {
-      case "search-input":
+      case "search-input": {
         state.searchQuery = el.value;
-        scheduleRender({ convList: true });
+        const q = el.value.trim();
+        if (chatSearchTimer) window.clearTimeout(chatSearchTimer);
+        if (q.length < 2) {
+          state.remoteSearchResults = [];
+          state.remoteSearchLoading = false;
+          scheduleRender({ convList: true });
+        } else {
+          const tgAccId =
+            (state.selectedAccountId &&
+              accountById(state.selectedAccountId)?.platform === "telegram" &&
+              state.selectedAccountId) ||
+            activeTelegramAccountId();
+          if (tgAccId && state.railView !== "zalo") {
+            state.remoteSearchLoading = true;
+            chatSearchTimer = window.setTimeout(() => {
+              telegramApi.searchChats(tgAccId, state.searchQuery.trim()).catch(() => {
+                state.remoteSearchLoading = false;
+                scheduleRender({ convList: true });
+              });
+            }, 340);
+          }
+          scheduleRender({ convList: true });
+        }
         break;
+      }
       case "gif-search-input":
         state.gifSearchQuery = el.value;
         if (gifSearchTimer) window.clearTimeout(gifSearchTimer);

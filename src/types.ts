@@ -124,6 +124,9 @@ export interface Conversation {
   peerId: string;
   threadType: ThreadType;
   title: string;
+  username?: string;
+  isBot?: boolean;
+  isArchived?: boolean;
   avatar: string;
   lastMessageText: string;
   lastMessageAt: number;
@@ -136,6 +139,20 @@ export interface Conversation {
   membersCount?: number;
   isVerified?: boolean;
   tags: string[];
+}
+
+export interface TelegramSearchResult {
+  accountId: string;
+  peerId: string;
+  threadType: ThreadType;
+  title: string;
+  username: string;
+  isBot: boolean;
+  avatar: string;
+  canSend: boolean;
+  membersCount: number;
+  isVerified: boolean;
+  isGlobal: boolean;
 }
 
 export interface ChatMessage {

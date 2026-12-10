@@ -1004,6 +1004,42 @@ svg {
   color: #6ee7b7;
 }
 
+.bot-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(51, 144, 236, 0.22);
+  color: #7cc4ff;
+}
+
+.archive-tag {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink-tertiary);
+}
+
+.handle-tag {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: #6ab2f2;
+}
+
+.conv-section-divider {
+  padding: 10px 10px 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-tertiary);
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 6px;
+}
+
 /* ==================== COLUMN 3: NATIVE CHAT PANE ==================== */
 .chat-pane {
   display: flex;
@@ -1121,7 +1157,7 @@ svg {
   z-index: 1;
 }
 
-.msg-group-row:hover {
+.msg-group-row:has(.msg-bubble-col:hover) {
   z-index: 20;
 }
 
@@ -1430,7 +1466,7 @@ svg {
 /* Floating hover quick-reaction & reply bar */
 .msg-hover-bar {
   position: absolute;
-  top: -32px;
+  top: -34px;
   z-index: 12;
   display: inline-flex;
   align-items: center;
@@ -1441,10 +1477,20 @@ svg {
   border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
   transform: translateY(4px);
-  transition: opacity 110ms ease, transform 110ms ease;
+  transition: opacity 110ms ease, transform 110ms ease, visibility 0s linear 110ms;
   white-space: nowrap;
+}
+
+.msg-hover-bar::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -10px;
+  height: 10px;
 }
 
 .msg-group-row.incoming .msg-hover-bar {
@@ -1455,11 +1501,12 @@ svg {
   right: 0;
 }
 
-.msg-group-row:hover .msg-hover-bar,
-.msg-hover-bar:hover {
+.msg-bubble-col:hover .msg-hover-bar {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
   transform: translateY(0);
+  transition: opacity 110ms ease 40ms, transform 110ms ease 40ms, visibility 0s linear 0s;
 }
 
 .hover-react-btn {

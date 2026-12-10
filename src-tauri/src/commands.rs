@@ -282,6 +282,18 @@ pub async fn telegram_load_sticker_set(
 }
 
 #[tauri::command]
+pub async fn telegram_search_chats(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    query: String,
+) -> Result<(), String> {
+    let q = json_arg(&query)?;
+    let js = format!("window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.searchChats({q});");
+    eval_in_telegram_webview(app, Arc::clone(&host), account_id, js, false).await
+}
+
+#[tauri::command]
 pub async fn telegram_search_gifs(
     app: AppHandle,
     host: State<'_, Arc<WebviewHostState>>,

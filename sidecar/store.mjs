@@ -196,7 +196,7 @@ export class UnifiedStore {
     for (const c of Object.values(this.state.conversations)) {
       if (c.accountId !== acc.id) continue;
       conversationCount++;
-      if (!c.isMuted) convUnread += c.unreadCount || 0;
+      if (!c.isMuted && !c.isArchived) convUnread += c.unreadCount || 0;
     }
     const unreadTotal =
       mode === "webview" && conversationCount === 0
@@ -249,6 +249,10 @@ export class UnifiedStore {
       peerId: String(conv.peerId ?? existing.peerId ?? ""),
       threadType: conv.threadType ?? existing.threadType ?? "user",
       title: conv.title || existing.title || String(conv.peerId || "Unknown"),
+      username: conv.username !== undefined ? String(conv.username) : existing.username || "",
+      isBot: conv.isBot !== undefined ? Boolean(conv.isBot) : Boolean(existing.isBot),
+      isArchived:
+        conv.isArchived !== undefined ? Boolean(conv.isArchived) : Boolean(existing.isArchived),
       avatar: conv.avatar || existing.avatar || "",
       lastMessageText:
         conv.lastMessageText !== undefined ? conv.lastMessageText : existing.lastMessageText || "",

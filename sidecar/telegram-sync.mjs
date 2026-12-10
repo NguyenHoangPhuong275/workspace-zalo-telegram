@@ -187,6 +187,13 @@ export class TelegramSyncController {
           gifs: Array.isArray(data.gifs) ? data.gifs : [],
         });
         return { ok: true };
+      case "chat_search_results":
+        this.emitEvent("chat_search_results", {
+          accountId,
+          query: String(data.query || ""),
+          results: Array.isArray(data.results) ? data.results : [],
+        });
+        return { ok: true };
       case "typing": {
         const peerId = String(data.peerId || "");
         if (!peerId) return { ok: false };
@@ -296,6 +303,9 @@ export class TelegramSyncController {
           peerId: String(c.peerId),
           threadType: c.threadType || "user",
           title: c.title || String(c.peerId),
+          username: c.username !== undefined ? String(c.username) : undefined,
+          isBot: c.isBot !== undefined ? Boolean(c.isBot) : undefined,
+          isArchived: c.isArchived !== undefined ? Boolean(c.isArchived) : undefined,
           avatar: c.avatar || "",
           lastMessageText: c.lastMessageText !== undefined ? String(c.lastMessageText) : undefined,
           lastMessageAt: Number(c.lastMessageAt || 0),

@@ -5,8 +5,8 @@
   const DEBUG_ENABLED = __DEBUG_ENABLED__;
   const origPost = Worker.prototype.postMessage;
 
-  const MAX_USERS_CACHE = 1200;
-  const MAX_CHATS_CACHE = 300;
+  const MAX_USERS_CACHE = 6000;
+  const MAX_CHATS_CACHE = 3000;
   const MAX_STICKERS_CACHE = 160;
   const MAX_GIFS_CACHE = 80;
 
@@ -37,6 +37,8 @@
   let callSeq = 0;
   let initialWorkerSynced = false;
   let syncInFlight = false;
+  let fullSyncInFlight = false;
+  let fullSyncDone = false;
   let lastSyncMs = 0;
   let isSessionAuthenticated = false;
   let qrPollTimer = null;
@@ -267,7 +269,7 @@
 
   function canPostToChat(chat) {
     if (!chat) return true;
-    if (chat.isForbidden || chat.isRestricted || chat.isNotJoined) return false;
+    if (chat.isForbidden || chat.isNotJoined) return false;
     const t = String(chat.type || '');
     if (t === 'chatTypeChannel') {
       return Boolean(chat.isCreator || (chat.adminRights && chat.adminRights.postMessages));
@@ -282,6 +284,22 @@
       return false;
     }
     return true;
+  }
+
+  function extractUsername(chat, user) {
+    if (chat && Array.isArray(chat.usernames) && chat.usernames[0] && chat.usernames[0].username) {
+      return String(chat.usernames[0].username);
+    }
+    if (chat && chat.username) return String(chat.username);
+    if (user && Array.isArray(user.usernames) && user.usernames[0] && user.usernames[0].username) {
+      return String(user.usernames[0].username);
+    }
+    if (user && user.username) return String(user.username);
+    return '';
+  }
+
+  function isBotPeer(user) {
+    return Boolean(user && (user.type === 'userTypeBot' || user.isBot));
   }
 
   function isPeerMuted(peerId, chatObj) {
@@ -882,86 +900,185 @@
     }
   }
 
-  async function syncFromWorker(isPeriodic, force) {
-    if (!workerRef || syncInFlight) return;
-    if (!force && Date.now() - lastSyncMs < 4000) return;
-    syncInFlight = true;
-    try {
-      const res = await callWorker('fetchChats', [{ limit: isPeriodic ? 35 : 85, withPinned: true }]);
-      lastSyncMs = Date.now();
-      if (!res || !Array.isArray(res.chats)) return;
-      apiFullyReady = true;
+  function sleepMs(ms) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, ms);
+    });
+  }
 
-      ingestNotifySettingsMap(res);
-      cacheUsersAny(res.users);
-      cacheChatsAny(res.chats);
+  function processDialogsResponse(res, isArchived, queueAvatars) {
+    if (!res || !Array.isArray(res.chats)) return { count: 0, ids: [] };
+    apiFullyReady = true;
+    ingestNotifySettingsMap(res);
+    cacheUsersAny(res.users);
+    cacheChatsAny(res.chats);
 
-      const statuses =
-        res.userStatusesById && typeof res.userStatusesById === 'object' ? res.userStatusesById : {};
-      const pinnedSet = new Set(Array.isArray(res.orderedPinnedIds) ? res.orderedPinnedIds.map(String) : []);
-      const lastMsgMap = new Map();
-      const normalizedMessages = [];
+    const statuses =
+      res.userStatusesById && typeof res.userStatusesById === 'object' ? res.userStatusesById : {};
+    const pinnedSet = new Set(Array.isArray(res.orderedPinnedIds) ? res.orderedPinnedIds.map(String) : []);
+    const lastMsgMap = new Map();
+    const normalizedMessages = [];
 
-      if (Array.isArray(res.messages)) {
-        for (let i = 0; i < res.messages.length; i++) {
-          const nm = normalizeMsg(res.messages[i]);
-          if (!nm) continue;
-          normalizedMessages.push(nm);
-          const prev = lastMsgMap.get(nm.peerId);
-          if (!prev || nm.timestamp >= prev.timestamp) lastMsgMap.set(nm.peerId, nm);
-        }
+    if (Array.isArray(res.messages)) {
+      for (let i = 0; i < res.messages.length; i++) {
+        const nm = normalizeMsg(res.messages[i]);
+        if (!nm) continue;
+        normalizedMessages.push(nm);
+        const prev = lastMsgMap.get(nm.peerId);
+        if (!prev || nm.timestamp >= prev.timestamp) lastMsgMap.set(nm.peerId, nm);
       }
+    }
 
-      const conversations = [];
-      for (let i = 0; i < res.chats.length; i++) {
-        const c = res.chats[i];
-        if (!c || !c.id || c.isForbidden || c.isRestricted) continue;
-        const peerId = String(c.id);
-        const u = usersById.get(peerId);
-        const title = c.title || (u ? userDisplayName(u) : peerId);
-        const lm = lastMsgMap.get(peerId);
-        const st = statuses[peerId];
-        conversations.push({
-          peerId: peerId,
-          threadType: mapThreadType(c),
-          title: title,
-          avatar: avatarUrlById.get(peerId) || '',
-          lastMessageText: lm ? lm.text : '',
-          lastMessageAt: lm ? lm.timestamp : 0,
-          lastMessageSender: lm ? (lm.isSelf ? 'Bạn' : lm.senderName) : '',
-          unreadCount: findUnreadForChat(res, peerId, c),
-          pinned: pinnedSet.has(peerId),
-          canSend: canPostToChat(c),
-          isMuted: isPeerMuted(peerId, c),
-          isOnline: Boolean(st && st.type === 'userStatusOnline'),
-          membersCount: Number(c.membersCount || 0),
-          isVerified: Boolean(c.isVerified || (u && u.isVerified)),
-        });
-      }
+    const conversations = [];
+    const ids = [];
+    for (let i = 0; i < res.chats.length; i++) {
+      const c = res.chats[i];
+      if (!c || !c.id || c.isForbidden) continue;
+      const peerId = String(c.id);
+      ids.push(peerId);
+      const u = usersById.get(peerId);
+      const title = c.title || (u ? userDisplayName(u) : peerId);
+      const lm = lastMsgMap.get(peerId);
+      const st = statuses[peerId];
+      conversations.push({
+        peerId: peerId,
+        threadType: mapThreadType(c),
+        title: title,
+        username: extractUsername(c, u),
+        isBot: isBotPeer(u),
+        isArchived: Boolean(isArchived || c.folderId === 1),
+        avatar: avatarUrlById.get(peerId) || '',
+        lastMessageText: lm ? lm.text : '',
+        lastMessageAt: lm ? lm.timestamp : 0,
+        lastMessageSender: lm ? (lm.isSelf ? 'Bạn' : lm.senderName) : '',
+        unreadCount: findUnreadForChat(res, peerId, c),
+        pinned: !isArchived && pinnedSet.has(peerId),
+        canSend: canPostToChat(c),
+        isMuted: isPeerMuted(peerId, c),
+        isOnline: Boolean(st && st.type === 'userStatusOnline'),
+        membersCount: Number(c.membersCount || 0),
+        isVerified: Boolean(c.isVerified || (u && u.isVerified)),
+      });
+    }
 
+    if (queueAvatars) {
       if (selfUserId) queueAvatarFetch(selfUserId, true);
       const sortedForAvatars = conversations.slice().sort(function (a, b) {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
         return (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
       });
-      for (let i = 0; i < sortedForAvatars.length; i++) {
+      const limitAv = Math.min(sortedForAvatars.length, 60);
+      for (let i = 0; i < limitAv; i++) {
         queueAvatarFetch(sortedForAvatars[i].peerId, i < 18);
       }
+    }
 
-      const selfObj = selfUserId ? usersById.get(selfUserId) : null;
-      pushSync({
-        kind: 'sync_snapshot',
-        selfUser: selfObj
-          ? {
-              id: String(selfObj.id),
-              displayName: userDisplayName(selfObj),
-              phone: selfObj.phoneNumber || '',
-              avatar: avatarUrlById.get(String(selfObj.id)) || '',
-            }
-          : null,
-        conversations: conversations,
-        messages: normalizedMessages,
-      });
+    const selfObj = selfUserId ? usersById.get(selfUserId) : null;
+    pushSync({
+      kind: 'sync_snapshot',
+      selfUser: selfObj
+        ? {
+            id: String(selfObj.id),
+            displayName: userDisplayName(selfObj),
+            phone: selfObj.phoneNumber || '',
+            avatar: avatarUrlById.get(String(selfObj.id)) || '',
+          }
+        : null,
+      conversations: conversations,
+      messages: normalizedMessages,
+    });
+
+    return { count: conversations.length, ids: ids };
+  }
+
+  async function paginateDialogFolder(isArchived, initialRes, maxPages) {
+    let pageRes = initialRes;
+    const seenOffsets = new Set();
+    let totalFetched = 0;
+
+    if (!pageRes) {
+      pageRes = await callWorker('fetchChats', [{ limit: 100, archived: isArchived, withPinned: true }]);
+      if (!pageRes || !Array.isArray(pageRes.chats)) return 0;
+      const info = processDialogsResponse(pageRes, isArchived, !isArchived);
+      totalFetched += info.count;
+    }
+
+    for (let page = 1; page < maxPages; page++) {
+      if (!pageRes || pageRes.isLastPage) break;
+      let offsetDate = pageRes.nextOffsetDate;
+      const offsetId = pageRes.nextOffsetId || 0;
+      const offsetPeerId =
+        pageRes.nextOffsetPeerId ||
+        (pageRes.chats && pageRes.chats.length > 0 ? String(pageRes.chats[pageRes.chats.length - 1].id) : '');
+      if (!offsetDate && Array.isArray(pageRes.messages) && pageRes.messages.length > 0) {
+        let minDate = Infinity;
+        for (let m = 0; m < pageRes.messages.length; m++) {
+          const d = Number(pageRes.messages[m] && pageRes.messages[m].date);
+          if (d > 0 && d < minDate) minDate = d;
+        }
+        if (minDate < Infinity) offsetDate = minDate;
+      }
+      if (!offsetDate || !offsetPeerId) break;
+
+      const cursorKey = String(offsetDate) + ':' + String(offsetId || '') + ':' + String(offsetPeerId);
+      if (seenOffsets.has(cursorKey)) break;
+      seenOffsets.add(cursorKey);
+
+      const offsetPeer = resolveChatForWorker(offsetPeerId);
+      if (!offsetPeer) break;
+
+      await sleepMs(140);
+      pageRes = await callWorker('fetchChats', [
+        {
+          limit: 100,
+          archived: isArchived,
+          withPinned: false,
+          offsetDate: offsetDate,
+          offsetId: offsetId,
+          offsetPeer: offsetPeer,
+        },
+      ]);
+      if (!pageRes || !Array.isArray(pageRes.chats) || pageRes.chats.length === 0) break;
+      const info = processDialogsResponse(pageRes, isArchived, page <= 2 && !isArchived);
+      totalFetched += info.count;
+      debugLog(
+        'paginate archived=' + isArchived + ' page=' + (page + 1) +
+        ' got=' + info.count + ' total=' + totalFetched + ' totalChatCount=' + (pageRes.totalChatCount || '?')
+      );
+    }
+    return totalFetched;
+  }
+
+  async function syncAllDialogsInBackground(firstActiveRes) {
+    if (fullSyncInFlight) return;
+    fullSyncInFlight = true;
+    try {
+      const moreActive = await paginateDialogFolder(false, firstActiveRes, 25);
+      await sleepMs(180);
+      const archivedCount = await paginateDialogFolder(true, null, 15);
+      fullSyncDone = true;
+      debugLog('fullDialogSync done extraActive=' + moreActive + ' archived=' + archivedCount);
+    } catch (err) {
+      debugLog('fullDialogSync err=' + String((err && err.message) || err));
+    } finally {
+      fullSyncInFlight = false;
+    }
+  }
+
+  async function syncFromWorker(isPeriodic, force) {
+    if (!workerRef || syncInFlight) return;
+    if (!force && Date.now() - lastSyncMs < 4000) return;
+    syncInFlight = true;
+    try {
+      const res = await callWorker('fetchChats', [{ limit: isPeriodic ? 40 : 100, withPinned: true }]);
+      lastSyncMs = Date.now();
+      if (!res || !Array.isArray(res.chats)) return;
+      processDialogsResponse(res, false, true);
+
+      if (!isPeriodic && (force || !fullSyncDone)) {
+        // Kick off 100% pagination (all remaining active pages + all archived pages) asynchronously
+        syncAllDialogsInBackground(res);
+      }
     } catch (err) {
       debugLog('syncFromWorker err=' + String((err && err.message) || err));
     } finally {
@@ -1000,10 +1117,27 @@
             if (gs.chats && gs.chats.byId) cacheChatsAny(gs.chats.byId);
 
             const cMap = (gs.chats && gs.chats.byId) || {};
-            const activeIds =
-              (gs.chats && gs.chats.listIds && Array.isArray(gs.chats.listIds.active) && gs.chats.listIds.active) ||
-              Object.keys(cMap);
-            if (!activeIds.length) return;
+            const activeArr =
+              (gs.chats && gs.chats.listIds && Array.isArray(gs.chats.listIds.active) && gs.chats.listIds.active) || [];
+            const archivedArr =
+              (gs.chats && gs.chats.listIds && Array.isArray(gs.chats.listIds.archived) && gs.chats.listIds.archived) || [];
+            const archivedSet = new Set(archivedArr.map(String));
+            const seenIds = new Set();
+            const allIds = [];
+            for (let i = 0; i < activeArr.length; i++) {
+              const id = String(activeArr[i]);
+              if (!seenIds.has(id)) { seenIds.add(id); allIds.push(id); }
+            }
+            for (let i = 0; i < archivedArr.length; i++) {
+              const id = String(archivedArr[i]);
+              if (!seenIds.has(id)) { seenIds.add(id); allIds.push(id); }
+            }
+            const mapKeys = Object.keys(cMap);
+            for (let i = 0; i < mapKeys.length; i++) {
+              const id = String(mapKeys[i]);
+              if (!seenIds.has(id)) { seenIds.add(id); allIds.push(id); }
+            }
+            if (!allIds.length) return;
 
             const pinnedArr =
               (gs.chats && gs.chats.orderedPinnedIds && gs.chats.orderedPinnedIds.active) || [];
@@ -1014,10 +1148,10 @@
             const conversations = [];
             const messages = [];
 
-            for (let i = 0; i < activeIds.length && conversations.length < 80; i++) {
-              const peerId = String(activeIds[i]);
+            for (let i = 0; i < allIds.length; i++) {
+              const peerId = allIds[i];
               const c = chatsById.get(peerId);
-              if (!c || c.isForbidden || c.isRestricted) continue;
+              if (!c || c.isForbidden) continue;
               const u = usersById.get(peerId);
               const title = c.title || (u ? userDisplayName(u) : peerId);
 
@@ -1026,7 +1160,7 @@
               if (bucket && typeof bucket === 'object') {
                 const rawList = Object.values(bucket);
                 rawList.sort(function (a, b) { return (a.date || 0) - (b.date || 0); });
-                const tail = rawList.slice(-30);
+                const tail = rawList.slice(-20);
                 for (let j = 0; j < tail.length; j++) {
                   const nm = normalizeMsg(tail[j]);
                   if (nm) {
@@ -1044,16 +1178,20 @@
                     ? c.unreadCount
                     : 0;
 
+              const isArch = archivedSet.has(peerId) || c.folderId === 1;
               conversations.push({
                 peerId: peerId,
                 threadType: mapThreadType(c),
                 title: title,
+                username: extractUsername(c, u),
+                isBot: isBotPeer(u),
+                isArchived: isArch,
                 avatar: avatarUrlById.get(peerId) || '',
                 lastMessageText: latest ? latest.text : '',
                 lastMessageAt: latest ? latest.timestamp : 0,
                 lastMessageSender: latest ? (latest.isSelf ? 'Bạn' : latest.senderName) : '',
                 unreadCount: unread,
-                pinned: pinnedSet.has(peerId),
+                pinned: !isArch && pinnedSet.has(peerId),
                 canSend: canPostToChat(c),
                 isMuted: isPeerMuted(peerId, c),
                 membersCount: Number(c.membersCount || 0),
@@ -1101,6 +1239,9 @@
             peerId: nm.peerId,
             threadType: mapThreadType(c),
             title: c.title || (u ? userDisplayName(u) : nm.peerId),
+            username: extractUsername(c, u),
+            isBot: isBotPeer(u),
+            isArchived: c.folderId === 1,
             avatar: avatarUrlById.get(nm.peerId) || '',
             canSend: canPostToChat(c),
             isMuted: isPeerMuted(nm.peerId, c),
@@ -1509,6 +1650,76 @@
         });
       } catch (err) {
         debugLog('loadStickerSet err=' + String(err));
+      }
+    },
+    searchChats: async function (query) {
+      try {
+        const q = String(query || '').trim();
+        if (q.length < 2) {
+          pushSync({ kind: 'chat_search_results', query: q, results: [] });
+          return;
+        }
+        const cleanHandle = q.replace(/^@+/, '').trim();
+        const tasks = [callWorker('searchChats', [{ query: q }])];
+        const looksLikeUsername = /^[a-zA-Z0-9_]{3,32}$/.test(cleanHandle);
+        if (looksLikeUsername) {
+          tasks.push(callWorker('getChatByUsername', [cleanHandle]));
+        }
+        const settled = await Promise.allSettled(tasks);
+        const ids = [];
+        const globalIdSet = new Set();
+        const addId = function (rawId, isGlobal) {
+          if (!rawId) return;
+          const sid = String(rawId);
+          if (ids.indexOf(sid) === -1) ids.push(sid);
+          if (isGlobal) globalIdSet.add(sid);
+        };
+
+        if (settled[1] && settled[1].status === 'fulfilled' && settled[1].value) {
+          const resolved = settled[1].value;
+          if (resolved.user) cacheUser(resolved.user);
+          if (resolved.chat) {
+            cacheChat(resolved.chat);
+            addId(resolved.chat.id, false);
+          } else if (resolved.user) {
+            addId(resolved.user.id, false);
+          }
+        }
+
+        if (settled[0] && settled[0].status === 'fulfilled' && settled[0].value) {
+          const sr = settled[0].value;
+          const accIds = Array.isArray(sr.accountResultIds) ? sr.accountResultIds : [];
+          const globIds = Array.isArray(sr.globalResultIds) ? sr.globalResultIds : [];
+          for (let i = 0; i < accIds.length; i++) addId(accIds[i], false);
+          for (let i = 0; i < globIds.length; i++) addId(globIds[i], true);
+        }
+
+        const results = [];
+        for (let i = 0; i < ids.length && results.length < 25; i++) {
+          const pid = ids[i];
+          const c = chatsById.get(pid);
+          const u = usersById.get(pid);
+          if (!c && !u) continue;
+          const title = (c && c.title) || (u ? userDisplayName(u) : pid);
+          queueAvatarFetch(pid, i < 10);
+          results.push({
+            peerId: pid,
+            threadType: mapThreadType(c || { id: pid, type: 'chatTypePrivate' }),
+            title: title,
+            username: extractUsername(c, u),
+            isBot: isBotPeer(u),
+            avatar: avatarUrlById.get(pid) || '',
+            canSend: canPostToChat(c),
+            membersCount: Number((c && c.membersCount) || 0),
+            isVerified: Boolean((c && c.isVerified) || (u && u.isVerified)),
+            isGlobal: globalIdSet.has(pid),
+          });
+        }
+        debugLog('searchChats q=' + q + ' results=' + results.length);
+        pushSync({ kind: 'chat_search_results', query: q, results: results });
+      } catch (err) {
+        debugLog('searchChats err=' + String(err));
+        pushSync({ kind: 'chat_search_results', query: String(query || ''), results: [] });
       }
     },
     searchGifs: async function (query) {
