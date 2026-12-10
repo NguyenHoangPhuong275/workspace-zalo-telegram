@@ -26,9 +26,10 @@
       }
       html[data-theme="midnight"], html[data-theme="midnight"] body {
         background: #090e18;
+        color: #eef4ff;
       }
       html[data-theme="daylight"], html[data-theme="daylight"] body {
-        background: #eaedf3;
+        background: #eaedf4;
         color: #111827;
       }
       .boot-shell {
@@ -51,6 +52,11 @@
         align-items: center;
         gap: 9px;
       }
+      .boot-title {
+        font-weight: 700;
+        font-size: 14px;
+        letter-spacing: -0.015em;
+      }
       .boot-mark {
         width: 28px;
         height: 28px;
@@ -62,6 +68,11 @@
         font-weight: 800;
         font-size: 11px;
         color: #ffffff;
+        box-shadow: 0 2px 10px rgba(37, 99, 235, 0.34);
+      }
+      .boot-actions {
+        display: flex;
+        gap: 8px;
       }
       .boot-body {
         flex: 1;
@@ -82,12 +93,17 @@
         width: 40px;
         height: 40px;
         border-radius: 12px;
-        background: rgba(255, 255, 255, 0.04);
+        background: rgba(255, 255, 255, 0.045);
+        animation: bootPulse 1.6s ease-in-out infinite;
       }
       .boot-card {
         border-radius: 14px;
         background: #111319;
-        border: 1px solid rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.065);
+      }
+      html[data-theme="midnight"] .boot-card {
+        background: #101726;
+        border-color: rgba(148, 184, 255, 0.09);
       }
       html[data-theme="daylight"] .boot-card {
         background: #ffffff;
@@ -99,13 +115,43 @@
         flex-direction: column;
         gap: 10px;
       }
-      .boot-bar {
-        height: 34px;
-        border-radius: 10px;
-        background: rgba(255, 255, 255, 0.04);
+      .boot-sidebar-title {
+        font-weight: 700;
+        font-size: 14.5px;
+        letter-spacing: -0.02em;
       }
-      html[data-theme="daylight"] .boot-bar {
-        background: rgba(15, 23, 42, 0.05);
+      .boot-bar {
+        height: 32px;
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.045);
+        animation: bootPulse 1.6s ease-in-out infinite;
+      }
+      .boot-bar-search {
+        width: 320px;
+        max-width: 40%;
+      }
+      .boot-bar-pill {
+        width: 118px;
+      }
+      .boot-bar-row {
+        height: 60px;
+      }
+      html[data-theme="midnight"] .boot-bar,
+      html[data-theme="midnight"] .boot-rail-dot {
+        background: rgba(148, 184, 255, 0.06);
+      }
+      html[data-theme="daylight"] .boot-bar,
+      html[data-theme="daylight"] .boot-rail-dot {
+        background: rgba(15, 23, 42, 0.055);
+      }
+      @keyframes bootPulse {
+        0%, 100% { opacity: 0.65; }
+        50% { opacity: 1; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .boot-bar, .boot-rail-dot {
+          animation: none;
+        }
       }
     </style>
   </head>
@@ -115,12 +161,12 @@
         <div class="boot-header">
           <div class="boot-brand">
             <div class="boot-mark">ZT</div>
-            <div style="font-weight:700;font-size:14px;letter-spacing:-0.01em">Chat Hub</div>
+            <div class="boot-title">Chat Hub</div>
           </div>
-          <div class="boot-bar" style="width:320px;max-width:40%;height:32px;border-radius:10px"></div>
-          <div style="display:flex;gap:8px">
-            <div class="boot-bar" style="width:120px;height:32px"></div>
-            <div class="boot-bar" style="width:118px;height:32px"></div>
+          <div class="boot-bar boot-bar-search"></div>
+          <div class="boot-actions">
+            <div class="boot-bar boot-bar-pill"></div>
+            <div class="boot-bar boot-bar-pill"></div>
           </div>
         </div>
         <div class="boot-body">
@@ -131,11 +177,11 @@
             <div class="boot-rail-dot"></div>
           </div>
           <div class="boot-card boot-sidebar">
-            <div style="font-weight:700;font-size:14.5px">Tất cả hội thoại</div>
-            <div class="boot-bar" style="height:32px"></div>
-            <div class="boot-bar" style="height:60px"></div>
-            <div class="boot-bar" style="height:60px"></div>
-            <div class="boot-bar" style="height:60px"></div>
+            <div class="boot-sidebar-title">Tất cả hội thoại</div>
+            <div class="boot-bar"></div>
+            <div class="boot-bar boot-bar-row"></div>
+            <div class="boot-bar boot-bar-row"></div>
+            <div class="boot-bar boot-bar-row"></div>
           </div>
           <div class="boot-card"></div>
         </div>

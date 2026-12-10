@@ -6,20 +6,21 @@ import { escapeHtml, formatBadge, statusLabel } from "../utils";
 import { renderAvatar } from "./avatar";
 
 function computeUnreadCounts() {
-  const activeConvs = state.conversations.filter((c) => !c.isMuted && !c.isArchived);
-  const convUnread = activeConvs.reduce((s, c) => s + (c.unreadCount || 0), 0);
-  const webviewOnlyUnread = state.accounts
-    .filter((a) => a.mode === "webview" && (a.conversationCount || 0) === 0)
-    .reduce((s, a) => s + (a.unreadTotal || 0), 0);
-  const totalUnread = convUnread + webviewOnlyUnread;
-  const zaloUnread = activeConvs
-    .filter((c) => c.platform === "zalo")
-    .reduce((s, c) => s + (c.unreadCount || 0), 0);
-  const tgUnread =
-    activeConvs
-      .filter((c) => c.platform === "telegram")
-      .reduce((s, c) => s + (c.unreadCount || 0), 0) + webviewOnlyUnread;
-  return { totalUnread, zaloUnread, tgUnread };
+  let zaloUnread = 0;
+  let tgUnread = 0;
+  for (const c of state.conversations) {
+    if (c.isMuted || c.isArchived || !c.unreadCount) continue;
+    if (c.platform === "zalo") zaloUnread += c.unreadCount;
+    else tgUnread += c.unreadCount;
+  }
+  let webviewOnlyUnread = 0;
+  for (const a of state.accounts) {
+    if (a.mode === "webview" && (a.conversationCount || 0) === 0 && a.unreadTotal) {
+      webviewOnlyUnread += a.unreadTotal;
+    }
+  }
+  tgUnread += webviewOnlyUnread;
+  return { totalUnread: zaloUnread + tgUnread, zaloUnread, tgUnread };
 }
 
 export function renderHeaderBrandHtml(): string {
@@ -51,28 +52,28 @@ export function renderSpaceRailHtml(): string {
         <span class="space-notch"></span>
         <span class="space-icon">${ICONS.inbox}</span>
         <span class="space-label">Tất cả</span>
-        ${totalUnread > 0 ? `<span class="space-badge">${formatBadge(totalUnread)}</span>` : ""}
+        ${totalUnread > 0 ? `<span class="space-badge" data-badge-key="all">${formatBadge(totalUnread)}</span>` : ""}
       </button>
 
       <button class="space-btn zalo ${isZalo ? "active" : ""}" data-action="set-rail-view" data-view="zalo" title="Hội thoại Zalo">
         <span class="space-notch"></span>
         <span class="space-icon platform-dot zalo">${ICONS.zaloMark}</span>
         <span class="space-label">Zalo</span>
-        ${zaloUnread > 0 ? `<span class="space-badge zalo">${formatBadge(zaloUnread)}</span>` : ""}
+        ${zaloUnread > 0 ? `<span class="space-badge zalo" data-badge-key="zalo">${formatBadge(zaloUnread)}</span>` : ""}
       </button>
 
       <button class="space-btn telegram ${isTg ? "active" : ""}" data-action="set-rail-view" data-view="telegram" title="Hội thoại Telegram">
         <span class="space-notch"></span>
         <span class="space-icon platform-dot telegram">${ICONS.telegramMark}</span>
         <span class="space-label">Tele</span>
-        ${tgUnread > 0 ? `<span class="space-badge telegram">${formatBadge(tgUnread)}</span>` : ""}
+        ${tgUnread > 0 ? `<span class="space-badge telegram" data-badge-key="telegram">${formatBadge(tgUnread)}</span>` : ""}
       </button>
 
       <button class="space-btn unread ${isUnread ? "active" : ""}" data-action="set-rail-view" data-view="unread" title="Hội thoại chưa đọc">
         <span class="space-notch"></span>
         <span class="space-icon">${ICONS.unread}</span>
         <span class="space-label">Chưa đọc</span>
-        ${totalUnread > 0 ? `<span class="space-badge">${formatBadge(totalUnread)}</span>` : ""}
+        ${totalUnread > 0 ? `<span class="space-badge" data-badge-key="unread">${formatBadge(totalUnread)}</span>` : ""}
       </button>
     </nav>
 
@@ -92,38 +93,8 @@ export function renderSpaceRailHtml(): string {
   `;
 }
 
-export function renderHeaderRightHtml(): string {
-  const onlineCount = state.accounts.filter((a) => a.status === "online").length;
-  const selectedAcc = state.selectedAccountId ? accountById(state.selectedAccountId) : null;
-
-  let triggerVisual = "";
-  let triggerLabel = "";
-  if (selectedAcc) {
-    triggerVisual = renderAvatar(selectedAcc.label, selectedAcc.avatar, selectedAcc.platform, {
-      size: "xs",
-      seed: selectedAcc.id,
-      isOnline: selectedAcc.status === "online",
-      showBadge: true,
-    });
-    triggerLabel = escapeHtml(selectedAcc.label);
-  } else if (state.accounts.length > 0) {
-    const stack = state.accounts
-      .slice(0, 3)
-      .map((acc) =>
-        renderAvatar(acc.label, acc.avatar, acc.platform, {
-          size: "xs",
-          seed: acc.id,
-          isOnline: false,
-          showBadge: true,
-        })
-      )
-      .join("");
-    triggerVisual = `<span class="header-avatar-stack">${stack}</span>`;
-    triggerLabel = `Tài khoản (${state.accounts.length})`;
-  } else {
-    triggerVisual = `<span class="header-account-icon">${ICONS.users}</span>`;
-    triggerLabel = "Chưa có tài khoản";
-  }
+function renderAccountDropdownMenuHtml(onlineCount: number): string {
+  if (!state.accountMenuOpen) return "";
 
   const dropdownItems =
     state.accounts.length === 0
@@ -131,8 +102,9 @@ export function renderHeaderRightHtml(): string {
       : state.accounts
           .map((acc) => {
             const isActive = state.selectedAccountId === acc.id;
+            const accId = escapeHtml(acc.id);
             return `
-              <div class="account-dropdown-item ${isActive ? "active" : ""}" data-action="select-account" data-account-id="${escapeHtml(acc.id)}">
+              <div class="account-dropdown-item ${isActive ? "active" : ""}" data-action="select-account" data-account-id="${accId}">
                 ${renderAvatar(acc.label, acc.avatar, acc.platform, { seed: acc.id, isOnline: acc.status === "online" })}
                 <div class="account-meta">
                   <div class="account-name-row">
@@ -145,94 +117,42 @@ export function renderHeaderRightHtml(): string {
                 </div>
                 <div class="account-actions">
                   ${acc.unreadTotal > 0 ? `<span class="count-badge unread">${formatBadge(acc.unreadTotal)}</span>` : ""}
-                  <button class="icon-btn" title="${acc.status === "online" ? "Đồng bộ lại" : "Kết nối lại"}" data-action="sync-or-reconnect" data-account-id="${escapeHtml(acc.id)}">${ICONS.refresh}</button>
-                  <button class="icon-btn danger" title="Gỡ tài khoản" data-action="remove-account" data-account-id="${escapeHtml(acc.id)}">${ICONS.close}</button>
+                  <button class="icon-btn" title="${acc.status === "online" ? "Đồng bộ lại" : "Kết nối lại"}" data-action="sync-or-reconnect" data-account-id="${accId}">${ICONS.refresh}</button>
+                  <button class="icon-btn danger" title="Gỡ tài khoản" data-action="remove-account" data-account-id="${accId}">${ICONS.close}</button>
                 </div>
               </div>
             `;
           })
           .join("");
 
-  const dropdownMenu = state.accountMenuOpen
-    ? `
-      <div class="account-dropdown-menu" id="account-dropdown-menu" role="menu">
-        <div class="account-dropdown-head">
-          <span>Tài khoản kết nối (${state.accounts.length})</span>
-          <span class="account-dropdown-online">
-            <span class="dot ${onlineCount > 0 ? "online" : "offline"}"></span>
-            ${onlineCount}/${state.accounts.length} trực tuyến
-          </span>
-        </div>
-        ${
-          state.accounts.length > 0
-            ? `
-              <button class="account-dropdown-all ${!state.selectedAccountId ? "active" : ""}" data-action="select-all-accounts">
-                <span class="account-dropdown-all-left">
-                  <span class="platform-pill all">${ICONS.inbox}</span>
-                  <span>Tất cả tài khoản</span>
-                </span>
-                <span class="account-dropdown-all-right">
-                  <span class="count-badge">${formatBadge(state.conversations.length)}</span>
-                  ${!state.selectedAccountId ? `<span class="account-active-check">${ICONS.check}</span>` : ""}
-                </span>
-              </button>
-              <div class="account-dropdown-sep"></div>
-            `
-            : ""
-        }
-        <div class="account-dropdown-list">
-          ${dropdownItems}
-        </div>
-      </div>
-    `
-    : "";
-
-  const themeIcon = state.theme === "daylight" ? ICONS.sun : state.theme === "midnight" ? ICONS.moon : ICONS.palette;
-
   return `
-    <div class="header-tool-group">
-      <div class="theme-dropdown-wrap" id="theme-dropdown-wrap">
-        <button
-          class="header-icon-trigger ${state.themeMenuOpen ? "open" : ""}"
-          data-action="toggle-theme-menu"
-          title="Đổi giao diện (Obsidian / Midnight / Daylight)"
-        >
-          ${themeIcon}
-        </button>
-        ${renderThemeMenuHtml()}
+    <div class="account-dropdown-menu" id="account-dropdown-menu" role="menu">
+      <div class="account-dropdown-head">
+        <span>Tài khoản kết nối (${state.accounts.length})</span>
+        <span class="account-dropdown-online">
+          <span class="dot ${onlineCount > 0 ? "online" : "offline"}"></span>
+          ${onlineCount}/${state.accounts.length} trực tuyến
+        </span>
       </div>
-
-      <div class="sound-dropdown-wrap" id="sound-dropdown-wrap">
-        <button
-          class="header-icon-trigger ${state.soundMenuOpen ? "open" : ""} ${soundEngine.getSettings().enabled ? "" : "muted"}"
-          data-action="toggle-sound-menu"
-          title="Cài đặt hiệu ứng âm thanh"
-        >
-          ${soundEngine.getSettings().enabled ? ICONS.volumeOn : ICONS.volumeOff}
-        </button>
-        ${renderSoundMenuHtml()}
-      </div>
+      ${
+        state.accounts.length > 0
+          ? `
+            <button class="account-dropdown-all ${!state.selectedAccountId ? "active" : ""}" data-action="select-all-accounts">
+              <span class="account-dropdown-all-left">
+                <span class="platform-pill all">${ICONS.inbox}</span>
+                <span>Tất cả tài khoản</span>
+              </span>
+              <span class="account-dropdown-all-right">
+                <span class="count-badge">${formatBadge(state.conversations.length)}</span>
+                ${!state.selectedAccountId ? `<span class="account-active-check">${ICONS.check}</span>` : ""}
+              </span>
+            </button>
+            <div class="account-dropdown-sep"></div>
+          `
+          : ""
+      }
+      <div class="account-dropdown-list">${dropdownItems}</div>
     </div>
-
-    <div class="account-dropdown-wrap" id="account-dropdown-wrap">
-      <button
-        class="account-dropdown-trigger ${state.accountMenuOpen ? "open" : ""} ${selectedAcc ? "filtered" : ""}"
-        id="btn-account-dropdown"
-        data-action="toggle-account-menu"
-        aria-expanded="${state.accountMenuOpen ? "true" : "false"}"
-        title="Chọn hoặc quản lý tài khoản"
-      >
-        ${triggerVisual}
-        <span class="account-trigger-label">${triggerLabel}</span>
-        <span class="account-trigger-chevron">${ICONS.chevronDown}</span>
-      </button>
-      ${dropdownMenu}
-    </div>
-
-    <button class="btn-header-add" id="btn-add-account" data-action="open-add" data-platform="zalo">
-      ${ICONS.plus}
-      <span>Thêm tài khoản</span>
-    </button>
   `;
 }
 
@@ -293,7 +213,7 @@ function renderSoundMenuHtml(): string {
           max="100"
           value="${pct}"
         />
-        <div class="sound-label" style="margin-top:4px;">Phong cách âm thanh</div>
+        <div class="sound-label sound-section-label">Phong cách âm thanh</div>
         <div class="sound-theme-row">
           <button class="sound-theme-chip ${s.theme === "glass" ? "active" : ""}" data-action="sound-set-theme" data-theme="glass">Telegram Glass</button>
           <button class="sound-theme-chip ${s.theme === "crisp" ? "active" : ""}" data-action="sound-set-theme" data-theme="crisp">Zalo Crisp</button>
@@ -310,11 +230,94 @@ function renderSoundMenuHtml(): string {
           </button>
         </div>
         <div class="sound-preview-row">
-          <button class="btn-secondary" style="flex:1;justify-content:center;" data-action="sound-preview" data-kind="incoming_tg">Thử Tele</button>
-          <button class="btn-secondary" style="flex:1;justify-content:center;" data-action="sound-preview" data-kind="incoming_zalo">Thử Zalo</button>
-          <button class="btn-secondary" style="flex:1;justify-content:center;" data-action="sound-preview" data-kind="reaction_add">Thử Icon</button>
+          <button class="btn-secondary sound-preview-btn" data-action="sound-preview" data-kind="incoming_tg">Thử Tele</button>
+          <button class="btn-secondary sound-preview-btn" data-action="sound-preview" data-kind="incoming_zalo">Thử Zalo</button>
+          <button class="btn-secondary sound-preview-btn" data-action="sound-preview" data-kind="reaction_add">Thử Icon</button>
         </div>
       </div>
     </div>
+  `;
+}
+
+export function renderHeaderRightHtml(): string {
+  const onlineCount = state.accounts.filter((a) => a.status === "online").length;
+  const selectedAcc = state.selectedAccountId ? accountById(state.selectedAccountId) : null;
+
+  let triggerVisual = "";
+  let triggerLabel = "";
+  if (selectedAcc) {
+    triggerVisual = renderAvatar(selectedAcc.label, selectedAcc.avatar, selectedAcc.platform, {
+      size: "xs",
+      seed: selectedAcc.id,
+      isOnline: selectedAcc.status === "online",
+      showBadge: true,
+    });
+    triggerLabel = escapeHtml(selectedAcc.label);
+  } else if (state.accounts.length > 0) {
+    const stack = state.accounts
+      .slice(0, 3)
+      .map((acc) =>
+        renderAvatar(acc.label, acc.avatar, acc.platform, {
+          size: "xs",
+          seed: acc.id,
+          isOnline: false,
+          showBadge: true,
+        })
+      )
+      .join("");
+    triggerVisual = `<span class="header-avatar-stack">${stack}</span>`;
+    triggerLabel = `Tài khoản (${state.accounts.length})`;
+  } else {
+    triggerVisual = `<span class="header-account-icon">${ICONS.users}</span>`;
+    triggerLabel = "Chưa có tài khoản";
+  }
+
+  const themeIcon = state.theme === "daylight" ? ICONS.sun : state.theme === "midnight" ? ICONS.moon : ICONS.palette;
+  const soundEnabled = soundEngine.getSettings().enabled;
+
+  return `
+    <div class="header-tool-group">
+      <div class="theme-dropdown-wrap" id="theme-dropdown-wrap">
+        <button
+          class="header-icon-trigger ${state.themeMenuOpen ? "open" : ""}"
+          data-action="toggle-theme-menu"
+          title="Đổi giao diện (Obsidian / Midnight / Daylight)"
+        >
+          ${themeIcon}
+        </button>
+        ${renderThemeMenuHtml()}
+      </div>
+
+      <div class="sound-dropdown-wrap" id="sound-dropdown-wrap">
+        <button
+          class="header-icon-trigger ${state.soundMenuOpen ? "open" : ""} ${soundEnabled ? "" : "muted"}"
+          data-action="toggle-sound-menu"
+          title="Cài đặt hiệu ứng âm thanh"
+        >
+          ${soundEnabled ? ICONS.volumeOn : ICONS.volumeOff}
+        </button>
+        ${renderSoundMenuHtml()}
+      </div>
+    </div>
+
+    <div class="account-dropdown-wrap" id="account-dropdown-wrap">
+      <button
+        class="account-dropdown-trigger ${state.accountMenuOpen ? "open" : ""} ${selectedAcc ? "filtered" : ""}"
+        id="btn-account-dropdown"
+        data-action="toggle-account-menu"
+        aria-expanded="${state.accountMenuOpen ? "true" : "false"}"
+        title="Chọn hoặc quản lý tài khoản"
+      >
+        ${triggerVisual}
+        <span class="account-trigger-label">${triggerLabel}</span>
+        <span class="account-trigger-chevron">${ICONS.chevronDown}</span>
+      </button>
+      ${renderAccountDropdownMenuHtml(onlineCount)}
+    </div>
+
+    <button class="btn-header-add" id="btn-add-account" data-action="open-add" data-platform="zalo">
+      ${ICONS.plus}
+      <span>Thêm tài khoản</span>
+    </button>
   `;
 }

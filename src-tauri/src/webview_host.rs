@@ -1,12 +1,13 @@
 use crate::commands::open_url_with_os;
 use crate::config::{
-    browser_args_for_ui, is_allowed_telegram_url, profile_id_for_account, shared_webview_data_dir,
-    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH, SHELL_PROFILE_ID, SHELL_WEBVIEW_LABEL, TELEGRAM_WEB_URL,
+    browser_args_for_ui, is_allowed_telegram_url, is_debug_enabled, is_valid_webview_account_id,
+    media_cache_dir, profile_id_for_account, shared_webview_data_dir, DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH, MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, SHELL_PROFILE_ID,
+    SHELL_WEBVIEW_LABEL, TELEGRAM_WEB_URL,
 };
-use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::window::{Color, WindowBuilder};
 use tauri::{
@@ -23,15 +24,25 @@ const APP_BG_COLOR: Color = Color(14, 22, 33, 255);
 
 pub struct WebviewHostState {
     pub base_data_dir: PathBuf,
-    pub spawned: Mutex<HashSet<String>>,
+    pub shared_webview_dir: PathBuf,
+    pub media_cache_dir: PathBuf,
 }
 
 impl WebviewHostState {
     pub fn new(base_data_dir: PathBuf) -> Self {
+        let shared_webview_dir = shared_webview_data_dir(&base_data_dir);
+        let media_cache_dir = media_cache_dir(&base_data_dir);
         Self {
             base_data_dir,
-            spawned: Mutex::new(HashSet::new()),
+            shared_webview_dir,
+            media_cache_dir,
         }
+    }
+}
+
+fn open_http_external(url: &Url) {
+    if matches!(url.scheme(), "http" | "https") && !url.host_str().unwrap_or("").is_empty() {
+        let _ = open_url_with_os(url.as_str());
     }
 }
 
@@ -50,11 +61,10 @@ fn shell_rect(win_w: f64, win_h: f64) -> Rect {
 }
 
 pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), String> {
-    let shared_data_dir = shared_webview_data_dir(&base_data_dir);
-    std::fs::create_dir_all(&shared_data_dir).map_err(|e| e.to_string())?;
-
     let host_state = Arc::new(WebviewHostState::new(base_data_dir));
-    app.manage(Arc::clone(&host_state));
+    std::fs::create_dir_all(&host_state.shared_webview_dir).map_err(|e| e.to_string())?;
+    let shared_data_dir = host_state.shared_webview_dir.clone();
+    app.manage(host_state);
 
     let window = WindowBuilder::new(app, MAIN_WINDOW_LABEL)
         .title("Zalo & Telegram Chat Hub")
@@ -66,6 +76,8 @@ pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), St
         .build()
         .map_err(|e| e.to_string())?;
 
+    let window_shown = Arc::new(AtomicBool::new(false));
+    let shown_on_load = Arc::clone(&window_shown);
     let app_for_shell_load = app.handle().clone();
     let mut shell_builder = WebviewBuilder::new(
         SHELL_WEBVIEW_LABEL,
@@ -76,6 +88,7 @@ pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), St
     .profile_identifier(SHELL_PROFILE_ID)
     .on_page_load(move |_wv, payload| {
         if let PageLoadEvent::Finished = payload.event() {
+            shown_on_load.store(true, Ordering::Release);
             if let Some(win) = app_for_shell_load.get_window(MAIN_WINDOW_LABEL) {
                 let _ = win.show();
                 let _ = win.set_focus();
@@ -99,19 +112,23 @@ pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), St
 
     let app_handle = app.handle().clone();
     let app_fallback = app.handle().clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(650));
-        let _ = app_fallback.run_on_main_thread({
+    std::thread::Builder::new()
+        .name("window-show-fallback".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            if window_shown.load(Ordering::Acquire) {
+                return;
+            }
             let app_inner = app_fallback.clone();
-            move || {
+            let _ = app_fallback.run_on_main_thread(move || {
                 if let Some(win) = app_inner.get_window(MAIN_WINDOW_LABEL) {
                     if !win.is_visible().unwrap_or(true) {
                         let _ = win.show();
                     }
                 }
-            }
-        });
-    });
+            });
+        })
+        .ok();
 
     window.on_window_event(move |event| match event {
         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -137,37 +154,31 @@ pub fn relayout_all(app: &AppHandle) -> Result<(), String> {
 
 pub fn ensure_telegram_webview(
     app: &AppHandle,
-    host: &Arc<WebviewHostState>,
+    host: &WebviewHostState,
     account_id: &str,
 ) -> Result<(), String> {
     let profile_id = profile_id_for_account(account_id)?;
     if app.get_webview(account_id).is_some() {
-        if let Ok(mut set) = host.spawned.lock() {
-            set.insert(account_id.to_string());
-        }
         return Ok(());
     }
 
-    let shared_data_dir = shared_webview_data_dir(&host.base_data_dir);
-    std::fs::create_dir_all(&shared_data_dir).map_err(|e| e.to_string())?;
+    if !host.shared_webview_dir.is_dir() {
+        std::fs::create_dir_all(&host.shared_webview_dir).map_err(|e| e.to_string())?;
+    }
     let window = app
         .get_window(MAIN_WINDOW_LABEL)
         .ok_or_else(|| "Không tìm thấy cửa sổ chính.".to_string())?;
 
     let tg_url = Url::parse(TELEGRAM_WEB_URL).map_err(|e| e.to_string())?;
     let acc_for_nav = account_id.to_string();
-    let debug_flag = if std::env::var("ZALO_TG_DEBUG").ok().as_deref() == Some("1") {
-        "true"
-    } else {
-        "false"
-    };
+    let debug_flag = if is_debug_enabled() { "true" } else { "false" };
     let init_script = TELEGRAM_BRIDGE_INIT_SCRIPT
         .replace("__ACCOUNT_ID__", account_id)
         .replace("__DEBUG_ENABLED__", debug_flag);
 
     let mut builder = WebviewBuilder::new(account_id, WebviewUrl::External(tg_url))
         .background_color(APP_BG_COLOR)
-        .data_directory(shared_data_dir)
+        .data_directory(host.shared_webview_dir.clone())
         .profile_identifier(profile_id)
         .initialization_script(&init_script)
         .on_navigation(move |url| {
@@ -175,7 +186,7 @@ pub fn ensure_telegram_webview(
                 true
             } else {
                 if matches!(url.scheme(), "http" | "https") {
-                    let _ = open_url_with_os(url.as_str());
+                    open_http_external(url);
                 } else {
                     eprintln!("[tg-wv:{acc_for_nav}] blocked scheme {}", url.scheme());
                 }
@@ -183,9 +194,7 @@ pub fn ensure_telegram_webview(
             }
         })
         .on_new_window(|url, _features| {
-            if matches!(url.scheme(), "http" | "https") {
-                let _ = open_url_with_os(url.as_str());
-            }
+            open_http_external(&url);
             NewWindowResponse::Deny
         });
 
@@ -204,19 +213,12 @@ pub fn ensure_telegram_webview(
         .map_err(|e| format!("Không thể khởi tạo phiên nền Telegram: {e}"))?;
     let _ = wv.hide();
 
-    if let Ok(mut set) = host.spawned.lock() {
-        set.insert(account_id.to_string());
-    }
     Ok(())
 }
 
-pub fn remove_telegram_webview(
-    app: &AppHandle,
-    host: &Arc<WebviewHostState>,
-    account_id: &str,
-) -> Result<(), String> {
-    if let Ok(mut set) = host.spawned.lock() {
-        set.remove(account_id);
+pub fn remove_telegram_webview(app: &AppHandle, account_id: &str) -> Result<(), String> {
+    if !is_valid_webview_account_id(account_id) {
+        return Ok(());
     }
     if let Some(wv) = app.get_webview(account_id) {
         let _ = wv.hide();

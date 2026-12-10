@@ -1,24 +1,94 @@
 import type { ChatMessage, MessageEntity } from "./types";
 
+const HTML_ESCAPE_RE = /[&<>"']/g;
+const HTML_ESCAPE_MAP: Record<string, string> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+const TG_HOSTS = new Set(["t.me", "telegram.me", "telegram.dog"]);
+const TG_HANDLE_RE = /^[a-zA-Z][a-zA-Z0-9_]{3,31}$/;
+const RESERVED_TG_HANDLES = new Set([
+  "joinchat",
+  "addstickers",
+  "addemoji",
+  "addlist",
+  "share",
+  "iv",
+  "proxy",
+  "socks",
+  "login",
+]);
+
+const TOKEN_WITH_CMD_RE =
+  /(https?:\/\/[^\s<>"']+|\/[a-zA-Z0-9_]{1,32}(?:@[a-zA-Z0-9_]{3,32})?|@[a-zA-Z][a-zA-Z0-9_]{3,31})/gi;
+const TOKEN_PLAIN_RE =
+  /(https?:\/\/[^\s<>"']+|@[a-zA-Z][a-zA-Z0-9_]{3,31})/gi;
+const CMD_PREFIX_ALLOWED_RE = /[\s(\[{]/;
+const MENTION_PREFIX_BLOCKED_RE = /[a-zA-Z0-9._-]/;
+const HTTP_SCHEME_RE = /^https?:\/\//i;
+const VIDEO_URL_RE = /\.(mp4|webm)(\?|$)/i;
+const AUDIO_URL_RE = /\.(ogg|oga|mp3|m4a)(\?|$)/i;
+const IMAGE_URL_RE = /\.(png|jpe?g|webp|gif)(\?|$)/i;
+
+const EXPLICIT_ACTION_ENTITIES = new Set([
+  "MessageEntityCode",
+  "MessageEntityPre",
+  "MessageEntityTextUrl",
+  "MessageEntityUrl",
+  "MessageEntityBotCommand",
+  "MessageEntityMention",
+]);
+
+const NUMBER_FMT_VI = new Intl.NumberFormat("vi-VN");
+const TIME_FMT_VI = new Intl.DateTimeFormat("vi-VN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+const SHORT_DATE_FMT_VI = new Intl.DateTimeFormat("vi-VN", {
+  day: "2-digit",
+  month: "2-digit",
+});
+const FULL_DATE_FMT_VI = new Intl.DateTimeFormat("vi-VN", {
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+});
+
+let cachedTodayStart = 0;
+let cachedTomorrowStart = 0;
+let cachedYesterdayStart = 0;
+
+function ensureDayBounds() {
+  const nowMs = Date.now();
+  if (nowMs >= cachedTodayStart && nowMs < cachedTomorrowStart) return;
+  const now = new Date(nowMs);
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const d = now.getDate();
+  cachedTodayStart = new Date(y, m, d).getTime();
+  cachedTomorrowStart = new Date(y, m, d + 1).getTime();
+  cachedYesterdayStart = new Date(y, m, d - 1).getTime();
+}
+
 export function escapeHtml(text: string): string {
-  return String(text || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+  const str = String(text || "");
+  if (!str) return "";
+  return str.replace(HTML_ESCAPE_RE, (ch) => HTML_ESCAPE_MAP[ch]);
 }
 
 export function parseTelegramDeepLink(rawUrl: string): { username: string; startParam: string } | null {
   try {
     const u = new URL(rawUrl.trim());
-    const host = u.hostname.toLowerCase();
-    if (host !== "t.me" && host !== "telegram.me" && host !== "telegram.dog") return null;
+    if (!TG_HOSTS.has(u.hostname.toLowerCase())) return null;
     const segments = u.pathname.split("/").filter(Boolean);
     if (segments.length !== 1) return null;
     const handle = segments[0];
-    if (!/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(handle)) return null;
-    if (["joinchat", "addstickers", "addemoji", "addlist", "share", "iv", "proxy", "socks", "login"].includes(handle.toLowerCase())) {
+    if (!TG_HANDLE_RE.test(handle) || RESERVED_TG_HANDLES.has(handle.toLowerCase())) {
       return null;
     }
     const startParam = u.searchParams.get("start") || u.searchParams.get("startapp") || "";
@@ -29,26 +99,27 @@ export function parseTelegramDeepLink(rawUrl: string): { username: string; start
 }
 
 export function linkifyMessageText(raw: string, allowCommands = false): string {
-  const tokenRe = allowCommands
-    ? /(https?:\/\/[^\s<>"']+|\/[a-zA-Z0-9_]{1,32}(?:@[a-zA-Z0-9_]{3,32})?|@[a-zA-Z][a-zA-Z0-9_]{3,31})/gi
-    : /(https?:\/\/[^\s<>"']+|@[a-zA-Z][a-zA-Z0-9_]{3,31})/gi;
+  const tokenRe = allowCommands ? TOKEN_WITH_CMD_RE : TOKEN_PLAIN_RE;
+  tokenRe.lastIndex = 0;
   let out = "";
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(raw)) !== null) {
     const token = match[1];
     // Avoid matching slash inside URLs or paths like "24/7"
-    if (token.startsWith("/") && match.index > 0 && !/[\s(\[{]/.test(raw[match.index - 1])) {
+    if (token.startsWith("/") && match.index > 0 && !CMD_PREFIX_ALLOWED_RE.test(raw[match.index - 1])) {
       continue;
     }
-    if (token.startsWith("@") && match.index > 0 && /[a-zA-Z0-9._-]/.test(raw[match.index - 1])) {
+    if (token.startsWith("@") && match.index > 0 && MENTION_PREFIX_BLOCKED_RE.test(raw[match.index - 1])) {
       continue;
     }
     out += escapeHtml(raw.slice(lastIndex, match.index));
     if (token.startsWith("http://") || token.startsWith("https://")) {
-      out += `<a class="msg-link" data-action="open-tg-link" data-url="${escapeHtml(token)}">${escapeHtml(token)}</a>`;
+      const esc = escapeHtml(token);
+      out += `<a class="msg-link" data-action="open-tg-link" data-url="${esc}">${esc}</a>`;
     } else if (token.startsWith("/")) {
-      out += `<a class="tg-cmd" data-action="run-bot-command" data-cmd="${escapeHtml(token)}">${escapeHtml(token)}</a>`;
+      const esc = escapeHtml(token);
+      out += `<a class="tg-cmd" data-action="run-bot-command" data-cmd="${esc}">${esc}</a>`;
     } else {
       const handle = token.slice(1);
       out += `<a class="tg-mention" data-action="open-tg-username" data-username="${escapeHtml(handle)}">${escapeHtml(token)}</a>`;
@@ -82,7 +153,8 @@ export function renderFormattedMessageText(
   if (valid.length === 0) return linkifyMessageText(text, allowCommands);
 
   const boundsSet = new Set<number>([0, text.length]);
-  for (const e of valid) {
+  for (let i = 0; i < valid.length; i++) {
+    const e = valid[i];
     boundsSet.add(Math.max(0, Math.min(text.length, e.offset)));
     boundsSet.add(Math.max(0, Math.min(text.length, e.offset + e.length)));
   }
@@ -95,19 +167,12 @@ export function renderFormattedMessageText(
     if (end <= start) continue;
     const chunk = text.slice(start, end);
     const active = valid.filter((e) => e.offset <= start && e.offset + e.length >= end);
-    const hasExplicitAction = active.some(
-      (e) =>
-        e.type === "MessageEntityCode" ||
-        e.type === "MessageEntityPre" ||
-        e.type === "MessageEntityTextUrl" ||
-        e.type === "MessageEntityUrl" ||
-        e.type === "MessageEntityBotCommand" ||
-        e.type === "MessageEntityMention"
-    );
+    const hasExplicitAction = active.some((e) => EXPLICIT_ACTION_ENTITIES.has(e.type));
     let inner = hasExplicitAction ? escapeHtml(chunk) : linkifyMessageText(chunk, allowCommands);
 
     // Apply styles innermost-first
-    for (const e of active) {
+    for (let j = 0; j < active.length; j++) {
+      const e = active[j];
       switch (e.type) {
         case "MessageEntityBold":
           inner = `<strong>${inner}</strong>`;
@@ -143,7 +208,7 @@ export function renderFormattedMessageText(
         }
         case "MessageEntityUrl": {
           const fullUrl = text.slice(e.offset, e.offset + e.length);
-          const href = /^https?:\/\//i.test(fullUrl) ? fullUrl : `https://${fullUrl}`;
+          const href = HTTP_SCHEME_RE.test(fullUrl) ? fullUrl : `https://${fullUrl}`;
           inner = `<a class="msg-link" data-action="open-tg-link" data-url="${escapeHtml(href)}">${inner}</a>`;
           break;
         }
@@ -184,40 +249,26 @@ export function formatBadge(n: number): string {
 }
 
 export function formatMembers(n: number): string {
-  return Number(n).toLocaleString("vi-VN");
+  return NUMBER_FMT_VI.format(Number(n));
 }
 
 export function formatShortTime(ts: number): string {
   if (!ts) return "";
-  const d = new Date(ts);
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) {
-    return d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  ensureDayBounds();
+  if (ts >= cachedTodayStart && ts < cachedTomorrowStart) {
+    return TIME_FMT_VI.format(ts);
   }
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (
-    d.getFullYear() === yesterday.getFullYear() &&
-    d.getMonth() === yesterday.getMonth() &&
-    d.getDate() === yesterday.getDate()
-  ) {
+  if (ts >= cachedYesterdayStart && ts < cachedTodayStart) {
     return "Hôm qua";
   }
-  return d.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" });
+  return SHORT_DATE_FMT_VI.format(ts);
 }
 
 export function formatDateHeading(ts: number): string {
-  const d = new Date(ts);
-  const now = new Date();
-  if (d.toDateString() === now.toDateString()) return "Hôm nay";
-  const y = new Date(now);
-  y.setDate(now.getDate() - 1);
-  if (d.toDateString() === y.toDateString()) return "Hôm qua";
-  return d.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" });
+  ensureDayBounds();
+  if (ts >= cachedTodayStart && ts < cachedTomorrowStart) return "Hôm nay";
+  if (ts >= cachedYesterdayStart && ts < cachedTodayStart) return "Hôm qua";
+  return FULL_DATE_FMT_VI.format(ts);
 }
 
 export function statusLabel(status: string): string {
@@ -236,18 +287,18 @@ export function statusLabel(status: string): string {
 }
 
 export function isVideoUrl(url: string | null): boolean {
-  return Boolean(url && /\.(mp4|webm)(\?|$)/i.test(url));
+  return Boolean(url && VIDEO_URL_RE.test(url));
 }
 
 export function isAudioUrl(url: string | null): boolean {
-  return Boolean(url && /\.(ogg|oga|mp3|m4a)(\?|$)/i.test(url));
+  return Boolean(url && AUDIO_URL_RE.test(url));
 }
 
 export function isImageMedia(msg: ChatMessage): boolean {
   if (!msg.mediaUrl) return false;
   if (isVideoUrl(msg.mediaUrl) || isAudioUrl(msg.mediaUrl)) return false;
   if (msg.mediaType === "Ảnh" || msg.mediaType === "Sticker") return true;
-  return /\.(png|jpe?g|webp|gif)(\?|$)/i.test(msg.mediaUrl);
+  return IMAGE_URL_RE.test(msg.mediaUrl);
 }
 
 export function isTempLocalId(id: string): boolean {

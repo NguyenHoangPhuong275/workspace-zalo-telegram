@@ -1,12 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import EventEmitter from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
-import { UnifiedStore } from "./store.mjs";
-import { extractZaloMessagePayload, zaloIconToEmoji, emojiToZaloIcon } from "./zalo-adapter.mjs";
+import { ThreadType } from "zca-js";
+import {
+  UnifiedStore,
+  canonicalEmoji,
+  normalizeEpochMs,
+  sanitizeConversationPatch,
+  setBoundedMapEntry,
+  toNonNegNumber,
+} from "./store.mjs";
+import { imageMetadataGetter, parseImageDimensions } from "./image-meta.mjs";
+import { TelegramSyncController } from "./telegram-sync.mjs";
+import {
+  ZaloAdapter,
+  extractZaloMessagePayload,
+  zaloIconToEmoji,
+  emojiToZaloIcon,
+} from "./zalo-adapter.mjs";
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "zalo-tg-sidecar-test-"));
@@ -677,6 +693,576 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     rl.close();
     child.kill();
     await new Promise((r) => setTimeout(r, 200));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("image-meta parses PNG/GIF/JPEG/WebP dimensions, streams large JPEG headers, and guards icon maps", async () => {
+  // Prototype keys must never collide with icon lookup maps
+  assert.equal(zaloIconToEmoji("toString"), "toString");
+  assert.equal(zaloIconToEmoji("constructor"), "constructor");
+  assert.equal(zaloIconToEmoji("/-unknown_code"), "👍");
+  assert.equal(emojiToZaloIcon("toString"), emojiToZaloIcon("❤️"));
+  assert.equal(emojiToZaloIcon("❤"), emojiToZaloIcon("❤️"));
+
+  // PNG (320 x 240)
+  const png = Buffer.alloc(24);
+  png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  png.writeUInt32BE(320, 16);
+  png.writeUInt32BE(240, 20);
+  assert.deepEqual(parseImageDimensions(png), { width: 320, height: 240 });
+
+  // GIF (128 x 64)
+  const gif = Buffer.alloc(16);
+  gif.write("GIF89a", 0, "ascii");
+  gif.writeUInt16LE(128, 6);
+  gif.writeUInt16LE(64, 8);
+  assert.deepEqual(parseImageDimensions(gif), { width: 128, height: 64 });
+
+  // JPEG with APP1 segment + 0xFF padding bytes + SOF2 progressive marker (1920 x 1080)
+  const app1PayloadLen = 12;
+  const jpeg = Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    Buffer.from([0xff, 0xe1, 0x00, app1PayloadLen + 2]),
+    Buffer.alloc(app1PayloadLen, 0x41),
+    Buffer.from([0xff, 0xff, 0xc2, 0x00, 0x0b, 0x08, 0x04, 0x38, 0x07, 0x80, 0x03]),
+  ]);
+  assert.deepEqual(parseImageDimensions(jpeg), { width: 1920, height: 1080 });
+
+  // WebP VP8X (1024 x 768)
+  const vp8x = Buffer.alloc(30);
+  vp8x.write("RIFF", 0, "ascii");
+  vp8x.write("WEBP", 8, "ascii");
+  vp8x.write("VP8X", 12, "ascii");
+  vp8x.writeUIntLE(1024 - 1, 24, 3);
+  vp8x.writeUIntLE(768 - 1, 27, 3);
+  assert.deepEqual(parseImageDimensions(vp8x), { width: 1024, height: 768 });
+
+  // WebP VP8L lossless (512 x 256)
+  const vp8l = Buffer.alloc(25);
+  vp8l.write("RIFF", 0, "ascii");
+  vp8l.write("WEBP", 8, "ascii");
+  vp8l.write("VP8L", 12, "ascii");
+  vp8l[20] = 0x2f;
+  vp8l.writeUInt32LE((512 - 1) | ((256 - 1) << 14), 21);
+  assert.deepEqual(parseImageDimensions(vp8l), { width: 512, height: 256 });
+
+  // Fallback on tiny/corrupt buffer
+  assert.deepEqual(parseImageDimensions(Buffer.from([1, 2, 3])), { width: 800, height: 800 });
+
+  // imageMetadataGetter probes header efficiently and scans beyond 64 KiB for oversized JPEG EXIF
+  const dir = makeTempDir();
+  try {
+    const pngPath = path.join(dir, "sample.png");
+    fs.writeFileSync(pngPath, png);
+    const pngMeta = await imageMetadataGetter(pngPath);
+    assert.deepEqual(pngMeta, { width: 320, height: 240, size: png.length });
+
+    // Build JPEG with two 40 KiB APP1 segments (~80 KiB before SOF0)
+    const bigSeg = Buffer.concat([Buffer.from([0xff, 0xe1, 0x9c, 0x42]), Buffer.alloc(40000, 0x00)]);
+    const bigJpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      bigSeg,
+      bigSeg,
+      Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x02, 0xd0, 0x05, 0x00, 0x03]),
+    ]);
+    const jpegPath = path.join(dir, "big-exif.jpg");
+    fs.writeFileSync(jpegPath, bigJpeg);
+    const jpegMeta = await imageMetadataGetter(jpegPath);
+    assert.deepEqual(jpegMeta, { width: 1280, height: 720, size: bigJpeg.length });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // extractZaloMessagePayload HD priority & malformed params resilience
+  const objParams = extractZaloMessagePayload({
+    msgType: "chat.video.msg",
+    content: {
+      title: "Clip",
+      description: "HD",
+      href: "https://example.com/v.mp4",
+      params: { oriUrl: "https://example.com/v_ori.mp4" },
+    },
+  });
+  assert.equal(objParams.mediaType, "Video");
+  assert.equal(objParams.text, "Clip — HD");
+  assert.equal(objParams.fullMediaUrl, "https://example.com/v_ori.mp4");
+
+  const badParams = extractZaloMessagePayload({
+    msgType: "chat.photo",
+    content: {
+      href: "https://example.com/fallback.jpg",
+      thumb: "https://example.com/thumb.jpg",
+      params: "{not-valid-json",
+    },
+  });
+  assert.equal(badParams.mediaUrl, "https://example.com/fallback.jpg");
+  assert.equal(badParams.fullMediaUrl, "https://example.com/fallback.jpg");
+});
+
+test("shared normalization helpers sanitize numbers, epochs, LRU maps, and partial conversation patches", () => {
+  assert.equal(canonicalEmoji("❤️ "), "❤");
+  assert.equal(toNonNegNumber(NaN, 7), 7);
+  assert.equal(toNonNegNumber(-5, 7), 0);
+  assert.equal(toNonNegNumber(0, 7), 0);
+  assert.equal(toNonNegNumber("", 7), 7);
+  assert.equal(toNonNegNumber("42", 0), 42);
+
+  assert.equal(normalizeEpochMs(1700000000, 99), 1700000000000);
+  assert.equal(normalizeEpochMs(1700000000123, 99), 1700000000123);
+  assert.equal(normalizeEpochMs("invalid", 99), 99);
+
+  // LRU refresh keeps recently touched entry when evicting
+  const m = new Map();
+  setBoundedMapEntry(m, "a", 1, 2);
+  setBoundedMapEntry(m, "b", 2, 2);
+  setBoundedMapEntry(m, "a", 10, 2); // refresh "a"
+  setBoundedMapEntry(m, "c", 3, 2); // should evict "b", keeping "a" and "c"
+  assert.deepEqual([...m.entries()], [
+    ["a", 10],
+    ["c", 3],
+  ]);
+
+  // Partial conversation patch omits threadType & title so existing group metadata isn't clobbered
+  const partial = sanitizeConversationPatch(
+    { peerId: "-100555", unreadCount: "NaN" },
+    { accountId: "tg_1", platform: "telegram" }
+  );
+  assert.equal(partial.threadType, undefined);
+  assert.equal(partial.title, undefined);
+  assert.equal(partial.unreadCount, 0);
+});
+
+test("UnifiedStore maintains O(1) index invariants across eviction, multi-conv avatars, unread stats, and library media", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    store.upsertAccount({ id: "acc1", platform: "telegram", mode: "webview", externalUserId: "me1" });
+    store.upsertAccount({ id: "acc2", platform: "zalo", externalUserId: "me2" });
+
+    store.upsertConversation({
+      accountId: "acc1",
+      platform: "telegram",
+      peerId: "p1",
+      title: "Peer 1",
+      unreadCount: 3,
+      lastMessageAt: 1000,
+    });
+    store.upsertConversation({
+      accountId: "acc1",
+      platform: "telegram",
+      peerId: "grp1",
+      threadType: "group",
+      title: "Group 1",
+      unreadCount: 5,
+      lastMessageAt: 2000,
+    });
+    store.upsertConversation({
+      accountId: "acc2",
+      platform: "zalo",
+      peerId: "p1",
+      title: "Zalo Peer 1",
+      unreadCount: 9,
+      lastMessageAt: 1500,
+    });
+
+    assert.equal(store.toPublicAccount(store.getAccount("acc1")).unreadTotal, 8);
+    assert.equal(store.toPublicAccount(store.getAccount("acc1")).conversationCount, 2);
+    assert.equal(store.toPublicAccount(store.getAccount("acc2")).unreadTotal, 9);
+
+    // Muting/archiving/unread updates keep _accountStats exact
+    store.setPeerMuted("acc1", "grp1", true);
+    assert.equal(store.toPublicAccount(store.getAccount("acc1")).unreadTotal, 3);
+    store.setPeerMuted("acc1", "grp1", false);
+    assert.equal(store.toPublicAccount(store.getAccount("acc1")).unreadTotal, 8);
+    store.setConversationArchived("acc1:p1", true);
+    assert.equal(store.toPublicAccount(store.getAccount("acc1")).unreadTotal, 5);
+    store.setConversationArchived("acc1:p1", false);
+    assert.equal(store.toPublicAccount(store.getAccount("acc1")).unreadTotal, 8);
+    store.setConversationUnread("acc1:p1", 10);
+    assert.equal(store.toPublicAccount(store.getAccount("acc1")).unreadTotal, 15);
+
+    // Sorted conversation ordering across pin/unpin and top-chat timestamp advance
+    assert.deepEqual(
+      store.listConversations().map((c) => c.id),
+      ["acc1:grp1", "acc2:p1", "acc1:p1"]
+    );
+    store.setConversationPinned("acc1:p1", true);
+    assert.equal(store.listConversations()[0].id, "acc1:p1");
+    // Advancing top conversation's lastMessageAt keeps it at index 0 cleanly
+    store.upsertConversation({
+      accountId: "acc1",
+      platform: "telegram",
+      peerId: "p1",
+      lastMessageAt: 5000,
+    });
+    assert.equal(store.listConversations()[0].id, "acc1:p1");
+    store.setConversationPinned("acc1:p1", false);
+    assert.equal(store.listConversations()[0].id, "acc1:p1");
+
+    // Out-of-order inserts + 400-message cap eviction & index cleanup
+    const convId = "acc1:p1";
+    for (let i = 420; i >= 1; i--) {
+      store.mergeHistoryMessage(
+        {
+          id: `m_${i}`,
+          cliMsgId: `cli_${i}`,
+          accountId: "acc1",
+          platform: "telegram",
+          peerId: "p1",
+          senderId: i % 2 === 0 ? "p1" : "me1",
+          senderName: i % 2 === 0 ? "Peer 1" : "Bạn",
+          isSelf: i % 2 !== 0,
+          text: `msg ${i}`,
+          timestamp: 10000 + i * 10,
+          status: "sent",
+        },
+        { schedule: false }
+      );
+    }
+    const msgs = store.getMessages(convId);
+    assert.equal(msgs.length, 400);
+    assert.equal(msgs[0].id, "m_21");
+    assert.equal(msgs[399].id, "m_420");
+    // Evicted messages must be absent from indices
+    assert.equal(store.setMessageMediaUrl(convId, "m_1", "http://x/1.jpg"), null);
+    assert.equal(store.removeMessage(convId, "m_20"), false);
+    // Inserting an even older message into a full 400-message buffer keeps the 400 newest intact
+    store.mergeHistoryMessage({
+      id: "m_ancient",
+      accountId: "acc1",
+      platform: "telegram",
+      peerId: "p1",
+      senderId: "p1",
+      isSelf: false,
+      text: "ancient",
+      timestamp: 100,
+    });
+    assert.equal(store.getMessages(convId).length, 400);
+    assert.equal(store.getMessages(convId)[0].id, "m_21");
+
+    // markOutgoingSeen marks all unseen self messages in O(unseen), then returns null on repeat
+    const seenList = store.markOutgoingSeen(convId);
+    assert.ok(seenList);
+    assert.equal(seenList.filter((m) => m.isSelf && m.status !== "seen").length, 0);
+    assert.equal(store.markOutgoingSeen(convId), null);
+
+    // setPeerAvatar updates messages across DM + Group for acc1 only, not acc2
+    store.appendMessage({
+      id: "g_1",
+      accountId: "acc1",
+      platform: "telegram",
+      peerId: "grp1",
+      senderId: "p1",
+      senderName: "Peer 1",
+      isSelf: false,
+      text: "hello group",
+      timestamp: 20000,
+    });
+    store.appendMessage({
+      id: "z_1",
+      accountId: "acc2",
+      platform: "zalo",
+      peerId: "p1",
+      senderId: "p1",
+      senderName: "Zalo Peer 1",
+      isSelf: false,
+      text: "hello zalo",
+      timestamp: 20000,
+    });
+    const avRes = store.setPeerAvatar("acc1", "p1", "http://ztmedia.localhost/p1.jpg", false);
+    assert.equal(avRes.convUpdated, true);
+    assert.deepEqual(avRes.updatedConvIds.sort(), ["acc1:grp1", "acc1:p1"]);
+    assert.equal(store.getMessages("acc1:grp1")[0].senderAvatar, "http://ztmedia.localhost/p1.jpg");
+    assert.equal(store.getMessages("acc2:p1")[0].senderAvatar, "");
+
+    // Account-wide deletion by cliMsgId without touching other accounts
+    const delAffected = store.deleteMessages("acc1", "", ["cli_420", "g_1"]);
+    assert.deepEqual(delAffected.sort(), ["acc1:grp1", "acc1:p1"]);
+    assert.equal(store.getMessages("acc1:grp1").length, 0);
+    assert.equal(store.getMessages("acc2:p1").length, 1);
+
+    // Library O(1) media index updates GIFs, favorite/recent stickers, sticker sets, and thumbs
+    store.setTelegramLibrary("acc1", {
+      savedGifs: [{ id: "g1" }],
+      favoriteStickers: [{ id: "s1" }],
+      recentStickers: [{ id: "s1" }],
+      stickerSets: [{ id: "set1", title: "Pack" }],
+    });
+    store.setStickerSetStickers("acc1", "set1", [{ id: "s1" }, { id: "s2" }]);
+    store.setLibraryMediaUrl("acc1", "sticker", "s1", "http://ztmedia.localhost/s1.webp");
+    store.setLibraryMediaUrl("acc1", "set", "set1", "http://ztmedia.localhost/set1.webp");
+    const lib = store.getAllLibraries().acc1;
+    assert.equal(lib.favoriteStickers[0].mediaUrl, "http://ztmedia.localhost/s1.webp");
+    assert.equal(lib.recentStickers[0].mediaUrl, "http://ztmedia.localhost/s1.webp");
+    assert.equal(lib.stickersBySet.set1[0].mediaUrl, "http://ztmedia.localhost/s1.webp");
+    assert.equal(lib.stickerSets[0].thumbUrl, "http://ztmedia.localhost/set1.webp");
+
+    // Zalo quick replies merge deduplicates and caps at 100
+    const batch = Array.from({ length: 110 }, (_, idx) => ({
+      id: `zq_${idx}`,
+      keyword: `/kw${idx}`,
+      message: { title: `Reply ${idx}` },
+    }));
+    const mergedQr = store.mergeZaloQuickReplies(batch);
+    assert.equal(mergedQr.length, 100);
+    assert.equal(mergedQr[0].shortcut, "kw0");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("UnifiedStore persistence handles flush(), saveNow() superseding async writes, and corrupt JSON recovery", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    store.upsertAccount({ id: "acc_persist", platform: "telegram", label: "Initial" });
+
+    // Start an async write, then immediately mutate and saveNow() synchronously
+    store.upsertConversation({
+      accountId: "acc_persist",
+      platform: "telegram",
+      peerId: "1",
+      title: "Before Sync",
+    });
+    const inFlight = store._flushAsync();
+    store.upsertConversation({
+      accountId: "acc_persist",
+      platform: "telegram",
+      peerId: "2",
+      title: "After Sync",
+    });
+    store.saveNow();
+    await inFlight;
+    await store.flush();
+
+    const reloaded = new UnifiedStore(dir);
+    assert.ok(reloaded.getConversation("acc_persist:1"));
+    assert.ok(reloaded.getConversation("acc_persist:2"));
+
+    // Corrupt store file triggers backup & clean empty recovery
+    fs.writeFileSync(path.join(dir, "unified-store.json"), "{corrupt-json", "utf8");
+    const recovered = new UnifiedStore(dir);
+    assert.deepEqual(recovered.listPublicAccounts(), []);
+    const backups = fs.readdirSync(dir).filter((f) => f.startsWith("unified-store.json.corrupt."));
+    assert.equal(backups.length, 1);
+
+    // Persistent I/O failure during flush() must terminate cleanly (return false) without spinning
+    const blockerFile = path.join(dir, "not-a-directory");
+    fs.writeFileSync(blockerFile, "occupied", "utf8");
+    const blockedStore = new UnifiedStore(path.join(blockerFile, "nested"));
+    blockedStore.scheduleSave();
+    const flushedOk = await blockedStore.flush();
+    assert.equal(flushedOk, false);
+    assert.equal(blockedStore._saveTimer, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TelegramSyncController syncs read_state stats, older_history_batch, partial conv updates, and bounded maps", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const tg = new TelegramSyncController(store, (event, payload) => events.push({ event, payload }));
+
+    const { account } = tg.addWebviewAccount("TG Test");
+    assert.deepEqual(tg.handleWebviewSync(account.id, null), { ok: false });
+
+    store.upsertConversation({
+      accountId: account.id,
+      platform: "telegram",
+      peerId: "-100777",
+      threadType: "group",
+      title: "Dev Group",
+      unreadCount: 6,
+    });
+
+    // read_state must go through store.setConversationUnread so account_updated reflects new unreadTotal
+    tg.handleWebviewSync(account.id, { kind: "read_state", peerId: "-100777", unreadCount: 1 });
+    const lastAccEv = [...events].reverse().find((e) => e.event === "account_updated");
+    assert.equal(lastAccEv.payload.unreadTotal, 1);
+
+    // Partial conversation object on new_message must NOT overwrite group threadType/title
+    tg.handleWebviewSync(account.id, {
+      kind: "new_message",
+      conversation: { peerId: "-100777", lastMessageText: "Ping" },
+      message: {
+        id: "200",
+        peerId: "-100777",
+        senderId: "55",
+        senderName: "Alice",
+        isSelf: false,
+        text: "Ping",
+        timestamp: 1700000200000,
+      },
+    });
+    const grpConv = store.getConversation(`${account.id}:-100777`);
+    assert.equal(grpConv.threadType, "group");
+    assert.equal(grpConv.title, "Dev Group");
+
+    // older_history_batch merges older messages in chronological order
+    tg.handleWebviewSync(account.id, {
+      kind: "older_history_batch",
+      peerId: "-100777",
+      hasMore: true,
+      messages: [
+        { id: "198", senderId: "55", senderName: "Alice", isSelf: false, text: "Old 1", timestamp: 1700000100000 },
+        { id: "199", senderId: "55", senderName: "Alice", isSelf: false, text: "Old 2", timestamp: 1700000150000 },
+      ],
+    });
+    const histEv = [...events].reverse().find((e) => e.event === "messages_updated");
+    assert.equal(histEv.payload.olderLoaded, true);
+    assert.equal(histEv.payload.hasMoreOlder, true);
+    assert.deepEqual(
+      histEv.payload.messages.map((m) => m.id),
+      ["198", "199", "200"]
+    );
+
+    // pendingFlows bounded to <= 20 & cleanupAccount purges account entries
+    for (let i = 0; i < 25; i++) tg.startQrFlow(`Flow ${i}`);
+    assert.ok(tg.pendingFlows.size <= 20);
+    tg.toggleOptimisticReaction(`${account.id}:-100777`, "200", "🔥", false);
+    assert.ok(tg.reactionRollbackMap.has(`${account.id}:-100777:200`));
+    tg.cleanupAccount(account.id);
+    assert.equal(tg.reactionRollbackMap.has(`${account.id}:-100777:200`), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ZaloAdapter resolves group typing via nameByUid, collects shared items in one pass, and purges caches", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const zalo = new ZaloAdapter(store, (event, payload) => events.push({ event, payload }));
+    const listener = new EventEmitter();
+    listener.start = () => {};
+    listener.stop = () => {};
+
+    const accountId = "zalo_999";
+    store.upsertAccount({ id: accountId, platform: "zalo", externalUserId: "999", status: "online" });
+    store.upsertConversation({
+      accountId,
+      platform: "zalo",
+      peerId: "grp_1",
+      threadType: "group",
+      title: "Team Chat",
+    });
+
+    const mockApi = {
+      listener,
+      getGroupInfo: async () => ({
+        gridInfoMap: {
+          grp_1: {
+            desc: "Project room",
+            memberIds: ["u1", "u2"],
+            totalMember: 2,
+            creatorId: "u1",
+            adminIds: ["u2"],
+          },
+        },
+      }),
+      getGroupMembersInfo: async () => ({
+        profiles: {
+          u1: { displayName: "An", avatar: "https://ex/an.jpg" },
+          u2: { displayName: "Bình", avatar: "https://ex/binh.jpg" },
+        },
+      }),
+    };
+    zalo.clients.set(accountId, { api: mockApi, ownId: "999" });
+    zalo._attachListener(accountId, mockApi, "999");
+
+    // Incoming group message populates nameByUid -> typing resolves senderName accurately
+    listener.emit("message", {
+      type: ThreadType.Group,
+      threadId: "grp_1",
+      isSelf: false,
+      data: {
+        uidFrom: "u3",
+        dName: "Minh",
+        msgId: "zm_1",
+        cliMsgId: "zc_1",
+        ts: 1700000300,
+        content: "Xin chào https://example.com/doc",
+      },
+    });
+    listener.emit("typing", {
+      type: ThreadType.Group,
+      threadId: "grp_1",
+      data: { gid: "grp_1", uid: "u3" },
+    });
+    // Unknown member falls back to "Ai đó"; own typing is ignored
+    listener.emit("typing", {
+      type: ThreadType.Group,
+      threadId: "grp_1",
+      data: { gid: "grp_1", uid: "u_unknown" },
+    });
+    listener.emit("typing", {
+      type: ThreadType.Group,
+      threadId: "grp_1",
+      data: { gid: "grp_1", uid: "999" },
+    });
+
+    const typingEvents = events.filter((e) => e.event === "typing" && e.payload.active);
+    assert.equal(typingEvents.length, 2);
+    assert.equal(typingEvents[0].payload.senderName, "Minh");
+    assert.equal(typingEvents[1].payload.senderName, "Ai đó");
+
+    // old_messages tolerates malformed items without aborting valid messages
+    listener.emit("old_messages", [
+      null,
+      {
+        type: ThreadType.Group,
+        threadId: "grp_1",
+        isSelf: false,
+        data: { uidFrom: "u3", dName: "Minh", msgId: "zm_2", ts: 1700000301, content: "Valid old" },
+      },
+    ]);
+    assert.equal(store.getMessages(`${accountId}:grp_1`).length, 2);
+
+    // Seed media/file/link messages and verify single-pass fetchChatInfo extraction + member caching
+    for (let i = 0; i < 35; i++) {
+      store.appendMessage({
+        id: `media_${i}`,
+        accountId,
+        platform: "zalo",
+        peerId: "grp_1",
+        senderId: "u1",
+        isSelf: false,
+        text: i < 28 ? `Link https://example.com/${i}` : `[Ảnh]`,
+        mediaType: i % 2 === 0 ? "Ảnh" : "Tệp",
+        mediaUrl: i % 2 === 0 ? `https://example.com/img_${i}.jpg` : null,
+        timestamp: 1700000400000 + i * 1000,
+      });
+    }
+    const info = await zalo.fetchChatInfo(accountId, "grp_1", "group");
+    assert.equal(info.about, "Project room");
+    assert.equal(info.members[0].role, "Trưởng nhóm");
+    assert.equal(info.members[1].role, "Phó nhóm");
+    assert.equal(info.sharedMedia.length, 18);
+    assert.equal(info.sharedFiles.length, 17);
+    assert.equal(info.sharedLinks.length, 25);
+    // Newest-first ordering preserved
+    assert.ok(info.sharedLinks[0].timestamp > info.sharedLinks[24].timestamp);
+    // Group members cached into nameByUid -> typing now resolves "Bình"
+    listener.emit("typing", {
+      type: ThreadType.Group,
+      threadId: "grp_1",
+      data: { gid: "grp_1", uid: "u2" },
+    });
+    const lastTyping = [...events].reverse().find((e) => e.event === "typing" && e.payload.active);
+    assert.equal(lastTyping.payload.senderName, "Bình");
+
+    // Cache purge on account removal cleans only the removed account
+    zalo.nameByUid.set("zalo_other:u9", "Other");
+    await zalo.disconnectAccount(accountId, { purgeCaches: true });
+    assert.equal(zalo.nameByUid.has(`${accountId}:u3`), false);
+    assert.equal(zalo.rawMessages.has(`${accountId}:grp_1:zm_1`), false);
+    assert.equal(zalo.nameByUid.get("zalo_other:u9"), "Other");
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

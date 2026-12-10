@@ -1,15 +1,19 @@
+use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 use url::Url;
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const SHELL_WEBVIEW_LABEL: &str = "shell";
-pub const RAIL_WIDTH_LOGICAL: f64 = 244.0;
 pub const DEFAULT_WINDOW_WIDTH: f64 = 1240.0;
 pub const DEFAULT_WINDOW_HEIGHT: f64 = 760.0;
 pub const MIN_WINDOW_WIDTH: f64 = 900.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 560.0;
 
 pub const TELEGRAM_WEB_URL: &str = "https://web.telegram.org/a/";
+pub const ZTMEDIA_ORIGIN: &str = "http://ztmedia.localhost";
+pub const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+
 const TELEGRAM_ALLOWED_DOMAINS: &[&str] = &[
     "telegram.org",
     "t.me",
@@ -26,6 +30,30 @@ pub const DATA_DIR_ENV_VAR: &str = "ZALO_TG_DATA_DIR";
 pub const SIDECAR_PATH_ENV_VAR: &str = "ZALO_TG_SIDECAR_PATH";
 pub const NODE_BIN_ENV_VAR: &str = "ZALO_TG_NODE_BIN";
 pub const NO_AUTO_RECONNECT_ENV_VAR: &str = "ZALO_TG_NO_AUTO_RECONNECT";
+pub const DEBUG_ENV_VAR: &str = "ZALO_TG_DEBUG";
+pub const E2E_ACTION_ENV_VAR: &str = "ZALO_TG_E2E_ACTION";
+
+pub fn is_debug_enabled() -> bool {
+    std::env::var_os(DEBUG_ENV_VAR).as_deref() == Some(OsStr::new("1"))
+}
+
+pub fn media_url_for_key(key: &str) -> String {
+    format!("{ZTMEDIA_ORIGIN}/{key}")
+}
+
+/// Writes media bytes into `dir/key`, creating `dir` lazily if it does not exist yet.
+pub fn write_cached_media(dir: &Path, key: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let file_path = dir.join(key);
+    match std::fs::write(&file_path, bytes) {
+        Ok(()) => Ok(file_path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(&file_path, bytes)?;
+            Ok(file_path)
+        }
+        Err(err) => Err(err),
+    }
+}
 
 pub fn resolve_base_data_dir(env_override: Option<&str>, app_local_data_dir: PathBuf) -> PathBuf {
     if let Some(raw) = env_override {
@@ -41,21 +69,23 @@ pub fn shared_webview_data_dir(base_data_dir: &Path) -> PathBuf {
     base_data_dir.join("webview-shared")
 }
 
-pub fn is_valid_webview_account_id(account_id: &str) -> bool {
-    let Some(hex_part) = account_id.strip_prefix("tg_web_") else {
-        return false;
-    };
-    (8..=32).contains(&hex_part.len())
+fn valid_account_hex_part(account_id: &str) -> Option<&str> {
+    let hex_part = account_id.strip_prefix("tg_web_")?;
+    ((8..=32).contains(&hex_part.len())
         && hex_part
-            .chars()
-            .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(hex_part)
+}
+
+pub fn is_valid_webview_account_id(account_id: &str) -> bool {
+    valid_account_hex_part(account_id).is_some()
 }
 
 pub fn profile_id_for_account(account_id: &str) -> Result<[u8; 16], String> {
-    if !is_valid_webview_account_id(account_id) {
+    let Some(hex_part) = valid_account_hex_part(account_id) else {
         return Err(format!("Mã tài khoản WebView không hợp lệ: {account_id}"));
-    }
-    let hex_part = &account_id["tg_web_".len()..];
+    };
     let mut out = [0u8; 16];
     if hex_part.len() == 32 {
         for (i, slot) in out.iter_mut().enumerate() {
@@ -90,34 +120,37 @@ pub fn media_cache_dir(base_data_dir: &Path) -> PathBuf {
 
 pub fn is_safe_media_key(key: &str) -> bool {
     !key.is_empty()
+        && key != "."
         && key.len() <= 128
         && !key.contains("..")
         && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 pub fn mime_from_media_key(key: &str) -> &'static str {
-    let lower = key.to_ascii_lowercase();
-    if lower.ends_with(".png") {
+    let Some((_, ext)) = key.rsplit_once('.') else {
+        return "application/octet-stream";
+    };
+    if ext.eq_ignore_ascii_case("png") {
         "image/png"
-    } else if lower.ends_with(".webp") {
+    } else if ext.eq_ignore_ascii_case("webp") {
         "image/webp"
-    } else if lower.ends_with(".gif") {
+    } else if ext.eq_ignore_ascii_case("gif") {
         "image/gif"
-    } else if lower.ends_with(".svg") {
+    } else if ext.eq_ignore_ascii_case("svg") {
         "image/svg+xml"
-    } else if lower.ends_with(".mp4") {
+    } else if ext.eq_ignore_ascii_case("mp4") {
         "video/mp4"
-    } else if lower.ends_with(".webm") {
+    } else if ext.eq_ignore_ascii_case("webm") {
         "video/webm"
-    } else if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+    } else if ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga") {
         "audio/ogg"
-    } else if lower.ends_with(".mp3") {
+    } else if ext.eq_ignore_ascii_case("mp3") {
         "audio/mpeg"
-    } else if lower.ends_with(".m4a") {
+    } else if ext.eq_ignore_ascii_case("m4a") {
         "audio/mp4"
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
         "image/jpeg"
     } else {
         "application/octet-stream"
@@ -125,11 +158,14 @@ pub fn mime_from_media_key(key: &str) -> &'static str {
 }
 
 fn host_matches_domain(host: &str, domain: &str) -> bool {
-    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if normalized.is_empty() {
+    let normalized = host.trim().trim_end_matches('.').as_bytes();
+    let dom = domain.as_bytes();
+    if normalized.len() < dom.len() || dom.is_empty() {
         return false;
     }
-    normalized == domain || normalized.ends_with(&format!(".{domain}"))
+    let split = normalized.len() - dom.len();
+    (split == 0 || normalized[split - 1] == b'.')
+        && normalized[split..].eq_ignore_ascii_case(dom)
 }
 
 pub fn is_allowed_telegram_url(url: &Url) -> bool {
@@ -137,8 +173,7 @@ pub fn is_allowed_telegram_url(url: &Url) -> bool {
         "about" | "blob" | "data" => true,
         "http" | "https" => url
             .host_str()
-            .map(|h| TELEGRAM_ALLOWED_DOMAINS.iter().any(|d| host_matches_domain(h, d)))
-            .unwrap_or(false),
+            .is_some_and(|h| TELEGRAM_ALLOWED_DOMAINS.iter().any(|d| host_matches_domain(h, d))),
         _ => false,
     }
 }
@@ -161,8 +196,10 @@ pub fn parse_unread_from_title(title: &str) -> u32 {
                     }
                 }
             }
+            i = if end > start { end } else { i + 1 };
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     0
 }
@@ -200,26 +237,24 @@ pub fn resolve_sidecar_script(
         }
     }
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let rel = Path::new("sidecar").join("server.mjs");
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(8);
     if let Some(exe) = current_exe {
         if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("sidecar").join("server.mjs"));
             for ancestor in exe_dir.ancestors().take(5) {
-                candidates.push(ancestor.join("sidecar").join("server.mjs"));
+                candidates.push(ancestor.join(&rel));
             }
         }
     }
     if let Some(parent) = manifest_dir.parent() {
-        candidates.push(parent.join("sidecar").join("server.mjs"));
+        candidates.push(parent.join(&rel));
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("sidecar").join("server.mjs"));
+        candidates.push(cwd.join(&rel));
     }
 
-    for candidate in &candidates {
-        if candidate.is_file() {
-            return Ok(candidate.clone());
-        }
+    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+        return Ok(found.clone());
     }
 
     Err(format!(
@@ -275,11 +310,13 @@ mod tests {
     #[test]
     fn telegram_url_guard_and_title_unread_parser_work() {
         assert!(is_allowed_telegram_url(&Url::parse("https://web.telegram.org/a/").unwrap()));
+        assert!(is_allowed_telegram_url(&Url::parse("https://WEB.TELEGRAM.ORG./a/").unwrap()));
         assert!(is_allowed_telegram_url(&Url::parse("https://t.me/telegram").unwrap()));
         assert!(!is_allowed_telegram_url(&Url::parse("https://evil-telegram.org/").unwrap()));
         assert_eq!(parse_unread_from_title("Telegram"), 0);
         assert_eq!(parse_unread_from_title("(7) Telegram"), 7);
         assert_eq!(parse_unread_from_title("Telegram Web (14)"), 14);
+        assert_eq!(parse_unread_from_title("((5)) Telegram"), 5);
     }
 
     #[test]
@@ -290,6 +327,7 @@ mod tests {
         assert!(!is_valid_webview_account_id("tg_web_UPPER"));
         assert!(!is_valid_webview_account_id("tg_web_nonhex_zz"));
         assert!(!is_valid_webview_account_id("zalo_123"));
+        assert!(!is_valid_webview_account_id("shell"));
 
         let pid1 = profile_id_for_account("tg_web_0123456789abcdef0123456789abcdef").unwrap();
         let pid2 = profile_id_for_account("tg_web_fedcba9876543210fedcba9876543210").unwrap();
@@ -299,12 +337,27 @@ mod tests {
         assert_ne!(pid_legacy, SHELL_PROFILE_ID);
 
         assert!(is_safe_media_key("av_tg_web_1234_-100555.jpg"));
+        assert!(!is_safe_media_key("."));
         assert!(!is_safe_media_key("../secret.json"));
         assert!(!is_safe_media_key("a/b.jpg"));
         assert_eq!(mime_from_media_key("photo.webp"), "image/webp");
+        assert_eq!(mime_from_media_key("PHOTO.JPG"), "image/jpeg");
         assert_eq!(mime_from_media_key("clip.mp4"), "video/mp4");
         assert_eq!(mime_from_media_key("sticker.webm"), "video/webm");
         assert_eq!(mime_from_media_key("voice.ogg"), "audio/ogg");
+        assert_eq!(mime_from_media_key("noext"), "application/octet-stream");
+    }
+
+    #[test]
+    fn write_cached_media_creates_directory_lazily_and_writes_bytes() {
+        let dir = std::env::temp_dir()
+            .join(format!("zalo_tg_cfg_test_{}", std::process::id()))
+            .join("nested_media");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let path = write_cached_media(&dir, "m_test.bin", b"hello").expect("write should succeed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        assert_eq!(media_url_for_key("m_test.bin"), "http://ztmedia.localhost/m_test.bin");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

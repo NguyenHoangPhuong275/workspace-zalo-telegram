@@ -29,6 +29,7 @@ import type {
 } from "./types";
 
 const THEME_STORAGE_KEY = "zt_hub_theme";
+let themeAnimTimer: number | null = null;
 
 function loadSavedTheme(): AppTheme {
   try {
@@ -38,8 +39,17 @@ function loadSavedTheme(): AppTheme {
   return "obsidian";
 }
 
-export function applyAppTheme(theme: AppTheme, persist = true) {
+export function applyAppTheme(theme: AppTheme, persist = true, animate = false) {
+  const prev = state.theme;
   state.theme = theme;
+  if (animate && prev !== theme) {
+    document.documentElement.classList.add("theme-transitioning");
+    if (themeAnimTimer !== null) window.clearTimeout(themeAnimTimer);
+    themeAnimTimer = window.setTimeout(() => {
+      themeAnimTimer = null;
+      document.documentElement.classList.remove("theme-transitioning");
+    }, 280);
+  }
   document.documentElement.setAttribute("data-theme", theme);
   if (persist) {
     try {
@@ -242,6 +252,44 @@ export const state: AppState = {
   },
 };
 
+// Synchronized O(1) lookup indices for accounts & conversations
+let accountIndex = new Map<string, PublicAccount>();
+let indexedAccountsRef: PublicAccount[] | null = null;
+let indexedAccountsLen = -1;
+
+let convIndex = new Map<string, Conversation>();
+let indexedConvsRef: Conversation[] | null = null;
+let indexedConvsLen = -1;
+
+function ensureAccountIndex(): Map<string, PublicAccount> {
+  if (indexedAccountsRef !== state.accounts || indexedAccountsLen !== state.accounts.length) {
+    accountIndex = new Map();
+    for (let i = 0; i < state.accounts.length; i++) {
+      accountIndex.set(state.accounts[i].id, state.accounts[i]);
+    }
+    indexedAccountsRef = state.accounts;
+    indexedAccountsLen = state.accounts.length;
+  }
+  return accountIndex;
+}
+
+function ensureConversationIndex(): Map<string, Conversation> {
+  if (indexedConvsRef !== state.conversations || indexedConvsLen !== state.conversations.length) {
+    convIndex = new Map();
+    for (let i = 0; i < state.conversations.length; i++) {
+      convIndex.set(state.conversations[i].id, state.conversations[i]);
+    }
+    indexedConvsRef = state.conversations;
+    indexedConvsLen = state.conversations.length;
+  }
+  return convIndex;
+}
+
+function compareConversations(a: Conversation, b: Conversation): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+  return (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
+}
+
 const pendingFlags: RenderFlags = {};
 let rafHandle: number | null = null;
 let flushCallback: ((flags: RenderFlags) => void) | null = null;
@@ -253,15 +301,20 @@ export function setRenderFlusher(fn: (flags: RenderFlags) => void) {
 }
 
 export function scheduleRender(flags: RenderFlags) {
-  for (const [key, val] of Object.entries(flags) as [keyof RenderFlags, boolean | undefined][]) {
-    if (val) pendingFlags[key] = true;
+  for (const key in flags) {
+    const k = key as keyof RenderFlags;
+    if (flags[k]) pendingFlags[k] = true;
   }
   if (rafHandle !== null) return;
   rafHandle = requestAnimationFrame(() => {
     rafHandle = null;
-    const batch: RenderFlags = { ...pendingFlags };
-    for (const key of Object.keys(pendingFlags) as (keyof RenderFlags)[]) {
-      pendingFlags[key] = false;
+    const batch: RenderFlags = {};
+    for (const key in pendingFlags) {
+      const k = key as keyof RenderFlags;
+      if (pendingFlags[k]) {
+        batch[k] = true;
+        pendingFlags[k] = false;
+      }
     }
     flushCallback?.(batch);
   });
@@ -275,6 +328,10 @@ export function setRegionHtml(key: string, el: HTMLElement | null, html: string)
   return true;
 }
 
+export function syncRegionHtmlCache(key: string, html: string) {
+  lastRegionHtml[key] = html;
+}
+
 export function clearRegionHtml(key: string, el: HTMLElement | null) {
   lastRegionHtml[key] = "";
   if (el) el.innerHTML = "";
@@ -283,27 +340,33 @@ export function clearRegionHtml(key: string, el: HTMLElement | null) {
 export function showToast(msg: string) {
   state.toast = msg;
   scheduleRender({ toast: true });
-  if (toastTimer) window.clearTimeout(toastTimer);
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
+    toastTimer = null;
     state.toast = null;
     scheduleRender({ toast: true });
   }, 3200);
 }
 
 export function accountById(id: string): PublicAccount | undefined {
-  return state.accounts.find((a) => a.id === id);
+  return ensureAccountIndex().get(id);
+}
+
+export function conversationById(id: string): Conversation | undefined {
+  return ensureConversationIndex().get(id);
 }
 
 export function activeConversation(): Conversation | undefined {
-  return state.selectedConvId
-    ? state.conversations.find((c) => c.id === state.selectedConvId)
-    : undefined;
+  return state.selectedConvId ? conversationById(state.selectedConvId) : undefined;
 }
 
 export function activeTelegramAccountId(): string | null {
   const conv = activeConversation();
   if (conv?.platform === "telegram") return conv.accountId;
-  return state.accounts.find((a) => a.platform === "telegram")?.id || null;
+  for (let i = 0; i < state.accounts.length; i++) {
+    if (state.accounts[i].platform === "telegram") return state.accounts[i].id;
+  }
+  return null;
 }
 
 export function formatTypingAction(actionType: string): string {
@@ -328,20 +391,55 @@ export function formatTypingAction(actionType: string): string {
 export function formatTypingText(entries: TypingEntry[] | undefined, isGroup: boolean): string {
   if (!entries || entries.length === 0) return "";
   const now = Date.now();
-  const active = entries.filter((e) => e.expiresAt > now);
-  if (active.length === 0) return "";
-  const verb = formatTypingAction(active[0].actionType);
+  let firstActive: TypingEntry | null = null;
+  let activeCount = 0;
+  let secondName = "";
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.expiresAt > now) {
+      activeCount++;
+      if (activeCount === 1) firstActive = e;
+      else if (activeCount === 2) secondName = e.senderName || "Ai đó";
+    }
+  }
+  if (!firstActive) return "";
+  const verb = formatTypingAction(firstActive.actionType);
   if (!isGroup) {
     return `${verb}...`;
   }
-  const names = active.map((e) => e.senderName || "Ai đó");
-  if (names.length === 1) return `${names[0]} ${verb}...`;
-  if (names.length === 2) return `${names[0]} và ${names[1]} ${verb}...`;
-  return `${names[0]}, ${names[1]} và ${names.length - 2} người khác ${verb}...`;
+  const firstName = firstActive.senderName || "Ai đó";
+  if (activeCount === 1) return `${firstName} ${verb}...`;
+  if (activeCount === 2) return `${firstName} và ${secondName} ${verb}...`;
+  return `${firstName}, ${secondName} và ${activeCount - 2} người khác ${verb}...`;
 }
 
 export function getLibraryForAccount(accountId: string | null): TelegramLibraryState | null {
   return accountId ? state.librariesByAccount[accountId] || null : null;
+}
+
+interface FolderMatcherSets {
+  excluded: Set<string>;
+  included: Set<string>;
+  pinned: Set<string>;
+}
+
+function matchesTelegramFolderWithSets(
+  c: Conversation,
+  accountId: string,
+  folder: TelegramFolder,
+  sets: FolderMatcherSets
+): boolean {
+  if (c.platform !== "telegram" || c.accountId !== accountId) return false;
+  if (sets.excluded.has(c.peerId)) return false;
+  if (sets.included.has(c.peerId) || sets.pinned.has(c.peerId)) return true;
+  if (folder.excludeArchived && c.isArchived) return false;
+  if (folder.excludeMuted && c.isMuted) return false;
+  if (folder.excludeRead && c.unreadCount <= 0) return false;
+  if (folder.bots && c.isBot) return true;
+  if (folder.groups && c.threadType === "group") return true;
+  if (folder.channels && c.threadType === "channel") return true;
+  if ((folder.contacts || folder.nonContacts) && c.threadType === "user" && !c.isBot) return true;
+  return false;
 }
 
 export function matchesTelegramFolder(c: Conversation, accountId: string, folder: TelegramFolder): boolean {
@@ -358,96 +456,189 @@ export function matchesTelegramFolder(c: Conversation, accountId: string, folder
   return false;
 }
 
+function conversationMatchesQuery(c: Conversation, rawQ: string, cleanQ: string): boolean {
+  const hasDistinctClean = Boolean(cleanQ && cleanQ !== rawQ);
+  const check = (value: string | undefined): boolean => {
+    if (!value) return false;
+    const lower = value.toLowerCase();
+    return lower.includes(rawQ) || (hasDistinctClean && lower.includes(cleanQ));
+  };
+  if (check(c.title)) return true;
+  if (c.username) {
+    const uLower = c.username.toLowerCase();
+    if (uLower.includes(rawQ) || (hasDistinctClean && uLower.includes(cleanQ)) || `@${uLower}`.includes(rawQ)) {
+      return true;
+    }
+  }
+  if (check(c.lastMessageText)) return true;
+  if (check(c.lastMessageSender)) return true;
+  const acc = accountById(c.accountId);
+  if (check(acc?.label)) return true;
+  if (c.tags && c.tags.length > 0) {
+    for (let i = 0; i < c.tags.length; i++) {
+      if (check(c.tags[i])) return true;
+    }
+  }
+  return false;
+}
+
 export function filteredConversations(): Conversation[] {
   const rawQ = state.searchQuery.trim().toLowerCase();
   const cleanQ = rawQ.replace(/^@+/, "");
-  let activeFolder: { accountId: string; folder: TelegramFolder } | null = null;
-  if (state.selectedFolderKey.startsWith("folder:")) {
+  let activeFolder: { accountId: string; folder: TelegramFolder; sets: FolderMatcherSets } | null = null;
+  if (!rawQ && state.selectedFolderKey.startsWith("folder:")) {
     const parts = state.selectedFolderKey.split(":");
     const fAccId = parts[1];
     const fId = Number(parts[2]);
     const found = (state.foldersByAccount[fAccId] || []).find((f) => f.id === fId);
-    if (found) activeFolder = { accountId: fAccId, folder: found };
+    if (found) {
+      activeFolder = {
+        accountId: fAccId,
+        folder: found,
+        sets: {
+          excluded: new Set(found.excludedChatIds),
+          included: new Set(found.includedChatIds),
+          pinned: new Set(found.pinnedChatIds),
+        },
+      };
+    }
   }
 
-  return state.conversations.filter((c) => {
-    if (state.selectedAccountId && c.accountId !== state.selectedAccountId) return false;
-    if (state.railView === "zalo" && c.platform !== "zalo") return false;
-    if (state.railView === "telegram" && c.platform !== "telegram") return false;
-    if (state.railView === "unread" && c.unreadCount <= 0) return false;
+  const out: Conversation[] = [];
+  const list = state.conversations;
+  const selAccId = state.selectedAccountId;
+  const railView = state.railView;
+  const subFilter = state.subFilter;
+  const isArchivedView = !rawQ && state.selectedFolderKey === "archived";
 
-    if (!rawQ) {
-      if (state.selectedFolderKey === "archived") {
-        if (!c.isArchived) return false;
-      } else if (activeFolder) {
-        if (!matchesTelegramFolder(c, activeFolder.accountId, activeFolder.folder)) return false;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (selAccId && c.accountId !== selAccId) continue;
+    if (railView === "zalo" && c.platform !== "zalo") continue;
+    if (railView === "telegram" && c.platform !== "telegram") continue;
+    if (railView === "unread" && c.unreadCount <= 0) continue;
+
+    if (isArchivedView) {
+      if (!c.isArchived) continue;
+    } else if (activeFolder) {
+      if (!matchesTelegramFolderWithSets(c, activeFolder.accountId, activeFolder.folder, activeFolder.sets)) {
+        continue;
       }
     }
 
-    if (state.subFilter === "unread" && c.unreadCount <= 0) return false;
-    if (state.subFilter === "user" && c.threadType !== "user") return false;
-    if (state.subFilter === "group" && c.threadType === "user") return false;
+    if (subFilter === "unread" && c.unreadCount <= 0) continue;
+    if (subFilter === "user" && c.threadType !== "user") continue;
+    if (subFilter === "group" && c.threadType === "user") continue;
 
-    if (rawQ) {
-      const acc = accountById(c.accountId);
-      const hay = [
-        c.title,
-        c.username || "",
-        c.username ? `@${c.username}` : "",
-        c.lastMessageText,
-        c.lastMessageSender,
-        acc?.label || "",
-        ...(c.tags || []),
-      ]
-        .join(" ")
-        .toLowerCase();
-      if (!hay.includes(rawQ) && (!cleanQ || !hay.includes(cleanQ))) return false;
+    if (rawQ && !conversationMatchesQuery(c, rawQ, cleanQ)) continue;
+    out.push(c);
+  }
+  return out;
+}
+
+export function setAccountsLocal(accounts: PublicAccount[]) {
+  state.accounts = accounts;
+  indexedAccountsRef = null;
+  ensureAccountIndex();
+}
+
+export function setConversationsLocal(conversations: Conversation[]) {
+  // Ensure sorted invariant in O(N) when already sorted, else sort once
+  let sorted = true;
+  for (let i = 1; i < conversations.length; i++) {
+    if (compareConversations(conversations[i - 1], conversations[i]) > 0) {
+      sorted = false;
+      break;
     }
-    return true;
-  });
+  }
+  if (!sorted) {
+    conversations.sort(compareConversations);
+  }
+  state.conversations = conversations;
+  indexedConvsRef = null;
+  ensureConversationIndex();
 }
 
 export function upsertAccountLocal(acc: PublicAccount) {
-  const idx = state.accounts.findIndex((a) => a.id === acc.id);
-  if (idx === -1) state.accounts.push(acc);
-  else state.accounts[idx] = acc;
+  const map = ensureAccountIndex();
+  const existed = map.has(acc.id);
+  map.set(acc.id, acc);
+  if (existed) {
+    const idx = state.accounts.findIndex((a) => a.id === acc.id);
+    if (idx !== -1) state.accounts[idx] = acc;
+    else state.accounts.push(acc);
+  } else {
+    state.accounts.push(acc);
+  }
+  indexedAccountsRef = state.accounts;
+  indexedAccountsLen = state.accounts.length;
 }
 
 export function upsertConversationLocal(conv: Conversation) {
-  const idx = state.conversations.findIndex((c) => c.id === conv.id);
-  if (idx === -1) state.conversations.push(conv);
-  else state.conversations[idx] = conv;
-  state.conversations.sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    return (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
-  });
+  const list = state.conversations;
+  const map = ensureConversationIndex();
+  const existed = map.has(conv.id);
+  map.set(conv.id, conv);
+
+  if (existed) {
+    const idx = list.findIndex((c) => c.id === conv.id);
+    if (idx !== -1) {
+      list[idx] = conv;
+      const okPrev = idx === 0 || compareConversations(list[idx - 1], conv) <= 0;
+      const okNext = idx === list.length - 1 || compareConversations(conv, list[idx + 1]) <= 0;
+      if (okPrev && okNext) return;
+      list.splice(idx, 1);
+    }
+  }
+
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareConversations(list[mid], conv) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  list.splice(lo, 0, conv);
+  indexedConvsRef = list;
+  indexedConvsLen = list.length;
 }
 
 export function appendMessageLocal(msg: ChatMessage, replaceLocalId?: string | null) {
   const list = state.messagesByConv[msg.convId] || [];
+  const msgIdStr = String(msg.id);
 
-  if (replaceLocalId && String(replaceLocalId) !== String(msg.id)) {
-    const rIdx = list.findIndex((m) => String(m.id) === String(replaceLocalId));
+  if (replaceLocalId && String(replaceLocalId) !== msgIdStr) {
+    const replaceStr = String(replaceLocalId);
+    const rIdx = list.findIndex((m) => String(m.id) === replaceStr);
     if (rIdx !== -1) list.splice(rIdx, 1);
   }
 
   if (msg.isSelf && !isTempLocalId(msg.id)) {
+    const msgTextTrim = String(msg.text || "").trim();
     const dupIdx = list.findIndex(
       (m) =>
         m.isSelf &&
-        String(m.id) !== String(msg.id) &&
+        String(m.id) !== msgIdStr &&
         ((msg.cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(msg.cliMsgId)) ||
           (isTempLocalId(m.id) &&
-            String(m.text || "").trim() === String(msg.text || "").trim() &&
+            String(m.text || "").trim() === msgTextTrim &&
             Math.abs((m.timestamp || 0) - (msg.timestamp || 0)) < 25000))
     );
     if (dupIdx !== -1) list.splice(dupIdx, 1);
   }
 
-  const idx = list.findIndex((m) => String(m.id) === String(msg.id));
+  const idx = list.findIndex((m) => String(m.id) === msgIdStr);
   if (idx === -1) {
-    list.push(msg);
-    list.sort((a, b) => a.timestamp - b.timestamp);
+    const len = list.length;
+    if (len === 0 || msg.timestamp >= list[len - 1].timestamp) {
+      list.push(msg);
+    } else {
+      let insertAt = len;
+      while (insertAt > 0 && list[insertAt - 1].timestamp > msg.timestamp) {
+        insertAt--;
+      }
+      list.splice(insertAt, 0, msg);
+    }
   } else {
     list[idx] = msg;
   }

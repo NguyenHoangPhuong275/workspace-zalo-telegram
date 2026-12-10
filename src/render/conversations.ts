@@ -1,6 +1,6 @@
 import { ICONS } from "../icons";
 import { accountById, formatTypingText, state } from "../state";
-import type { Conversation } from "../types";
+import type { Conversation, TelegramSearchResult } from "../types";
 import { escapeHtml, formatBadge, formatShortTime } from "../utils";
 import { renderAvatar } from "./avatar";
 
@@ -14,7 +14,7 @@ export function getConversationHeading(): string {
 }
 
 export function renderFilterPillsHtml(): string {
-  const folderEntries: { key: string; label: string; icon?: string }[] = [];
+  const folderEntries: { key: string; label: string }[] = [];
   if (state.railView !== "zalo") {
     for (const [accId, list] of Object.entries(state.foldersByAccount)) {
       if (state.selectedAccountId && state.selectedAccountId !== accId) continue;
@@ -26,12 +26,17 @@ export function renderFilterPillsHtml(): string {
       }
     }
   }
-  const archivedCount = state.conversations.filter(
-    (c) =>
+
+  let archivedCount = 0;
+  for (const c of state.conversations) {
+    if (
       c.isArchived &&
       (!state.selectedAccountId || c.accountId === state.selectedAccountId) &&
       (state.railView !== "zalo" || c.platform === "zalo")
-  ).length;
+    ) {
+      archivedCount++;
+    }
+  }
 
   const foldersHtml =
     folderEntries.length > 0 || archivedCount > 0
@@ -65,9 +70,94 @@ export function renderFilterPillsHtml(): string {
   `;
 }
 
+function renderConversationItem(c: Conversation, hasMultipleAccounts: boolean, hasQuery: boolean): string {
+  const acc = accountById(c.accountId);
+  const isActive = state.selectedConvId === c.id;
+  const typingText = formatTypingText(state.typingByConv[c.id], c.threadType !== "user");
+  const tagsHtml = (c.tags || [])
+    .map((t) => `<span class="user-tag">${escapeHtml(t)}</span>`)
+    .join("");
+
+  const previewInner = typingText
+    ? `<span class="conv-typing-text"><span class="typing-dots sm"><i></i><i></i><i></i></span><span>${escapeHtml(typingText)}</span></span>`
+    : c.lastMessageSender && c.threadType !== "user"
+      ? `<span class="conv-preview-sender">${escapeHtml(c.lastMessageSender)}: </span>${escapeHtml(c.lastMessageText || "Chưa có tin nhắn")}`
+      : escapeHtml(c.lastMessageText || (c.username ? `@${c.username}` : "Chưa có tin nhắn"));
+
+  const badgeHtml =
+    c.unreadCount > 0
+      ? `<span class="count-badge ${c.isMuted || c.isArchived ? "muted" : "unread"}">${formatBadge(c.unreadCount)}</span>`
+      : c.pinned
+        ? `<span class="conv-pin-icon" title="Đã ghim">${ICONS.pin}</span>`
+        : "";
+
+  const metaBadges = [
+    hasMultipleAccounts ? `<span class="account-tag">${escapeHtml(acc?.label || c.platform)}</span>` : "",
+    c.isBot ? `<span class="bot-tag">BOT</span>` : "",
+    c.isArchived ? `<span class="archive-tag">Lưu trữ</span>` : "",
+    hasQuery && c.username ? `<span class="handle-tag">@${escapeHtml(c.username)}</span>` : "",
+    tagsHtml,
+  ]
+    .filter(Boolean)
+    .join("");
+
+  const convId = escapeHtml(c.id);
+  return `
+    <button class="conv-item ${isActive ? "active" : ""}" data-platform="${c.platform}" data-action="select-conv" data-conv-id="${convId}">
+      <span class="conv-active-bar"></span>
+      ${renderAvatar(c.title, c.avatar, c.platform, { size: "lg", seed: c.peerId, isOnline: Boolean(c.isOnline) })}
+      <div class="conv-body">
+        <div class="conv-top-row">
+          <span class="conv-title-wrap">
+            <span class="conv-title">${escapeHtml(c.title)}</span>
+            ${c.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
+            ${c.isMuted ? `<span class="conv-muted-icon" title="Đã tắt thông báo">${ICONS.muted}</span>` : ""}
+          </span>
+          <span class="conv-time">${escapeHtml(formatShortTime(c.lastMessageAt))}</span>
+        </div>
+        <div class="conv-preview-row">
+          <span class="conv-preview" data-conv-preview="${convId}">${previewInner}</span>
+          ${badgeHtml}
+        </div>
+        ${metaBadges ? `<div class="conv-meta-row">${metaBadges}</div>` : ""}
+      </div>
+    </button>
+  `;
+}
+
+function renderRemoteMatchItem(r: TelegramSearchResult): string {
+  return `
+    <button
+      class="conv-item"
+      data-action="open-search-result"
+      data-account-id="${escapeHtml(r.accountId)}"
+      data-peer-id="${escapeHtml(r.peerId)}"
+    >
+      ${renderAvatar(r.title, r.avatar, "telegram", { size: "lg", seed: r.peerId, isOnline: false })}
+      <div class="conv-body">
+        <div class="conv-top-row">
+          <span class="conv-title-wrap">
+            <span class="conv-title">${escapeHtml(r.title)}</span>
+            ${r.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
+          </span>
+        </div>
+        <div class="conv-preview-row">
+          <span class="conv-preview">${r.username ? `@${escapeHtml(r.username)}` : r.isBot ? "Bot Telegram" : "Hội thoại Telegram"}</span>
+        </div>
+        <div class="conv-meta-row">
+          ${r.isBot ? `<span class="bot-tag">BOT</span>` : ""}
+          <span class="account-tag">${r.isGlobal ? "Toàn cầu" : "Telegram"}</span>
+        </div>
+      </div>
+    </button>
+  `;
+}
+
 export function renderConversationListHtml(list: Conversation[]): string {
   const query = state.searchQuery.trim();
-  const visibleList = query ? list.slice(0, 200) : list.slice(0, state.convRenderLimit);
+  const hasQuery = Boolean(query);
+  const visibleList = hasQuery ? list.slice(0, 200) : list.slice(0, state.convRenderLimit);
+  const hasMultipleAccounts = state.accounts.length > 1;
   const localIds = new Set(visibleList.map((c) => c.id));
   const remoteMatches =
     query.length >= 2 && state.railView !== "zalo"
@@ -75,100 +165,16 @@ export function renderConversationListHtml(list: Conversation[]): string {
       : [];
 
   const localHtml = visibleList
-    .map((c) => {
-      const acc = accountById(c.accountId);
-      const isActive = state.selectedConvId === c.id;
-      const typingText = formatTypingText(state.typingByConv[c.id], c.threadType !== "user");
-      const tagsHtml = (c.tags || [])
-        .map((t) => `<span class="user-tag">${escapeHtml(t)}</span>`)
-        .join("");
-
-      const previewInner = typingText
-        ? `<span class="conv-typing-text"><span class="typing-dots sm"><i></i><i></i><i></i></span><span>${escapeHtml(typingText)}</span></span>`
-        : c.lastMessageSender && c.threadType !== "user"
-          ? `<span class="conv-preview-sender">${escapeHtml(c.lastMessageSender)}: </span>${escapeHtml(c.lastMessageText || "Chưa có tin nhắn")}`
-          : escapeHtml(c.lastMessageText || (c.username ? `@${c.username}` : "Chưa có tin nhắn"));
-
-      const badgeHtml =
-        c.unreadCount > 0
-          ? `<span class="count-badge ${c.isMuted || c.isArchived ? "muted" : "unread"}">${formatBadge(c.unreadCount)}</span>`
-          : c.pinned
-            ? `<span class="conv-pin-icon" title="Đã ghim">${ICONS.pin}</span>`
-            : "";
-
-      const metaBadges = [
-        state.accounts.length > 1
-          ? `<span class="account-tag">${escapeHtml(acc?.label || c.platform)}</span>`
-          : "",
-        c.isBot ? `<span class="bot-tag">BOT</span>` : "",
-        c.isArchived ? `<span class="archive-tag">Lưu trữ</span>` : "",
-        query && c.username ? `<span class="handle-tag">@${escapeHtml(c.username)}</span>` : "",
-        tagsHtml,
-      ]
-        .filter(Boolean)
-        .join("");
-
-      return `
-        <button class="conv-item ${isActive ? "active" : ""}" data-platform="${c.platform}" data-action="select-conv" data-conv-id="${escapeHtml(c.id)}">
-          <span class="conv-active-bar"></span>
-          ${renderAvatar(c.title, c.avatar, c.platform, { size: "lg", seed: c.peerId, isOnline: Boolean(c.isOnline) })}
-          <div class="conv-body">
-            <div class="conv-top-row">
-              <span class="conv-title-wrap">
-                <span class="conv-title">${escapeHtml(c.title)}</span>
-                ${c.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
-                ${c.isMuted ? `<span class="conv-muted-icon" title="Đã tắt thông báo">${ICONS.muted}</span>` : ""}
-              </span>
-              <span class="conv-time">${escapeHtml(formatShortTime(c.lastMessageAt))}</span>
-            </div>
-            <div class="conv-preview-row">
-              <span class="conv-preview" data-conv-preview="${escapeHtml(c.id)}">${previewInner}</span>
-              ${badgeHtml}
-            </div>
-            ${metaBadges ? `<div class="conv-meta-row">${metaBadges}</div>` : ""}
-          </div>
-        </button>
-      `;
-    })
+    .map((c) => renderConversationItem(c, hasMultipleAccounts, hasQuery))
     .join("");
 
   let remoteHtml = "";
   if (query.length >= 2 && state.railView !== "zalo" && (remoteMatches.length > 0 || state.remoteSearchLoading)) {
-    const rows = remoteMatches
-      .map(
-        (r) => `
-          <button
-            class="conv-item"
-            data-action="open-search-result"
-            data-account-id="${escapeHtml(r.accountId)}"
-            data-peer-id="${escapeHtml(r.peerId)}"
-          >
-            ${renderAvatar(r.title, r.avatar, "telegram", { size: "lg", seed: r.peerId, isOnline: false })}
-            <div class="conv-body">
-              <div class="conv-top-row">
-                <span class="conv-title-wrap">
-                  <span class="conv-title">${escapeHtml(r.title)}</span>
-                  ${r.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
-                </span>
-              </div>
-              <div class="conv-preview-row">
-                <span class="conv-preview">${r.username ? `@${escapeHtml(r.username)}` : r.isBot ? "Bot Telegram" : "Hội thoại Telegram"}</span>
-              </div>
-              <div class="conv-meta-row">
-                ${r.isBot ? `<span class="bot-tag">BOT</span>` : ""}
-                <span class="account-tag">${r.isGlobal ? "Toàn cầu" : "Telegram"}</span>
-              </div>
-            </div>
-          </button>
-        `
-      )
-      .join("");
-
     remoteHtml = `
       <div class="conv-section-divider">
         <span>Kết quả từ máy chủ Telegram${state.remoteSearchLoading ? " · Đang tìm..." : ` (${remoteMatches.length})`}</span>
       </div>
-      ${rows}
+      ${remoteMatches.map(renderRemoteMatchItem).join("")}
     `;
   }
 

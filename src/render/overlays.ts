@@ -3,121 +3,126 @@ import { accountById, state } from "../state";
 import { escapeHtml } from "../utils";
 import { renderAvatar } from "./avatar";
 
-export function renderModalHtml(): string {
-  if (state.botAlert) {
-    return `
-      <div class="modal-scrim" id="bot-alert-scrim">
-        <div class="modal-card bot-alert-card" role="alertdialog" aria-modal="true">
-          <div class="modal-header">
-            <span class="modal-title">${escapeHtml(state.botAlert.title || "Thông báo từ Bot")}</span>
-            <button class="icon-btn" data-action="close-bot-alert" title="Đóng">${ICONS.close}</button>
-          </div>
-          <div class="modal-body">
-            <div class="bot-alert-text">${escapeHtml(state.botAlert.message)}</div>
-            <button class="btn-primary accent-telegram" data-action="close-bot-alert">OK</button>
-          </div>
+const LIGHTBOX_TIME_FMT = new Intl.DateTimeFormat("vi-VN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  day: "2-digit",
+  month: "2-digit",
+  hour12: false,
+});
+
+function renderBotAlertModal(): string {
+  if (!state.botAlert) return "";
+  return `
+    <div class="modal-scrim" id="bot-alert-scrim">
+      <div class="modal-card bot-alert-card" role="alertdialog" aria-modal="true">
+        <div class="modal-header">
+          <span class="modal-title">${escapeHtml(state.botAlert.title || "Thông báo từ Bot")}</span>
+          <button class="icon-btn" data-action="close-bot-alert" title="Đóng">${ICONS.close}</button>
+        </div>
+        <div class="modal-body">
+          <div class="bot-alert-text">${escapeHtml(state.botAlert.message)}</div>
+          <button class="btn-primary accent-telegram" data-action="close-bot-alert">OK</button>
         </div>
       </div>
-    `;
-  }
+    </div>
+  `;
+}
 
-  if (state.forwardModal.open) {
-    const fm = state.forwardModal;
-    const q = fm.search.trim().toLowerCase();
-    const candidates = state.conversations
-      .filter((c) => {
-        if (c.canSend === false) return false;
-        if (!q) return true;
-        return (
-          c.title.toLowerCase().includes(q) ||
-          (c.username || "").toLowerCase().includes(q)
-        );
-      })
-      .slice(0, 60);
-    const selSet = new Set(fm.selectedConvIds);
+function renderForwardModal(): string {
+  const fm = state.forwardModal;
+  const q = fm.search.trim().toLowerCase();
+  const candidates = state.conversations
+    .filter((c) => {
+      if (c.canSend === false) return false;
+      if (!q) return true;
+      return c.title.toLowerCase().includes(q) || (c.username || "").toLowerCase().includes(q);
+    })
+    .slice(0, 60);
+  const selSet = new Set(fm.selectedConvIds);
 
-    return `
-      <div class="modal-scrim" id="forward-scrim">
-        <div class="modal-card forward-modal-card" role="dialog" aria-modal="true" aria-label="Chuyển tiếp tin nhắn">
-          <div class="modal-header">
-            <span class="modal-title">Chuyển tiếp tin nhắn (${fm.selectedConvIds.length})</span>
-            <button class="icon-btn" data-action="close-forward" title="Đóng">${ICONS.close}</button>
+  return `
+    <div class="modal-scrim" id="forward-scrim">
+      <div class="modal-card forward-modal-card" role="dialog" aria-modal="true" aria-label="Chuyển tiếp tin nhắn">
+        <div class="modal-header">
+          <span class="modal-title">Chuyển tiếp tin nhắn (${fm.selectedConvIds.length})</span>
+          <button class="icon-btn" data-action="close-forward" title="Đóng">${ICONS.close}</button>
+        </div>
+        <div class="modal-body">
+          ${fm.text ? `<div class="forward-preview-box">${escapeHtml(fm.text.slice(0, 180))}</div>` : ""}
+          <input
+            id="forward-search-input"
+            class="field-input"
+            type="text"
+            placeholder="Tìm hội thoại Zalo hoặc Telegram để chuyển tiếp..."
+            value="${escapeHtml(fm.search)}"
+          />
+          <div class="forward-list">
+            ${candidates
+              .map((c) => {
+                const acc = accountById(c.accountId);
+                const checked = selSet.has(c.id);
+                return `
+                  <button class="forward-item ${checked ? "selected" : ""}" data-action="toggle-forward-target" data-conv-id="${escapeHtml(c.id)}">
+                    ${renderAvatar(c.title, c.avatar, c.platform, { size: "sm", seed: c.peerId })}
+                    <div class="forward-item-meta">
+                      <div class="forward-item-title">${escapeHtml(c.title)}</div>
+                      <div class="forward-item-sub">${c.platform === "zalo" ? "Zalo" : "Telegram"}${acc ? ` · ${escapeHtml(acc.label)}` : ""}</div>
+                    </div>
+                    <span class="forward-check">${checked ? ICONS.check : ""}</span>
+                  </button>
+                `;
+              })
+              .join("")}
           </div>
-          <div class="modal-body">
-            ${fm.text ? `<div class="forward-preview-box">${escapeHtml(fm.text.slice(0, 180))}</div>` : ""}
+          <button
+            class="btn-primary accent-telegram"
+            data-action="confirm-forward"
+            ${fm.selectedConvIds.length === 0 || fm.sending ? "disabled" : ""}
+          >
+            ${fm.sending ? "Đang chuyển tiếp..." : `Chuyển tiếp tới ${fm.selectedConvIds.length} hội thoại`}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderNewChatModal(): string {
+  const nm = state.newChatModal;
+  return `
+    <div class="modal-scrim" id="new-chat-scrim">
+      <div class="modal-card new-chat-card" role="dialog" aria-modal="true" aria-label="Bắt đầu hội thoại mới">
+        <div class="modal-header">
+          <span class="modal-title">Bắt đầu trò chuyện mới</span>
+          <button class="icon-btn" data-action="close-new-chat" title="Đóng">${ICONS.close}</button>
+        </div>
+        <div class="modal-body">
+          <div class="method-tabs">
+            <button class="method-tab ${nm.platform === "telegram" ? "active" : ""}" data-action="set-new-chat-platform" data-platform="telegram">Telegram (@username)</button>
+            <button class="method-tab ${nm.platform === "zalo" ? "active" : ""}" data-action="set-new-chat-platform" data-platform="zalo">Zalo (Số điện thoại)</button>
+          </div>
+          <div class="field-group">
+            <label class="field-label">${nm.platform === "telegram" ? "Username hoặc liên kết t.me" : "Số điện thoại Zalo"}</label>
             <input
-              id="forward-search-input"
+              id="new-chat-query-input"
               class="field-input"
               type="text"
-              placeholder="Tìm hội thoại Zalo hoặc Telegram để chuyển tiếp..."
-              value="${escapeHtml(fm.search)}"
+              placeholder="${nm.platform === "telegram" ? "VD: @BotFather hoặc t.me/nokia241186bot" : "VD: 0912345678"}"
+              value="${escapeHtml(nm.query)}"
             />
-            <div class="forward-list">
-              ${candidates
-                .map((c) => {
-                  const acc = accountById(c.accountId);
-                  const checked = selSet.has(c.id);
-                  return `
-                    <button class="forward-item ${checked ? "selected" : ""}" data-action="toggle-forward-target" data-conv-id="${escapeHtml(c.id)}">
-                      ${renderAvatar(c.title, c.avatar, c.platform, { size: "sm", seed: c.peerId })}
-                      <div class="forward-item-meta">
-                        <div class="forward-item-title">${escapeHtml(c.title)}</div>
-                        <div class="forward-item-sub">${c.platform === "zalo" ? "Zalo" : "Telegram"}${acc ? ` · ${escapeHtml(acc.label)}` : ""}</div>
-                      </div>
-                      <span class="forward-check">${checked ? ICONS.check : ""}</span>
-                    </button>
-                  `;
-                })
-                .join("")}
-            </div>
-            <button
-              class="btn-primary accent-telegram"
-              data-action="confirm-forward"
-              ${fm.selectedConvIds.length === 0 || fm.sending ? "disabled" : ""}
-            >
-              ${fm.sending ? "Đang chuyển tiếp..." : `Chuyển tiếp tới ${fm.selectedConvIds.length} hội thoại`}
-            </button>
           </div>
+          ${nm.error ? `<div class="notice-box error">${escapeHtml(nm.error)}</div>` : ""}
+          <button class="btn-primary ${nm.platform === "zalo" ? "accent-zalo" : "accent-telegram"}" data-action="submit-new-chat" ${nm.busy ? "disabled" : ""}>
+            ${nm.busy ? "Đang tìm kiếm..." : "Tìm & Mở cuộc trò chuyện"}
+          </button>
         </div>
       </div>
-    `;
-  }
+    </div>
+  `;
+}
 
-  if (state.newChatModal.open) {
-    const nm = state.newChatModal;
-    return `
-      <div class="modal-scrim" id="new-chat-scrim">
-        <div class="modal-card new-chat-card" role="dialog" aria-modal="true" aria-label="Bắt đầu hội thoại mới">
-          <div class="modal-header">
-            <span class="modal-title">Bắt đầu trò chuyện mới</span>
-            <button class="icon-btn" data-action="close-new-chat" title="Đóng">${ICONS.close}</button>
-          </div>
-          <div class="modal-body">
-            <div class="method-tabs">
-              <button class="method-tab ${nm.platform === "telegram" ? "active" : ""}" data-action="set-new-chat-platform" data-platform="telegram">Telegram (@username)</button>
-              <button class="method-tab ${nm.platform === "zalo" ? "active" : ""}" data-action="set-new-chat-platform" data-platform="zalo">Zalo (Số điện thoại)</button>
-            </div>
-            <div class="field-group">
-              <label class="field-label">${nm.platform === "telegram" ? "Username hoặc liên kết t.me" : "Số điện thoại Zalo"}</label>
-              <input
-                id="new-chat-query-input"
-                class="field-input"
-                type="text"
-                placeholder="${nm.platform === "telegram" ? "VD: @BotFather hoặc t.me/nokia241186bot" : "VD: 0912345678"}"
-                value="${escapeHtml(nm.query)}"
-              />
-            </div>
-            ${nm.error ? `<div class="notice-box error">${escapeHtml(nm.error)}</div>` : ""}
-            <button class="btn-primary ${nm.platform === "zalo" ? "accent-zalo" : "accent-telegram"}" data-action="submit-new-chat" ${nm.busy ? "disabled" : ""}>
-              ${nm.busy ? "Đang tìm kiếm..." : "Tìm & Mở cuộc trò chuyện"}
-            </button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  if (!state.modal.open) return "";
+function renderAddAccountModal(): string {
   const m = state.modal;
   const flow = m.flow;
 
@@ -235,6 +240,14 @@ export function renderModalHtml(): string {
   `;
 }
 
+export function renderModalHtml(): string {
+  if (state.botAlert) return renderBotAlertModal();
+  if (state.forwardModal.open) return renderForwardModal();
+  if (state.newChatModal.open) return renderNewChatModal();
+  if (!state.modal.open) return "";
+  return renderAddAccountModal();
+}
+
 export function renderLightboxHtml(): string {
   const lb = state.lightbox;
   if (!lb.open || lb.items.length === 0) return "";
@@ -245,15 +258,7 @@ export function renderLightboxHtml(): string {
   const zoomPct = Math.round(lb.zoom * 100);
   const canPrev = idx > 0;
   const canNext = idx < lb.items.length - 1;
-  const timeStr = cur.timestamp
-    ? new Date(cur.timestamp).toLocaleString("vi-VN", {
-        hour: "2-digit",
-        minute: "2-digit",
-        day: "2-digit",
-        month: "2-digit",
-        hour12: false,
-      })
-    : "";
+  const timeStr = cur.timestamp ? LIGHTBOX_TIME_FMT.format(cur.timestamp) : "";
   const dimText =
     lb.naturalWidth > 0 && lb.naturalHeight > 0 ? `${lb.naturalWidth}×${lb.naturalHeight}` : "";
 

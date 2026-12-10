@@ -7,6 +7,10 @@ export async function bridgeCall<T = unknown>(
   return await invoke<T>("bridge_call", { method, params });
 }
 
+function tgAction(accountId: string, method: string, args: unknown[] = []): Promise<void> {
+  return invoke<void>("telegram_action", { accountId, method, args });
+}
+
 export const telegramApi = {
   ensureWebview: (accountId: string) => invoke<void>("ensure_account_webview", { accountId }),
   closeWebview: (accountId: string) => invoke<void>("close_account_webview", { accountId }),
@@ -61,40 +65,39 @@ export const telegramApi = {
       username,
       startParam: startParam || "",
     }),
-  action: (accountId: string, method: string, args: unknown[] = []) =>
-    invoke<void>("telegram_action", { accountId, method, args }),
+  action: tgAction,
   fetchOlderHistory: (accountId: string, peerId: string, offsetId: string, limit = 40) =>
-    invoke<void>("telegram_action", { accountId, method: "fetchOlderHistory", args: [peerId, offsetId, limit] }),
+    tgAction(accountId, "fetchOlderHistory", [peerId, offsetId, limit]),
   editMessage: (accountId: string, peerId: string, messageId: string, newText: string) =>
-    invoke<void>("telegram_action", { accountId, method: "editMessage", args: [peerId, messageId, newText] }),
+    tgAction(accountId, "editMessage", [peerId, messageId, newText]),
   deleteMessages: (accountId: string, peerId: string, messageIds: string[], deleteForAll: boolean) =>
-    invoke<void>("telegram_action", { accountId, method: "deleteMessages", args: [peerId, messageIds, deleteForAll] }),
+    tgAction(accountId, "deleteMessages", [peerId, messageIds, deleteForAll]),
   forwardMessages: (accountId: string, fromPeerId: string, toPeerId: string, messageIds: string[]) =>
-    invoke<void>("telegram_action", { accountId, method: "forwardMessages", args: [fromPeerId, toPeerId, messageIds] }),
+    tgAction(accountId, "forwardMessages", [fromPeerId, toPeerId, messageIds]),
   pinMessage: (accountId: string, peerId: string, messageId: string, isUnpin: boolean) =>
-    invoke<void>("telegram_action", { accountId, method: "pinMessage", args: [peerId, messageId, isUnpin] }),
+    tgAction(accountId, "pinMessage", [peerId, messageId, isUnpin]),
   fetchPinnedMessages: (accountId: string, peerId: string) =>
-    invoke<void>("telegram_action", { accountId, method: "fetchPinnedMessages", args: [peerId] }),
+    tgAction(accountId, "fetchPinnedMessages", [peerId]),
   toggleChatPinned: (accountId: string, peerId: string, pinned: boolean) =>
-    invoke<void>("telegram_action", { accountId, method: "toggleChatPinned", args: [peerId, pinned] }),
+    tgAction(accountId, "toggleChatPinned", [peerId, pinned]),
   setChatMuted: (accountId: string, peerId: string, mute: boolean) =>
-    invoke<void>("telegram_action", { accountId, method: "setChatMuted", args: [peerId, mute] }),
+    tgAction(accountId, "setChatMuted", [peerId, mute]),
   toggleChatArchived: (accountId: string, peerId: string, archived: boolean) =>
-    invoke<void>("telegram_action", { accountId, method: "toggleChatArchived", args: [peerId, archived] }),
+    tgAction(accountId, "toggleChatArchived", [peerId, archived]),
   markChatUnread: (accountId: string, peerId: string, unread: boolean) =>
-    invoke<void>("telegram_action", { accountId, method: "markChatUnread", args: [peerId, unread] }),
+    tgAction(accountId, "markChatUnread", [peerId, unread]),
   searchMessagesInChat: (accountId: string, peerId: string, query: string, filterType = "text") =>
-    invoke<void>("telegram_action", { accountId, method: "searchMessagesInChat", args: [peerId, query, filterType] }),
+    tgAction(accountId, "searchMessagesInChat", [peerId, query, filterType]),
   fetchChatInfo: (accountId: string, peerId: string) =>
-    invoke<void>("telegram_action", { accountId, method: "fetchChatInfo", args: [peerId] }),
+    tgAction(accountId, "fetchChatInfo", [peerId]),
   fetchChatFolders: (accountId: string) =>
-    invoke<void>("telegram_action", { accountId, method: "fetchChatFolders", args: [] }),
+    tgAction(accountId, "fetchChatFolders", []),
   sendTyping: (accountId: string, peerId: string) =>
-    invoke<void>("telegram_action", { accountId, method: "sendTyping", args: [peerId] }),
+    tgAction(accountId, "sendTyping", [peerId]),
   setOnline: (accountId: string, isOnline: boolean) =>
-    invoke<void>("telegram_action", { accountId, method: "setOnline", args: [isOnline] }),
+    tgAction(accountId, "setOnline", [isOnline]),
   fetchFullMedia: (accountId: string, peerId: string, msgId: string) =>
-    invoke<void>("telegram_action", { accountId, method: "fetchFullMedia", args: [peerId, msgId] }),
+    tgAction(accountId, "fetchFullMedia", [peerId, msgId]),
 };
 
 export async function stageUploadFile(filename: string, bytes: number[]) {

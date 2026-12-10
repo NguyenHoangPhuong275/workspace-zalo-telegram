@@ -21,11 +21,12 @@ export function renderAvatar(
   const sizeClass = size === "default" ? "" : ` size-${size}`;
   const badgeSvg = platform === "zalo" ? ICONS.zaloMark : ICONS.telegramMark;
   const imgTag = avatarUrl
-    ? `<img src="${escapeHtml(avatarUrl)}" alt="" decoding="async" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%;" onerror="this.remove()" />`
+    ? `<img class="avatar-img" src="${escapeHtml(avatarUrl)}" alt="" decoding="async" onerror="this.remove()" />`
     : "";
+
   return `
     <div class="avatar${sizeClass}">
-      <div class="avatar-inner" style="position:relative;background:${pal.bg}">
+      <div class="avatar-inner" style="--avatar-bg:${pal.bg}">
         <span class="avatar-initials">${escapeHtml(initials(title))}</span>
         ${imgTag}
       </div>

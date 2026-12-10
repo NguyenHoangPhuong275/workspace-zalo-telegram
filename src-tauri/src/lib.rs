@@ -4,24 +4,30 @@ pub mod sidecar;
 pub mod webview_host;
 
 use crate::config::{
-    is_safe_media_key, is_valid_webview_account_id, media_cache_dir, mime_from_media_key,
-    resolve_base_data_dir, sidecar_data_dir, DATA_DIR_ENV_VAR, NO_AUTO_RECONNECT_ENV_VAR,
+    is_debug_enabled, is_safe_media_key, is_valid_webview_account_id, media_cache_dir,
+    media_url_for_key, mime_from_media_key, resolve_base_data_dir, sidecar_data_dir,
+    write_cached_media, DATA_DIR_ENV_VAR, MAX_MEDIA_BYTES, NO_AUTO_RECONNECT_ENV_VAR,
 };
 use crate::sidecar::{resolve_default_paths, SidecarState};
 use crate::webview_host::{setup_main_window, WebviewHostState};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tauri::{http, Manager, RunEvent};
+use tauri::{http, Manager, RunEvent, UriSchemeContext};
 
-const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
 const MEDIA_CACHE_LIMIT_BYTES: u64 = 200 * 1024 * 1024;
 const MEDIA_CACHE_TARGET_BYTES: u64 = 160 * 1024 * 1024;
 const MEDIA_CACHE_LIMIT_FILES: usize = 1500;
 const MEDIA_CACHE_TARGET_FILES: usize = 1200;
 
-fn ztsync_response(status: u16, body: Vec<u8>, content_type: &'static str) -> http::Response<Vec<u8>> {
+fn ztsync_response(
+    status: u16,
+    body: Vec<u8>,
+    content_type: &'static str,
+) -> http::Response<Vec<u8>> {
     http::Response::builder()
         .status(status)
         .header("Access-Control-Allow-Origin", "https://web.telegram.org")
@@ -32,60 +38,216 @@ fn ztsync_response(status: u16, body: Vec<u8>, content_type: &'static str) -> ht
         .unwrap_or_else(|_| http::Response::new(Vec::new()))
 }
 
-fn ztmedia_response(status: u16, body: Vec<u8>, content_type: &'static str) -> http::Response<Vec<u8>> {
+fn ztmedia_builder(status: u16, content_type: &'static str) -> http::response::Builder {
+    let cache_control = if status == 200 || status == 206 {
+        "public, max-age=604800"
+    } else {
+        "no-store"
+    };
     http::Response::builder()
         .status(status)
         .header("Access-Control-Allow-Origin", "*")
         .header("Accept-Ranges", "bytes")
-        .header("Cache-Control", "public, max-age=604800")
+        .header("Cache-Control", cache_control)
         .header("Content-Type", content_type)
+}
+
+fn ztmedia_response(
+    status: u16,
+    body: Vec<u8>,
+    content_type: &'static str,
+) -> http::Response<Vec<u8>> {
+    let len = body.len();
+    ztmedia_builder(status, content_type)
+        .header("Content-Length", len)
         .body(body)
         .unwrap_or_else(|_| http::Response::new(Vec::new()))
 }
 
-fn serve_media_bytes(
-    bytes: Vec<u8>,
+/// Parses a single HTTP `Range: bytes=...` spec against `total` bytes into an
+/// inclusive `(start, end)` range. Supports `start-end`, open-ended `start-`,
+/// and suffix `-len` ranges.
+pub fn parse_byte_range(range_header: Option<&str>, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let raw = range_header?.trim().strip_prefix("bytes=")?;
+    if raw.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = raw.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if start_s.is_empty() {
+        let suffix = end_s.parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        return Some((total.saturating_sub(suffix), total - 1));
+    }
+
+    let start = start_s.parse::<u64>().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total - 1
+    } else {
+        end_s.parse::<u64>().ok()?.min(total - 1)
+    };
+    (end >= start).then_some((start, end))
+}
+
+/// Serves a cached media file with zero-copy Range 206 seeking so partial video/audio
+/// requests only read the requested byte window from disk.
+pub fn serve_media_file(
+    path: &Path,
     content_type: &'static str,
     range_header: Option<&str>,
 ) -> http::Response<Vec<u8>> {
-    let total = bytes.len();
-    if let Some(raw) = range_header.and_then(|s| s.strip_prefix("bytes=")) {
-        if let Some((start_s, end_s)) = raw.split_once('-') {
-            if let Ok(start) = start_s.trim().parse::<usize>() {
-                if start < total {
-                    let end = end_s
-                        .trim()
-                        .parse::<usize>()
-                        .ok()
-                        .map(|e| e.min(total - 1))
-                        .unwrap_or(total - 1);
-                    if end >= start {
-                        let slice = bytes[start..=end].to_vec();
-                        return http::Response::builder()
-                            .status(206)
-                            .header("Access-Control-Allow-Origin", "*")
-                            .header("Accept-Ranges", "bytes")
-                            .header("Cache-Control", "public, max-age=604800")
-                            .header("Content-Type", content_type)
-                            .header("Content-Range", format!("bytes {start}-{end}/{total}"))
-                            .header("Content-Length", slice.len().to_string())
-                            .body(slice)
-                            .unwrap_or_else(|_| http::Response::new(Vec::new()));
-                    }
-                }
+    let Ok(mut file) = File::open(path) else {
+        return ztmedia_response(404, b"not_found".to_vec(), "text/plain");
+    };
+    let Ok(meta) = file.metadata() else {
+        return ztmedia_response(404, b"not_found".to_vec(), "text/plain");
+    };
+    if !meta.is_file() {
+        return ztmedia_response(404, b"not_found".to_vec(), "text/plain");
+    }
+
+    let total = meta.len();
+    if let Some((start, end)) = parse_byte_range(range_header, total) {
+        let want = end - start + 1;
+        if let Ok(want_usize) = usize::try_from(want) {
+            if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+                return ztmedia_response(500, b"read_failed".to_vec(), "text/plain");
             }
+            let mut buf = Vec::with_capacity(want_usize);
+            if file.take(want).read_to_end(&mut buf).is_err() {
+                return ztmedia_response(500, b"read_failed".to_vec(), "text/plain");
+            }
+            if buf.is_empty() {
+                return ztmedia_response(404, b"not_found".to_vec(), "text/plain");
+            }
+            let actual_end = start + buf.len() as u64 - 1;
+            let len = buf.len();
+            return ztmedia_builder(206, content_type)
+                .header("Content-Range", format!("bytes {start}-{actual_end}/{total}"))
+                .header("Content-Length", len)
+                .body(buf)
+                .unwrap_or_else(|_| http::Response::new(Vec::new()));
         }
     }
-    ztmedia_response(200, bytes, content_type)
+
+    let mut buf = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+    if file.read_to_end(&mut buf).is_err() {
+        return ztmedia_response(500, b"read_failed".to_vec(), "text/plain");
+    }
+    ztmedia_response(200, buf, content_type)
 }
 
-/// Evicts oldest non-avatar cache files (`m_*`, `lib_*`, `up_*`) when media cache
-/// exceeds size or file-count caps. Preserves `av_*` avatar files.
-pub fn prune_media_cache(dir: &Path) {
+fn handle_ztmedia_request<R: tauri::Runtime>(
+    ctx: UriSchemeContext<'_, R>,
+    request: http::Request<Vec<u8>>,
+) -> http::Response<Vec<u8>> {
+    if request.method() == http::Method::OPTIONS {
+        return ztmedia_response(204, Vec::new(), "text/plain");
+    }
+    let key = request.uri().path().trim_start_matches('/');
+    if !is_safe_media_key(key) {
+        return ztmedia_response(400, b"invalid_key".to_vec(), "text/plain");
+    }
+    let Some(host) = ctx.app_handle().try_state::<Arc<WebviewHostState>>() else {
+        return ztmedia_response(503, b"not_ready".to_vec(), "text/plain");
+    };
+    let path = host.media_cache_dir.join(key);
+    let range_hdr = request.headers().get("range").and_then(|v| v.to_str().ok());
+    serve_media_file(&path, mime_from_media_key(key), range_hdr)
+}
+
+fn handle_ztsync_request<R: tauri::Runtime>(
+    ctx: UriSchemeContext<'_, R>,
+    request: http::Request<Vec<u8>>,
+) -> http::Response<Vec<u8>> {
+    if request.method() == http::Method::OPTIONS {
+        return ztsync_response(204, Vec::new(), "text/plain");
+    }
+    let account_id = ctx.webview_label();
+    if !is_valid_webview_account_id(account_id) {
+        return ztsync_response(403, b"forbidden".to_vec(), "text/plain");
+    }
+
+    let req_path = request.uri().path();
+    if req_path == "/debug" {
+        if is_debug_enabled() {
+            let msg = String::from_utf8_lossy(request.body());
+            eprintln!("[tg-bridge:{account_id}] {msg}");
+        }
+        return ztsync_response(200, b"ok".to_vec(), "text/plain");
+    }
+
+    if let Some(key) = req_path.strip_prefix("/media/") {
+        if !is_safe_media_key(key) {
+            return ztsync_response(400, b"invalid_key".to_vec(), "text/plain");
+        }
+        let Some(host) = ctx.app_handle().try_state::<Arc<WebviewHostState>>() else {
+            return ztsync_response(503, b"not_ready".to_vec(), "text/plain");
+        };
+        if request.method() == http::Method::GET {
+            let file_path = host.media_cache_dir.join(key);
+            return match std::fs::read(&file_path) {
+                Ok(bytes) => ztsync_response(200, bytes, mime_from_media_key(key)),
+                Err(_) => ztsync_response(404, b"not_found".to_vec(), "text/plain"),
+            };
+        }
+        let body = request.body();
+        if body.is_empty() || body.len() > MAX_MEDIA_BYTES {
+            return ztsync_response(413, b"invalid_size".to_vec(), "text/plain");
+        }
+        return match write_cached_media(&host.media_cache_dir, key, body) {
+            Ok(_) => ztsync_response(
+                200,
+                media_url_for_key(key).into_bytes(),
+                "text/plain; charset=utf-8",
+            ),
+            Err(_) => ztsync_response(500, b"write_failed".to_vec(), "text/plain"),
+        };
+    }
+
+    let Ok(data) = serde_json::from_slice::<Value>(request.body()) else {
+        return ztsync_response(400, b"bad_json".to_vec(), "text/plain");
+    };
+    if let Some(sidecar) = ctx.app_handle().try_state::<Arc<SidecarState>>() {
+        let sidecar = Arc::clone(&sidecar);
+        let account_id = account_id.to_owned();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(mgr) = sidecar.get(Duration::from_secs(15)) {
+                let _ = mgr.call(
+                    "telegram_webview_sync",
+                    json!({
+                        "accountId": account_id,
+                        "data": data,
+                    }),
+                    Duration::from_secs(15),
+                );
+            }
+        });
+    }
+    ztsync_response(200, b"ok".to_vec(), "text/plain; charset=utf-8")
+}
+
+fn prune_media_cache_with_limits(
+    dir: &Path,
+    limit_bytes: u64,
+    target_bytes: u64,
+    limit_files: usize,
+    target_files: usize,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut evictable: Vec<(std::path::PathBuf, u64, SystemTime)> = Vec::new();
+    let mut evictable: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total_bytes: u64 = 0;
 
     for entry in entries.flatten() {
@@ -95,22 +257,20 @@ pub fn prune_media_cache(dir: &Path) {
         }
         let size = meta.len();
         total_bytes = total_bytes.saturating_add(size);
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.starts_with("av_") {
+        if !entry.file_name().as_encoded_bytes().starts_with(b"av_") {
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             evictable.push((entry.path(), size, modified));
         }
     }
 
-    if total_bytes <= MEDIA_CACHE_LIMIT_BYTES && evictable.len() <= MEDIA_CACHE_LIMIT_FILES {
+    if total_bytes <= limit_bytes && evictable.len() <= limit_files {
         return;
     }
 
-    evictable.sort_by_key(|(_, _, mtime)| *mtime);
+    evictable.sort_unstable_by_key(|(_, _, mtime)| *mtime);
     let mut remaining_files = evictable.len();
     for (path, size, _) in evictable {
-        if total_bytes <= MEDIA_CACHE_TARGET_BYTES && remaining_files <= MEDIA_CACHE_TARGET_FILES {
+        if total_bytes <= target_bytes && remaining_files <= target_files {
             break;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -120,87 +280,23 @@ pub fn prune_media_cache(dir: &Path) {
     }
 }
 
+/// Evicts oldest non-avatar cache files (`m_*`, `lib_*`, `up_*`) when media cache
+/// exceeds size or file-count caps. Preserves `av_*` avatar files.
+pub fn prune_media_cache(dir: &Path) {
+    prune_media_cache_with_limits(
+        dir,
+        MEDIA_CACHE_LIMIT_BYTES,
+        MEDIA_CACHE_TARGET_BYTES,
+        MEDIA_CACHE_LIMIT_FILES,
+        MEDIA_CACHE_TARGET_FILES,
+    );
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
-        .register_uri_scheme_protocol("ztmedia", |ctx, request| {
-            let key = request.uri().path().trim_start_matches('/');
-            if !is_safe_media_key(key) {
-                return ztmedia_response(400, b"invalid_key".to_vec(), "text/plain");
-            }
-            let Some(host) = ctx.app_handle().try_state::<Arc<WebviewHostState>>() else {
-                return ztmedia_response(503, b"not_ready".to_vec(), "text/plain");
-            };
-            let path = media_cache_dir(&host.base_data_dir).join(key);
-            let range_hdr = request.headers().get("range").and_then(|v| v.to_str().ok());
-            match std::fs::read(&path) {
-                Ok(bytes) => serve_media_bytes(bytes, mime_from_media_key(key), range_hdr),
-                Err(_) => ztmedia_response(404, b"not_found".to_vec(), "text/plain"),
-            }
-        })
-        .register_uri_scheme_protocol("ztsync", |ctx, request| {
-            if request.method() == http::Method::OPTIONS {
-                return ztsync_response(204, Vec::new(), "text/plain");
-            }
-            let account_id = ctx.webview_label().to_string();
-            if !is_valid_webview_account_id(&account_id) {
-                return ztsync_response(403, b"forbidden".to_vec(), "text/plain");
-            }
-
-            let req_path = request.uri().path().to_string();
-            if req_path == "/debug" {
-                if std::env::var("ZALO_TG_DEBUG").ok().as_deref() == Some("1") {
-                    let msg = String::from_utf8_lossy(request.body());
-                    eprintln!("[tg-bridge:{account_id}] {msg}");
-                }
-                return ztsync_response(200, b"ok".to_vec(), "text/plain");
-            }
-            if let Some(key) = req_path.strip_prefix("/media/") {
-                if !is_safe_media_key(key) {
-                    return ztsync_response(400, b"invalid_key".to_vec(), "text/plain");
-                }
-                let Some(host) = ctx.app_handle().try_state::<Arc<WebviewHostState>>() else {
-                    return ztsync_response(503, b"not_ready".to_vec(), "text/plain");
-                };
-                let dir = media_cache_dir(&host.base_data_dir);
-                let file_path = dir.join(key);
-                if request.method() == http::Method::GET {
-                    return match std::fs::read(&file_path) {
-                        Ok(bytes) => ztsync_response(200, bytes, mime_from_media_key(key)),
-                        Err(_) => ztsync_response(404, b"not_found".to_vec(), "text/plain"),
-                    };
-                }
-                let body = request.body();
-                if body.is_empty() || body.len() > MAX_MEDIA_BYTES {
-                    return ztsync_response(413, b"invalid_size".to_vec(), "text/plain");
-                }
-                if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file_path, body).is_ok() {
-                    let url = format!("http://ztmedia.localhost/{key}");
-                    return ztsync_response(200, url.into_bytes(), "text/plain; charset=utf-8");
-                }
-                return ztsync_response(500, b"write_failed".to_vec(), "text/plain");
-            }
-
-            let Ok(data) = serde_json::from_slice::<Value>(request.body()) else {
-                return ztsync_response(400, b"bad_json".to_vec(), "text/plain");
-            };
-            let app_handle = ctx.app_handle().clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Some(sidecar) = app_handle.try_state::<Arc<SidecarState>>() {
-                    if let Ok(mgr) = sidecar.get(Duration::from_secs(15)) {
-                        let _ = mgr.call(
-                            "telegram_webview_sync",
-                            json!({
-                                "accountId": account_id,
-                                "data": data,
-                            }),
-                            Duration::from_secs(15),
-                        );
-                    }
-                }
-            });
-            ztsync_response(200, b"ok".to_vec(), "text/plain; charset=utf-8")
-        })
+        .register_uri_scheme_protocol("ztmedia", handle_ztmedia_request)
+        .register_uri_scheme_protocol("ztsync", handle_ztsync_request)
         .setup(|app| {
             let app_local = app.path().app_local_data_dir()?;
             let env_dir = std::env::var(DATA_DIR_ENV_VAR).ok();
@@ -208,7 +304,7 @@ pub fn run() {
             let bridge_dir = sidecar_data_dir(&base_dir);
             let media_dir = media_cache_dir(&base_dir);
 
-            std::fs::create_dir_all(&bridge_dir)?;
+            std::fs::create_dir_all(&media_dir)?;
 
             // Prune stale media cache in background without blocking startup
             std::thread::Builder::new()
@@ -232,8 +328,7 @@ pub fn run() {
             );
             app.manage(sidecar_state);
 
-            setup_main_window(app, base_dir)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            setup_main_window(app, base_dir).map_err(std::io::Error::other)?;
 
             Ok(())
         })
@@ -273,4 +368,76 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_byte_range_handles_bounded_open_suffix_and_invalid_ranges() {
+        assert_eq!(parse_byte_range(Some("bytes=0-9"), 100), Some((0, 9)));
+        assert_eq!(parse_byte_range(Some("bytes=50-"), 100), Some((50, 99)));
+        assert_eq!(parse_byte_range(Some("bytes=90-500"), 100), Some((90, 99)));
+        assert_eq!(parse_byte_range(Some("bytes=-20"), 100), Some((80, 99)));
+        assert_eq!(parse_byte_range(Some("bytes=-500"), 100), Some((0, 99)));
+        assert_eq!(parse_byte_range(Some("bytes=100-110"), 100), None);
+        assert_eq!(parse_byte_range(Some("bytes=10-5"), 100), None);
+        assert_eq!(parse_byte_range(Some("bytes=0-1, 2-3"), 100), None);
+        assert_eq!(parse_byte_range(Some("bytes=0-abc"), 100), None);
+        assert_eq!(parse_byte_range(Some("bytes=0-1"), 0), None);
+        assert_eq!(parse_byte_range(None, 100), None);
+    }
+
+    #[test]
+    fn serve_media_file_supports_200_206_range_and_404_no_store() {
+        let dir = std::env::temp_dir().join(format!("zalo_tg_media_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"0123456789abcdef").unwrap();
+
+        let full = serve_media_file(&file, "video/mp4", None);
+        assert_eq!(full.status(), 200);
+        assert_eq!(full.body().as_slice(), b"0123456789abcdef");
+        assert_eq!(full.headers()["cache-control"], "public, max-age=604800");
+        assert_eq!(full.headers()["content-length"], "16");
+
+        let partial = serve_media_file(&file, "video/mp4", Some("bytes=4-9"));
+        assert_eq!(partial.status(), 206);
+        assert_eq!(partial.body().as_slice(), b"456789");
+        assert_eq!(partial.headers()["content-range"], "bytes 4-9/16");
+        assert_eq!(partial.headers()["content-length"], "6");
+        assert_eq!(partial.headers()["cache-control"], "public, max-age=604800");
+
+        let missing = serve_media_file(&dir.join("missing.mp4"), "video/mp4", None);
+        assert_eq!(missing.status(), 404);
+        assert_eq!(missing.headers()["cache-control"], "no-store");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_media_cache_evicts_non_avatars_and_preserves_avatars() {
+        let dir = std::env::temp_dir().join(format!("zalo_tg_prune_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let av = dir.join("av_user1.jpg");
+        let m1 = dir.join("m_1.bin");
+        let m2 = dir.join("m_2.bin");
+        let m3 = dir.join("m_3.bin");
+        std::fs::write(&av, vec![1u8; 50]).unwrap();
+        std::fs::write(&m1, vec![2u8; 40]).unwrap();
+        std::fs::write(&m2, vec![3u8; 40]).unwrap();
+        std::fs::write(&m3, vec![4u8; 40]).unwrap();
+
+        prune_media_cache_with_limits(&dir, 100, 90, 2, 1);
+
+        assert!(av.exists(), "avatar files must never be evicted");
+        let remaining_media = [&m1, &m2, &m3].iter().filter(|p| p.exists()).count();
+        assert_eq!(remaining_media, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

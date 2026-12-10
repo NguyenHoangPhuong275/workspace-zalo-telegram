@@ -1,18 +1,70 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Zalo, ThreadType, LoginQRCallbackEventType, Reactions, MuteAction, MuteDuration } from "zca-js";
+import {
+  Zalo,
+  ThreadType,
+  LoginQRCallbackEventType,
+  Reactions,
+  MuteAction,
+  MuteDuration,
+} from "zca-js";
 import {
   emojiToZaloIcon,
   extractZaloMessagePayload,
   imageMetadataGetter,
   zaloIconToEmoji,
 } from "./image-meta.mjs";
+import {
+  errorMessage,
+  formatMessagePreview,
+  normalizeEpochMs,
+  setBoundedMapEntry,
+  toArray,
+  toNonNegNumber,
+} from "./store.mjs";
 
 export { emojiToZaloIcon, extractZaloMessagePayload, zaloIconToEmoji };
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const MAX_RAW_MESSAGES = 500;
+const MAX_PEER_CACHE = 4000;
+const MAX_PENDING_QR_FLOWS = 20;
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const SHARED_MEDIA_TYPES = new Set(["Ảnh", "Video", "GIF"]);
+const SHARED_LINK_RE = /https?:\/\/\S+/i;
+
+function toZaloThreadType(threadType) {
+  return threadType === "group" ? ThreadType.Group : ThreadType.User;
+}
+
+function collectSharedChatItems(msgs) {
+  const sharedMedia = [];
+  const sharedFiles = [];
+  const sharedLinks = [];
+  if (!Array.isArray(msgs) || msgs.length === 0) {
+    return { sharedMedia, sharedFiles, sharedLinks };
+  }
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (!m) continue;
+    if (sharedMedia.length < 30 && m.mediaUrl && SHARED_MEDIA_TYPES.has(m.mediaType)) {
+      sharedMedia.push(m);
+    }
+    if (sharedFiles.length < 25 && m.mediaType === "Tệp") {
+      sharedFiles.push(m);
+    }
+    if (sharedLinks.length < 25 && m.text && SHARED_LINK_RE.test(m.text)) {
+      sharedLinks.push(m);
+    }
+    if (sharedMedia.length >= 30 && sharedFiles.length >= 25 && sharedLinks.length >= 25) {
+      break;
+    }
+  }
+  return { sharedMedia, sharedFiles, sharedLinks };
+}
 
 export class ZaloAdapter {
   constructor(store, emitEvent) {
@@ -34,36 +86,78 @@ export class ZaloAdapter {
     });
   }
 
+  _requireClient(accountId, offlineMsg = "Tài khoản Zalo đang ngoại tuyến.") {
+    const entry = this.clients.get(accountId);
+    if (!entry) throw new Error(offlineMsg);
+    return entry;
+  }
+
+  _cacheAvatar(accountId, peerId, avatarUrl) {
+    if (!avatarUrl) return;
+    setBoundedMapEntry(this.avatarByPeer, `${accountId}:${peerId}`, avatarUrl, MAX_PEER_CACHE);
+  }
+
+  _cacheName(accountId, uid, name) {
+    if (!name) return;
+    setBoundedMapEntry(this.nameByUid, `${accountId}:${uid}`, name, MAX_PEER_CACHE);
+  }
+
+  _purgeAccountCaches(accountId) {
+    const prefix = `${accountId}:`;
+    for (const map of [this.avatarByPeer, this.nameByUid, this.rawMessages]) {
+      for (const key of [...map.keys()]) {
+        if (key.startsWith(prefix)) map.delete(key);
+      }
+    }
+  }
+
+  _emitAccountStatus(accountId, status, error = null) {
+    const pub = this.store.setAccountStatus(accountId, status, error);
+    if (pub) this.emitEvent("account_updated", pub);
+    return pub;
+  }
+
+  _emitConversationsUpdated(accountId = null) {
+    const payload = { conversations: this.store.listConversations() };
+    if (accountId) payload.accountId = accountId;
+    this.emitEvent("conversations_updated", payload);
+  }
+
   _rememberQuoteData(convId, msgId, data) {
     if (!convId || !msgId || !data) return;
-    const key = `${convId}:${String(msgId)}`;
-    this.rawMessages.set(key, {
-      content: data.content,
-      msgType: data.msgType,
-      propertyExt: data.propertyExt,
-      uidFrom: data.uidFrom,
-      msgId: data.msgId,
-      cliMsgId: data.cliMsgId,
-      ts: data.ts,
-      ttl: data.ttl ?? 0,
-    });
-    if (this.rawMessages.size > 500) {
-      const oldestKey = this.rawMessages.keys().next().value;
-      if (oldestKey) this.rawMessages.delete(oldestKey);
-    }
+    setBoundedMapEntry(
+      this.rawMessages,
+      `${convId}:${String(msgId)}`,
+      {
+        content: data.content,
+        msgType: data.msgType,
+        propertyExt: data.propertyExt,
+        uidFrom: data.uidFrom,
+        msgId: data.msgId,
+        cliMsgId: data.cliMsgId,
+        ts: data.ts,
+        ttl: data.ttl ?? 0,
+      },
+      MAX_RAW_MESSAGES
+    );
   }
 
   async reconnectSavedAccounts() {
     const saved = this.store.listAccountsRaw().filter((a) => a.platform === "zalo" && a.credentials);
     for (const acc of saved) {
       this.connectWithCredentials(acc.id, acc.credentials, acc.label).catch((err) => {
-        const pub = this.store.setAccountStatus(acc.id, "error", err.message || String(err));
-        if (pub) this.emitEvent("account_updated", pub);
+        this._emitAccountStatus(acc.id, "error", errorMessage(err));
       });
     }
   }
 
   async startQrLogin({ label = "" } = {}) {
+    while (this.pendingFlows.size >= MAX_PENDING_QR_FLOWS) {
+      const oldestId = this.pendingFlows.keys().next().value;
+      if (!oldestId) break;
+      this.cancelFlow(oldestId);
+    }
+
     const flowId = `zalo_qr_${crypto.randomBytes(6).toString("hex")}`;
     const flow = {
       flowId,
@@ -178,12 +272,13 @@ export class ZaloAdapter {
           });
           return;
         }
+        const msg = errorMessage(err);
         this.emitEvent("auth_flow", {
           flowId,
           platform: "zalo",
           state: "error",
-          error: err?.message || String(err),
-          message: `Lỗi đăng nhập Zalo: ${err?.message || String(err)}`,
+          error: msg,
+          message: `Lỗi đăng nhập Zalo: ${msg}`,
         });
       });
 
@@ -233,8 +328,7 @@ export class ZaloAdapter {
   }
 
   async connectWithCredentials(accountId, creds, label = "") {
-    const pubConnecting = this.store.setAccountStatus(accountId, "connecting", null);
-    if (pubConnecting) this.emitEvent("account_updated", pubConnecting);
+    this._emitAccountStatus(accountId, "connecting", null);
     const api = await this._createZaloInstance().login(creds);
     return await this._finalizeApi(api, creds, label, null, accountId);
   }
@@ -247,6 +341,7 @@ export class ZaloAdapter {
     if (prev) {
       try {
         prev.api.listener?.stop?.();
+        prev.api.listener?.removeAllListeners?.();
       } catch {}
     }
 
@@ -264,9 +359,7 @@ export class ZaloAdapter {
       }
     } catch {}
 
-    if (avatar) {
-      this.avatarByPeer.set(`${accountId}:${ownId}`, avatar);
-    }
+    this._cacheAvatar(accountId, ownId, avatar);
 
     const pub = this.store.upsertAccount({
       id: accountId,
@@ -287,7 +380,7 @@ export class ZaloAdapter {
     this.emitEvent("account_updated", pub);
 
     this.syncAccount(accountId).catch((err) => {
-      process.stderr.write(`[zalo:${accountId}] sync error: ${err.message}\n`);
+      process.stderr.write(`[zalo:${accountId}] sync error: ${errorMessage(err)}\n`);
     });
 
     return pub;
@@ -298,104 +391,100 @@ export class ZaloAdapter {
     if (!listener) return;
 
     listener.on("connected", () => {
-      const pub = this.store.setAccountStatus(accountId, "online", null);
-      if (pub) this.emitEvent("account_updated", pub);
+      this._emitAccountStatus(accountId, "online", null);
     });
 
     listener.on("disconnected", (code, reason) => {
-      const pub = this.store.setAccountStatus(
+      this._emitAccountStatus(
         accountId,
         "reconnecting",
         `Ngắt kết nối (${code}): ${reason || ""}`
       );
-      if (pub) this.emitEvent("account_updated", pub);
     });
 
     listener.on("closed", (code, reason) => {
-      const pub = this.store.setAccountStatus(
-        accountId,
-        "offline",
-        `Đóng kết nối (${code}): ${reason || ""}`
-      );
-      if (pub) this.emitEvent("account_updated", pub);
+      this._emitAccountStatus(accountId, "offline", `Đóng kết nối (${code}): ${reason || ""}`);
     });
 
     listener.on("error", (err) => {
-      process.stderr.write(`[zalo:${accountId}] listener error: ${err?.message || String(err)}\n`);
+      process.stderr.write(`[zalo:${accountId}] listener error: ${errorMessage(err)}\n`);
     });
 
     const ingestMessage = (message, incrementUnread) => {
-      if (!message || !message.data) return;
-      const data = message.data;
-      const threadType = message.type === ThreadType.Group ? "group" : "user";
-      const peerId = String(message.threadId || (message.isSelf ? data.idTo : data.uidFrom) || "");
-      if (!peerId) return;
+      try {
+        if (!message || !message.data) return;
+        const data = message.data;
+        const threadType = message.type === ThreadType.Group ? "group" : "user";
+        const peerId = String(message.threadId || (message.isSelf ? data.idTo : data.uidFrom) || "");
+        if (!peerId) return;
 
-      const convId = this.store.makeConvId(accountId, peerId);
-      const { text, mediaType, mediaUrl, fullMediaUrl } = extractZaloMessagePayload(data);
-      const ts = Number(data.ts || Date.now());
-      const normalizedTs = ts > 1e12 ? ts : ts * 1000;
-      const senderId = String(data.uidFrom || (message.isSelf ? ownId : peerId));
-      const senderName = message.isSelf
-        ? "Bạn"
-        : data.dName ||
-          this.nameByUid.get(`${accountId}:${senderId}`) ||
-          this.store.getConversation(convId)?.title ||
-          senderId;
-      if (!message.isSelf && senderName && senderName !== senderId) {
-        this.nameByUid.set(`${accountId}:${senderId}`, senderName);
-      }
-      const msgId = String(data.msgId || data.cliMsgId || `${normalizedTs}_${Math.random()}`);
-      const cliMsgId = String(data.cliMsgId || "");
-      const senderAvatar = this.avatarByPeer.get(`${accountId}:${senderId}`) || "";
+        const convId = this.store.makeConvId(accountId, peerId);
+        const { text, mediaType, mediaUrl, fullMediaUrl } = extractZaloMessagePayload(data);
+        const normalizedTs = normalizeEpochMs(data.ts, Date.now());
+        const senderId = String(data.uidFrom || (message.isSelf ? ownId : peerId));
+        const senderName = message.isSelf
+          ? "Bạn"
+          : data.dName ||
+            this.nameByUid.get(`${accountId}:${senderId}`) ||
+            this.store.getConversation(convId)?.title ||
+            senderId;
+        if (!message.isSelf && senderName && senderName !== senderId) {
+          this._cacheName(accountId, senderId, senderName);
+        }
+        const msgId = String(data.msgId || data.cliMsgId || `${normalizedTs}_${Math.random()}`);
+        const cliMsgId = String(data.cliMsgId || "");
+        const senderAvatar = this.avatarByPeer.get(`${accountId}:${senderId}`) || "";
 
-      this._rememberQuoteData(convId, msgId, data);
+        this._rememberQuoteData(convId, msgId, data);
 
-      let replyTo = null;
-      if (data.quote && (data.quote.globalMsgId || data.quote.msgId || data.quote.cliMsgId)) {
-        replyTo = {
-          id: String(data.quote.globalMsgId || data.quote.msgId || data.quote.cliMsgId),
-          senderName: String(data.quote.fromD || ""),
-          text: typeof data.quote.msg === "string" ? data.quote.msg : "",
-        };
-      }
+        let replyTo = null;
+        if (data.quote && (data.quote.globalMsgId || data.quote.msgId || data.quote.cliMsgId)) {
+          replyTo = {
+            id: String(data.quote.globalMsgId || data.quote.msgId || data.quote.cliMsgId),
+            senderName: String(data.quote.fromD || ""),
+            text: typeof data.quote.msg === "string" ? data.quote.msg : "",
+          };
+        }
 
-      const { message: savedMsg, conversation } = this.store.appendMessage(
-        {
-          id: msgId,
-          cliMsgId,
-          accountId,
-          platform: "zalo",
-          peerId,
-          threadType,
-          convTitle: threadType === "user" && !message.isSelf ? senderName : undefined,
-          senderId,
-          senderName,
-          senderAvatar,
-          isSelf: Boolean(message.isSelf),
-          text,
-          mediaType,
-          mediaUrl,
-          fullMediaUrl,
-          timestamp: normalizedTs,
-          replyToId: replyTo?.id || null,
-          replyTo,
-          status: "delivered",
-        },
-        { incrementUnread }
-      );
+        const { message: savedMsg, conversation } = this.store.appendMessage(
+          {
+            id: msgId,
+            cliMsgId,
+            accountId,
+            platform: "zalo",
+            peerId,
+            threadType,
+            convTitle: threadType === "user" && !message.isSelf ? senderName : undefined,
+            senderId,
+            senderName,
+            senderAvatar,
+            isSelf: Boolean(message.isSelf),
+            text,
+            mediaType,
+            mediaUrl,
+            fullMediaUrl,
+            timestamp: normalizedTs,
+            replyToId: replyTo?.id || null,
+            replyTo,
+            status: "delivered",
+          },
+          { incrementUnread }
+        );
 
-      this.emitEvent("message_new", { message: savedMsg, conversation });
-      if (!message.isSelf) {
-        this.emitEvent("typing", {
-          convId,
-          accountId,
-          peerId,
-          senderId,
-          senderName: "",
-          actionType: "typing",
-          active: false,
-        });
+        this.emitEvent("message_new", { message: savedMsg, conversation });
+        if (!message.isSelf) {
+          this.emitEvent("typing", {
+            convId,
+            accountId,
+            peerId,
+            senderId,
+            senderName: "",
+            actionType: "typing",
+            active: false,
+          });
+        }
+      } catch (err) {
+        process.stderr.write(`[zalo:${accountId}] ingestMessage failed: ${errorMessage(err)}\n`);
       }
     };
 
@@ -432,10 +521,7 @@ export class ZaloAdapter {
     listener.on("old_messages", (messages) => {
       if (!Array.isArray(messages)) return;
       for (const m of messages) ingestMessage(m, false);
-      this.emitEvent("conversations_updated", {
-        accountId,
-        conversations: this.store.listConversations(),
-      });
+      this._emitConversationsUpdated(accountId);
     });
 
     listener.on("reaction", (reaction) => ingestReaction(reaction));
@@ -504,9 +590,7 @@ export class ZaloAdapter {
   }
 
   async syncAccount(accountId) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo chưa kết nối.");
-    const { api } = entry;
+    const { api } = this._requireClient(accountId, "Tài khoản Zalo chưa kết nối.");
 
     try {
       const friends = await api.getAllFriends();
@@ -516,9 +600,9 @@ export class ZaloAdapter {
           if (!peerId) continue;
           const avatar = f.avatar || "";
           const name = f.displayName || f.zaloName || peerId;
-          this.nameByUid.set(`${accountId}:${peerId}`, name);
+          this._cacheName(accountId, peerId, name);
           if (avatar) {
-            this.avatarByPeer.set(`${accountId}:${peerId}`, avatar);
+            this._cacheAvatar(accountId, peerId, avatar);
             this.store.setPeerAvatar(accountId, peerId, avatar, false);
           }
           this.store.upsertConversation({
@@ -532,7 +616,7 @@ export class ZaloAdapter {
         }
       }
     } catch (err) {
-      process.stderr.write(`[zalo:${accountId}] getAllFriends failed: ${err.message}\n`);
+      process.stderr.write(`[zalo:${accountId}] getAllFriends failed: ${errorMessage(err)}\n`);
     }
 
     try {
@@ -546,7 +630,7 @@ export class ZaloAdapter {
           for (const gid of chunk) {
             const g = map[gid];
             const avatar = g?.avt || g?.fullAvt || "";
-            if (avatar) this.avatarByPeer.set(`${accountId}:${gid}`, avatar);
+            this._cacheAvatar(accountId, gid, avatar);
             this.store.upsertConversation({
               accountId,
               platform: "zalo",
@@ -569,14 +653,14 @@ export class ZaloAdapter {
         }
       }
     } catch (err) {
-      process.stderr.write(`[zalo:${accountId}] getAllGroups failed: ${err.message}\n`);
+      process.stderr.write(`[zalo:${accountId}] getAllGroups failed: ${errorMessage(err)}\n`);
     }
 
     try {
       const [pinsRes, muteRes, quickRes] = await Promise.allSettled([
-        api.getPinConversations?.(),
-        api.getMute?.(),
-        api.getQuickMessageList?.(),
+        Promise.resolve().then(() => api.getPinConversations?.()),
+        Promise.resolve().then(() => api.getMute?.()),
+        Promise.resolve().then(() => api.getQuickMessageList?.()),
       ]);
       if (pinsRes.status === "fulfilled" && Array.isArray(pinsRes.value?.conversations)) {
         for (const pid of pinsRes.value.conversations) {
@@ -586,8 +670,8 @@ export class ZaloAdapter {
       }
       if (muteRes.status === "fulfilled" && muteRes.value) {
         const entries = [
-          ...(muteRes.value.chatEntries || []),
-          ...(muteRes.value.groupChatEntries || []),
+          ...toArray(muteRes.value.chatEntries),
+          ...toArray(muteRes.value.groupChatEntries),
         ];
         for (const entry of entries) {
           if (entry?.id) this.store.setPeerMuted(accountId, String(entry.id), true);
@@ -606,20 +690,17 @@ export class ZaloAdapter {
       api.listener?.requestOldReactions?.(ThreadType.Group);
     } catch {}
 
-    const pub = this.store.setAccountStatus(accountId, "online", null);
-    if (pub) this.emitEvent("account_updated", pub);
-    this.emitEvent("conversations_updated", {
-      accountId,
-      conversations: this.store.listConversations(),
-    });
+    this._emitAccountStatus(accountId, "online", null);
+    this._emitConversationsUpdated(accountId);
     return { synced: true };
   }
 
   async sendMessage(accountId, peerId, threadType, text, options = {}) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến. Hãy kết nối lại.");
-    const { api, ownId } = entry;
-    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const { api, ownId } = this._requireClient(
+      accountId,
+      "Tài khoản Zalo đang ngoại tuyến. Hãy kết nối lại."
+    );
+    const zType = toZaloThreadType(threadType);
     const convId = this.store.makeConvId(accountId, peerId);
 
     const { replyToId = null, filePath = null, filename = null, previewUrl = null } = options || {};
@@ -643,7 +724,7 @@ export class ZaloAdapter {
     let mediaType = null;
     if (hasFile) {
       const ext = path.extname(filename || filePath).toLowerCase();
-      mediaType = [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext) ? "Ảnh" : "Tệp";
+      mediaType = IMAGE_EXTS.has(ext) ? "Ảnh" : "Tệp";
     }
 
     const { message, conversation, replacedLocalId } = this.store.appendMessage(
@@ -657,7 +738,7 @@ export class ZaloAdapter {
         senderName: "Bạn",
         senderAvatar: this.avatarByPeer.get(`${accountId}:${ownId}`) || "",
         isSelf: true,
-        text: String(text || "") || (mediaType ? `[${mediaType}]` : ""),
+        text: formatMessagePreview(String(text || ""), mediaType),
         mediaType,
         mediaUrl: previewUrl || null,
         replyToId: replyToId ? String(replyToId) : null,
@@ -671,9 +752,8 @@ export class ZaloAdapter {
   }
 
   async addReaction(accountId, peerId, threadType, msgId, cliMsgId, emoji, remove = false) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
-    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const entry = this._requireClient(accountId);
+    const zType = toZaloThreadType(threadType);
     const icon = remove ? Reactions.NONE : emojiToZaloIcon(emoji);
     await entry.api.addReaction(icon, {
       data: { msgId: String(msgId), cliMsgId: String(cliMsgId || msgId) },
@@ -687,17 +767,18 @@ export class ZaloAdapter {
   }
 
   async undoOrDeleteMessage(accountId, peerId, threadType, msgId, cliMsgId, uidFrom, recall = false) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
-    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const entry = this._requireClient(accountId);
+    const zType = toZaloThreadType(threadType);
+    const sid = String(msgId);
+    const cid = String(cliMsgId || msgId);
     if (recall) {
-      await entry.api.undo({ msgId: String(msgId), cliMsgId: String(cliMsgId || msgId) }, String(peerId), zType);
+      await entry.api.undo({ msgId: sid, cliMsgId: cid }, String(peerId), zType);
     } else {
       await entry.api.deleteMessage(
         {
           data: {
-            msgId: String(msgId),
-            cliMsgId: String(cliMsgId || msgId),
+            msgId: sid,
+            cliMsgId: cid,
             uidFrom: String(uidFrom || entry.ownId),
           },
           threadId: String(peerId),
@@ -707,37 +788,43 @@ export class ZaloAdapter {
       );
     }
     const convId = this.store.makeConvId(accountId, peerId);
-    for (const cid of this.store.deleteMessages(accountId, peerId, [msgId, cliMsgId].filter(Boolean))) {
-      this.emitEvent("messages_updated", { convId: cid, messages: this.store.getMessages(cid) });
+    for (const affectedCid of this.store.deleteMessages(
+      accountId,
+      peerId,
+      [msgId, cliMsgId].filter(Boolean)
+    )) {
+      this.emitEvent("messages_updated", {
+        convId: affectedCid,
+        messages: this.store.getMessages(affectedCid),
+      });
     }
     return { ok: true, convId };
   }
 
   async forwardMessage(accountId, targetPeerIds, targetThreadType, text) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
-    const zType = targetThreadType === "group" ? ThreadType.Group : ThreadType.User;
-    const ids = (Array.isArray(targetPeerIds) ? targetPeerIds : [targetPeerIds]).map(String).filter(Boolean);
+    const entry = this._requireClient(accountId);
+    const zType = toZaloThreadType(targetThreadType);
+    const ids = (Array.isArray(targetPeerIds) ? targetPeerIds : [targetPeerIds])
+      .map(String)
+      .filter(Boolean);
     if (ids.length === 0) throw new Error("Thiếu hội thoại đích.");
     await entry.api.forwardMessage({ message: String(text || "") }, ids, zType);
     return { ok: true };
   }
 
   async togglePinConversation(accountId, peerId, threadType, pinned) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
-    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const entry = this._requireClient(accountId);
+    const zType = toZaloThreadType(threadType);
     await entry.api.setPinnedConversations(Boolean(pinned), String(peerId), zType);
     const convId = this.store.makeConvId(accountId, peerId);
     const conv = this.store.setConversationPinned(convId, Boolean(pinned));
-    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    this._emitConversationsUpdated();
     return { ok: true, conversation: conv };
   }
 
   async setMuteConversation(accountId, peerId, threadType, mute) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
-    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const entry = this._requireClient(accountId);
+    const zType = toZaloThreadType(threadType);
     await entry.api.setMute(
       mute
         ? { action: MuteAction.MUTE, duration: MuteDuration.FOREVER }
@@ -748,14 +835,13 @@ export class ZaloAdapter {
     this.store.setPeerMuted(accountId, peerId, Boolean(mute));
     const acc = this.store.getAccount(accountId);
     if (acc) this.emitEvent("account_updated", this.store.toPublicAccount(acc));
-    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    this._emitConversationsUpdated();
     return { ok: true };
   }
 
   async markUnread(accountId, peerId, threadType, unread) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
-    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const entry = this._requireClient(accountId);
+    const zType = toZaloThreadType(threadType);
     if (unread) {
       await entry.api.addUnreadMark(String(peerId), zType);
     } else {
@@ -765,52 +851,62 @@ export class ZaloAdapter {
     this.store.setConversationUnread(convId, unread ? 1 : 0);
     const acc = this.store.getAccount(accountId);
     if (acc) this.emitEvent("account_updated", this.store.toPublicAccount(acc));
-    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    this._emitConversationsUpdated();
     return { ok: true };
   }
 
   async sendTyping(accountId, peerId, threadType) {
     const entry = this.clients.get(accountId);
     if (!entry) return { ok: false };
-    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
     try {
-      await entry.api.sendTypingEvent(String(peerId), zType);
+      await entry.api.sendTypingEvent(String(peerId), toZaloThreadType(threadType));
     } catch {}
     return { ok: true };
   }
 
   async fetchChatInfo(accountId, peerId, threadType) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
-    const { api } = entry;
+    const { api } = this._requireClient(accountId);
     const convId = this.store.makeConvId(accountId, peerId);
+    const pid = String(peerId);
     let about = "";
     let membersCount = 0;
     const members = [];
 
     if (threadType === "group") {
       try {
-        const gRes = await api.getGroupInfo(String(peerId));
-        const g = gRes?.gridInfoMap?.[String(peerId)];
+        const gRes = await api.getGroupInfo(pid);
+        const g = gRes?.gridInfoMap?.[pid];
         if (g) {
           about = String(g.desc || "");
-          const memberIds = (g.memberIds || (g.memVerList || []).map((v) => String(v).split("_")[0]))
+          const memberIds = (
+            g.memberIds || toArray(g.memVerList).map((v) => String(v).split("_")[0])
+          )
             .filter(Boolean)
             .slice(0, 60);
-          membersCount = Number(g.totalMember || memberIds.length || 0);
+          membersCount = toNonNegNumber(g.totalMember, memberIds.length);
           const creatorId = String(g.creatorId || "");
-          const adminIds = new Set((g.adminIds || []).map(String));
+          const adminIds = new Set(toArray(g.adminIds).map(String));
           if (memberIds.length > 0) {
             const mRes = await api.getGroupMembersInfo(memberIds);
             const profs = mRes?.profiles || {};
             for (const uid of memberIds) {
+              const uidStr = String(uid);
               const p = profs[uid];
+              const name = p?.displayName || p?.zaloName || uidStr;
+              const avatar = p?.avatar || "";
+              if (name !== uidStr) this._cacheName(accountId, uidStr, name);
+              if (avatar) this._cacheAvatar(accountId, uidStr, avatar);
               members.push({
-                id: String(uid),
-                name: p?.displayName || p?.zaloName || String(uid),
+                id: uidStr,
+                name,
                 username: "",
-                avatar: p?.avatar || "",
-                role: String(uid) === creatorId ? "Trưởng nhóm" : adminIds.has(String(uid)) ? "Phó nhóm" : "",
+                avatar,
+                role:
+                  uidStr === creatorId
+                    ? "Trưởng nhóm"
+                    : adminIds.has(uidStr)
+                      ? "Phó nhóm"
+                      : "",
                 isBot: false,
               });
             }
@@ -819,23 +915,24 @@ export class ZaloAdapter {
       } catch {}
     } else {
       try {
-        const uRes = await api.getUserInfo(String(peerId));
-        const prof = uRes?.changed_profiles?.[String(peerId)] || uRes?.unchanged_profiles?.[String(peerId)];
+        const uRes = await api.getUserInfo(pid);
+        const prof = uRes?.changed_profiles?.[pid] || uRes?.unchanged_profiles?.[pid];
         if (prof) {
-          about = [prof.status, prof.phoneNumber ? `SĐT: ${prof.phoneNumber}` : ""].filter(Boolean).join(" · ");
+          about = [prof.status, prof.phoneNumber ? `SĐT: ${prof.phoneNumber}` : ""]
+            .filter(Boolean)
+            .join(" · ");
         }
       } catch {}
     }
 
-    const msgs = this.store.getMessages(convId);
-    const sharedMedia = msgs.filter((m) => m.mediaUrl && (m.mediaType === "Ảnh" || m.mediaType === "Video" || m.mediaType === "GIF")).slice(-30).reverse();
-    const sharedFiles = msgs.filter((m) => m.mediaType === "Tệp").slice(-25).reverse();
-    const sharedLinks = msgs.filter((m) => /https?:\/\/\S+/i.test(m.text || "")).slice(-25).reverse();
+    const { sharedMedia, sharedFiles, sharedLinks } = collectSharedChatItems(
+      this.store.getMessages(convId)
+    );
 
     const info = {
       convId,
       accountId,
-      peerId: String(peerId),
+      peerId: pid,
       about,
       membersCount,
       inviteLink: "",
@@ -849,37 +946,39 @@ export class ZaloAdapter {
   }
 
   async findUserByPhone(accountId, phone) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const entry = this._requireClient(accountId);
     const cleanPhone = String(phone || "").replace(/[^\d+]/g, "").trim();
     if (!cleanPhone) throw new Error("Vui lòng nhập số điện thoại hợp lệ.");
     const user = await entry.api.findUser(cleanPhone);
     const uid = String(user?.uid || user?.userId || "");
     if (!uid) throw new Error("Không tìm thấy người dùng Zalo với số điện thoại này.");
+    const title = user.display_name || user.zalo_name || cleanPhone;
+    const avatar = user.avatar || "";
+    this._cacheName(accountId, uid, title);
+    this._cacheAvatar(accountId, uid, avatar);
     const conv = this.store.upsertConversation({
       accountId,
       platform: "zalo",
       peerId: uid,
       threadType: "user",
-      title: user.display_name || user.zalo_name || cleanPhone,
-      avatar: user.avatar || "",
+      title,
+      avatar,
     });
-    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    this._emitConversationsUpdated();
     return { conversation: conv };
   }
 
   async searchStickers(accountId, keyword) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    const entry = this._requireClient(accountId);
     const q = String(keyword || "").trim() || "vui";
     const basic = await entry.api.searchSticker(q, 24);
-    const ids = (Array.isArray(basic) ? basic : [])
+    const ids = toArray(basic)
       .map((s) => Number(s?.sticker_id || s?.id || 0))
-      .filter((n) => n > 0)
+      .filter((n) => Number.isFinite(n) && n > 0)
       .slice(0, 24);
     if (ids.length === 0) return { stickers: [] };
     const details = await entry.api.getStickersDetail(ids);
-    const stickers = (Array.isArray(details) ? details : [])
+    const stickers = toArray(details)
       .filter((d) => d && d.id)
       .map((d) => ({
         id: Number(d.id),
@@ -892,11 +991,14 @@ export class ZaloAdapter {
   }
 
   async sendSticker(accountId, peerId, threadType, sticker) {
-    const entry = this.clients.get(accountId);
-    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
-    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const entry = this._requireClient(accountId);
+    const zType = toZaloThreadType(threadType);
     const res = await entry.api.sendSticker(
-      { id: Number(sticker.id), cateId: Number(sticker.cateId || 0), type: Number(sticker.type || 0) },
+      {
+        id: Number(sticker.id),
+        cateId: Number(sticker.cateId || 0),
+        type: Number(sticker.type || 0),
+      },
       String(peerId),
       zType
     );
@@ -924,13 +1026,17 @@ export class ZaloAdapter {
     return { message, conversation };
   }
 
-  async disconnectAccount(accountId) {
+  async disconnectAccount(accountId, { purgeCaches = false } = {}) {
     const entry = this.clients.get(accountId);
     if (entry) {
       try {
         entry.api.listener?.stop?.();
+        entry.api.listener?.removeAllListeners?.();
       } catch {}
       this.clients.delete(accountId);
+    }
+    if (purgeCaches) {
+      this._purgeAccountCaches(accountId);
     }
   }
 

@@ -1,6 +1,87 @@
 import { ICONS } from "../icons";
 import { state } from "../state";
+import type { ChatMessage, Conversation } from "../types";
 import { escapeHtml } from "../utils";
+
+const MENU_ESTIMATED_WIDTH = 236;
+const MENU_ESTIMATED_HEIGHT = 310;
+
+function computeMenuPlacement(x: number, y: number): { left: number; top: number; origin: string } {
+  const maxX = Math.max(8, window.innerWidth - MENU_ESTIMATED_WIDTH);
+  const maxY = Math.max(8, window.innerHeight - MENU_ESTIMATED_HEIGHT);
+  const left = Math.min(Math.max(8, x), maxX);
+  const top = Math.min(Math.max(8, y), maxY);
+  const originX = x > maxX ? "right" : "left";
+  const originY = y > maxY ? "bottom" : "top";
+  return { left, top, origin: `${originY} ${originX}` };
+}
+
+function renderConversationMenuItems(conv: Conversation): string {
+  const convId = escapeHtml(conv.id);
+  const archiveBtn =
+    conv.platform === "telegram"
+      ? `<button class="ctx-item" data-action="conv-toggle-archive" data-conv-id="${convId}">${ICONS.archive}<span>${conv.isArchived ? "Bỏ lưu trữ" : "Chuyển vào Lưu trữ"}</span></button>`
+      : "";
+
+  return `
+    <button class="ctx-item" data-action="conv-toggle-pin" data-conv-id="${convId}">
+      ${ICONS.pin}<span>${conv.pinned ? "Bỏ ghim hội thoại" : "Ghim hội thoại"}</span>
+    </button>
+    <button class="ctx-item" data-action="conv-toggle-mute" data-conv-id="${convId}">
+      ${conv.isMuted ? ICONS.bell : ICONS.muted}<span>${conv.isMuted ? "Bật thông báo" : "Tắt thông báo"}</span>
+    </button>
+    <button class="ctx-item" data-action="conv-toggle-unread" data-conv-id="${convId}">
+      ${ICONS.unread}<span>${conv.unreadCount > 0 ? "Đánh dấu đã đọc" : "Đánh dấu chưa đọc"}</span>
+    </button>
+    ${archiveBtn}
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" data-action="conv-open-info" data-conv-id="${convId}">
+      ${ICONS.info}<span>Thông tin hội thoại</span>
+    </button>
+  `;
+}
+
+function renderMessageMenuItems(conv: Conversation, msg: ChatMessage): string {
+  const convId = escapeHtml(conv.id);
+  const msgId = escapeHtml(msg.id);
+  const cliMsgId = escapeHtml(msg.cliMsgId || "");
+  const senderId = escapeHtml(msg.senderId || "");
+  const senderLabel = escapeHtml(msg.isSelf ? "Bạn" : msg.senderName || conv.title);
+  const replySnippet = escapeHtml((msg.text || (msg.mediaType ? `[${msg.mediaType}]` : "")).slice(0, 120));
+
+  const isPinned = (state.pinnedByConv[conv.id] || []).some((p) => p.id === msg.id);
+  const canEdit = conv.platform === "telegram" && msg.isSelf && Boolean(msg.text) && !msg.id.includes(".");
+  const canDelete = !msg.id.includes(".") && !msg.id.startsWith("local_");
+
+  const deleteSection = canDelete
+    ? `
+      <div class="ctx-sep"></div>
+      ${
+        msg.isSelf || conv.platform === "telegram"
+          ? `<button class="ctx-item danger" data-action="delete-msg" data-msg-id="${msgId}" data-cli-msg-id="${cliMsgId}" data-sender-id="${senderId}" data-for-all="1">${ICONS.trash}<span>${conv.platform === "zalo" ? "Thu hồi tin nhắn" : "Xóa cho mọi người"}</span></button>`
+          : ""
+      }
+      <button class="ctx-item danger" data-action="delete-msg" data-msg-id="${msgId}" data-cli-msg-id="${cliMsgId}" data-sender-id="${senderId}" data-for-all="0">
+        ${ICONS.trash}<span>Xóa phía tôi</span>
+      </button>
+    `
+    : "";
+
+  return `
+    <button class="ctx-item" data-action="start-reply" data-msg-id="${msgId}" data-sender="${senderLabel}" data-text="${replySnippet}">
+      ${ICONS.reply}<span>Trả lời</span>
+    </button>
+    ${canEdit ? `<button class="ctx-item" data-action="start-edit-msg" data-msg-id="${msgId}">${ICONS.edit}<span>Chỉnh sửa</span></button>` : ""}
+    <button class="ctx-item" data-action="open-forward" data-conv-id="${convId}" data-msg-id="${msgId}">
+      ${ICONS.forward}<span>Chuyển tiếp</span>
+    </button>
+    <button class="ctx-item" data-action="${isPinned ? "unpin-msg" : "pin-msg"}" data-msg-id="${msgId}">
+      ${ICONS.pin}<span>${isPinned ? "Bỏ ghim tin nhắn" : "Ghim tin nhắn"}</span>
+    </button>
+    ${msg.text ? `<button class="ctx-item" data-action="copy-msg" data-text="${escapeHtml(msg.text)}">${ICONS.copy}<span>Sao chép văn bản</span></button>` : ""}
+    ${deleteSection}
+  `;
+}
 
 export function renderContextMenuHtml(): string {
   const cm = state.contextMenu;
@@ -8,77 +89,16 @@ export function renderContextMenuHtml(): string {
   const conv = state.conversations.find((c) => c.id === cm.convId);
   if (!conv) return "";
 
-  const left = Math.min(Math.max(8, cm.x), Math.max(8, window.innerWidth - 236));
-  const top = Math.min(Math.max(8, cm.y), Math.max(8, window.innerHeight - 310));
+  const { left, top, origin } = computeMenuPlacement(cm.x, cm.y);
+  let itemsHtml = "";
 
   if (cm.kind === "conversation") {
-    return `
-      <div class="ctx-menu" id="ctx-menu" style="left:${left}px;top:${top}px;">
-        <button class="ctx-item" data-action="conv-toggle-pin" data-conv-id="${escapeHtml(conv.id)}">
-          ${ICONS.pin}<span>${conv.pinned ? "Bỏ ghim hội thoại" : "Ghim hội thoại"}</span>
-        </button>
-        <button class="ctx-item" data-action="conv-toggle-mute" data-conv-id="${escapeHtml(conv.id)}">
-          ${conv.isMuted ? ICONS.bell : ICONS.muted}<span>${conv.isMuted ? "Bật thông báo" : "Tắt thông báo"}</span>
-        </button>
-        <button class="ctx-item" data-action="conv-toggle-unread" data-conv-id="${escapeHtml(conv.id)}">
-          ${ICONS.unread}<span>${conv.unreadCount > 0 ? "Đánh dấu đã đọc" : "Đánh dấu chưa đọc"}</span>
-        </button>
-        ${
-          conv.platform === "telegram"
-            ? `<button class="ctx-item" data-action="conv-toggle-archive" data-conv-id="${escapeHtml(conv.id)}">${ICONS.archive}<span>${conv.isArchived ? "Bỏ lưu trữ" : "Chuyển vào Lưu trữ"}</span></button>`
-            : ""
-        }
-        <div class="ctx-sep"></div>
-        <button class="ctx-item" data-action="conv-open-info" data-conv-id="${escapeHtml(conv.id)}">
-          ${ICONS.info}<span>Thông tin hội thoại</span>
-        </button>
-      </div>
-    `;
+    itemsHtml = renderConversationMenuItems(conv);
+  } else {
+    const msg = (state.messagesByConv[conv.id] || []).find((m) => m.id === cm.msgId);
+    if (!msg) return "";
+    itemsHtml = renderMessageMenuItems(conv, msg);
   }
 
-  const msgs = state.messagesByConv[conv.id] || [];
-  const msg = msgs.find((m) => m.id === cm.msgId);
-  if (!msg) return "";
-  const isPinned = (state.pinnedByConv[conv.id] || []).some((p) => p.id === msg.id);
-  const canEdit = conv.platform === "telegram" && msg.isSelf && Boolean(msg.text) && !msg.id.includes(".");
-  const canDelete = !msg.id.includes(".") && !msg.id.startsWith("local_");
-
-  return `
-    <div class="ctx-menu" id="ctx-menu" style="left:${left}px;top:${top}px;">
-      <button class="ctx-item" data-action="start-reply" data-msg-id="${escapeHtml(msg.id)}" data-sender="${escapeHtml(msg.isSelf ? "Bạn" : msg.senderName || conv.title)}" data-text="${escapeHtml((msg.text || (msg.mediaType ? `[${msg.mediaType}]` : "")).slice(0, 120))}">
-        ${ICONS.reply}<span>Trả lời</span>
-      </button>
-      ${
-        canEdit
-          ? `<button class="ctx-item" data-action="start-edit-msg" data-msg-id="${escapeHtml(msg.id)}">${ICONS.edit}<span>Chỉnh sửa</span></button>`
-          : ""
-      }
-      <button class="ctx-item" data-action="open-forward" data-conv-id="${escapeHtml(conv.id)}" data-msg-id="${escapeHtml(msg.id)}">
-        ${ICONS.forward}<span>Chuyển tiếp</span>
-      </button>
-      <button class="ctx-item" data-action="${isPinned ? "unpin-msg" : "pin-msg"}" data-msg-id="${escapeHtml(msg.id)}">
-        ${ICONS.pin}<span>${isPinned ? "Bỏ ghim tin nhắn" : "Ghim tin nhắn"}</span>
-      </button>
-      ${
-        msg.text
-          ? `<button class="ctx-item" data-action="copy-msg" data-text="${escapeHtml(msg.text)}">${ICONS.copy}<span>Sao chép văn bản</span></button>`
-          : ""
-      }
-      ${
-        canDelete
-          ? `
-            <div class="ctx-sep"></div>
-            ${
-              msg.isSelf || conv.platform === "telegram"
-                ? `<button class="ctx-item danger" data-action="delete-msg" data-msg-id="${escapeHtml(msg.id)}" data-cli-msg-id="${escapeHtml(msg.cliMsgId || "")}" data-sender-id="${escapeHtml(msg.senderId || "")}" data-for-all="1">${ICONS.trash}<span>${conv.platform === "zalo" ? "Thu hồi tin nhắn" : "Xóa cho mọi người"}</span></button>`
-                : ""
-            }
-            <button class="ctx-item danger" data-action="delete-msg" data-msg-id="${escapeHtml(msg.id)}" data-cli-msg-id="${escapeHtml(msg.cliMsgId || "")}" data-sender-id="${escapeHtml(msg.senderId || "")}" data-for-all="0">
-              ${ICONS.trash}<span>Xóa phía tôi</span>
-            </button>
-          `
-          : ""
-      }
-    </div>
-  `;
+  return `<div class="ctx-menu" id="ctx-menu" style="--ctx-x:${left}px;--ctx-y:${top}px;--ctx-origin:${origin};">${itemsHtml}</div>`;
 }

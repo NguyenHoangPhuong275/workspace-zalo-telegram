@@ -113,6 +113,11 @@ class SoundEngine {
     filter.connect(gain);
     gain.connect(ctx.destination);
 
+    osc.onended = () => {
+      osc.disconnect();
+      filter.disconnect();
+      gain.disconnect();
+    };
     osc.start(now);
     osc.stop(now + duration + 0.02);
   }

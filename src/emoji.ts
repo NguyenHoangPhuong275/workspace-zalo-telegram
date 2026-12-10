@@ -15,8 +15,10 @@ export const FALLBACK_TELEGRAM_REACTIONS = [
   "💊", "🙊", "😎", "👾", "🤷", "😡",
 ];
 
+const FE0F_RE = /\uFE0F/g;
+
 export function canonicalReactionEmoji(raw: string): string {
-  const s = String(raw || "").replace(/\uFE0F/g, "").trim();
+  const s = String(raw || "").replace(FE0F_RE, "").trim();
   return s === "😂" ? "🤣" : s;
 }
 
@@ -118,12 +120,18 @@ const PEER_PALETTE = [
   { bg: "linear-gradient(135deg, #ec407a 0%, #ad1457 100%)", text: "#f48fb1" },
 ];
 
+const peerPaletteCache = new Map<string, { bg: string; text: string }>();
+
 export function peerPalette(seed: string): { bg: string; text: string } {
-  let hash = 0;
   const s = String(seed || "x");
+  const cached = peerPaletteCache.get(s);
+  if (cached) return cached;
+  let hash = 0;
   for (let i = 0; i < s.length; i++) {
     hash = (hash * 31 + s.charCodeAt(i)) | 0;
   }
-  const idx = Math.abs(hash) % PEER_PALETTE.length;
-  return PEER_PALETTE[idx];
+  const palette = PEER_PALETTE[Math.abs(hash) % PEER_PALETTE.length];
+  if (peerPaletteCache.size >= 512) peerPaletteCache.clear();
+  peerPaletteCache.set(s, palette);
+  return palette;
 }

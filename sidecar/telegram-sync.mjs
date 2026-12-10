@@ -1,6 +1,14 @@
 import crypto from "node:crypto";
+import {
+  sanitizeConversationPatch,
+  setBoundedMapEntry,
+  toArray,
+  toNonNegNumber,
+} from "./store.mjs";
 
 const MAX_ROLLBACK_ENTRIES = 100;
+const MAX_PENDING_FLOWS = 20;
+const PENDING_FLOW_TTL_MS = 30 * 60 * 1000;
 
 export class TelegramSyncController {
   constructor(store, emitEvent) {
@@ -12,10 +20,81 @@ export class TelegramSyncController {
     this.reactionRollbackMap = new Map();
   }
 
+  _prunePendingFlows(now = Date.now()) {
+    for (const [flowId, flow] of this.pendingFlows) {
+      if (now - flow.createdAt > PENDING_FLOW_TTL_MS) {
+        this.pendingFlows.delete(flowId);
+      }
+    }
+    while (this.pendingFlows.size > MAX_PENDING_FLOWS) {
+      const oldestKey = this.pendingFlows.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingFlows.delete(oldestKey);
+    }
+  }
+
+  _resolveTelegramLabel(label) {
+    const existingCount = this.store
+      .listAccountsRaw()
+      .filter((a) => a.platform === "telegram").length;
+    const rawLabel = String(label || "").trim();
+    const resolvedLabel =
+      rawLabel || (existingCount === 0 ? "Telegram" : `Telegram #${existingCount + 1}`);
+    return { rawLabel, resolvedLabel };
+  }
+
+  _requirePeerConv(accountId, rawPeerId) {
+    const peerId = String(rawPeerId || "");
+    if (!peerId) return null;
+    return { peerId, convId: this.store.makeConvId(accountId, peerId) };
+  }
+
+  _emitConversationsUpdated() {
+    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+  }
+
+  _mergeHistoryBatch(accountId, messages, forcedPeerId = "", forcedConvId = "") {
+    if (!Array.isArray(messages) || messages.length === 0) return 0;
+    let count = 0;
+    for (const m of messages) {
+      if (!m || m.id === undefined) continue;
+      const peerId = forcedPeerId || String(m.peerId || "");
+      if (!peerId) continue;
+      this.store.mergeHistoryMessage(
+        {
+          ...m,
+          ...(forcedConvId ? { convId: forcedConvId } : {}),
+          accountId,
+          platform: "telegram",
+          peerId,
+        },
+        { schedule: false }
+      );
+      count += 1;
+    }
+    return count;
+  }
+
+  cleanupAccount(accountId) {
+    if (!accountId) return;
+    this.pendingFlows.delete(accountId);
+    const prefix = `${accountId}:`;
+    for (const key of [...this.reactionRollbackMap.keys()]) {
+      if (key.startsWith(prefix)) this.reactionRollbackMap.delete(key);
+    }
+  }
+
   startQrFlow(label = "") {
+    const now = Date.now();
+    this._prunePendingFlows(now);
     const accountId = `tg_web_${crypto.randomBytes(16).toString("hex")}`;
     const rawLabel = String(label || "").trim();
-    this.pendingFlows.set(accountId, { accountId, rawLabel, createdAt: Date.now() });
+    setBoundedMapEntry(
+      this.pendingFlows,
+      accountId,
+      { accountId, rawLabel, createdAt: now },
+      MAX_PENDING_FLOWS
+    );
     return { flowId: accountId, accountId };
   }
 
@@ -27,12 +106,7 @@ export class TelegramSyncController {
 
   addWebviewAccount(label = "") {
     const id = `tg_web_${crypto.randomBytes(16).toString("hex")}`;
-    const existingCount = this.store
-      .listAccountsRaw()
-      .filter((a) => a.platform === "telegram").length;
-    const rawLabel = String(label || "").trim();
-    const resolvedLabel =
-      rawLabel || (existingCount === 0 ? "Telegram" : `Telegram #${existingCount + 1}`);
+    const { rawLabel, resolvedLabel } = this._resolveTelegramLabel(label);
     const account = this.store.upsertAccount({
       id,
       platform: "telegram",
@@ -50,11 +124,12 @@ export class TelegramSyncController {
   toggleOptimisticReaction(convId, msgId, emoji, remove) {
     const res = this.store.toggleReaction(convId, msgId, remove ? "" : emoji, true, "", true);
     if (res?.messages) {
-      this.reactionRollbackMap.set(`${convId}:${msgId}`, res.previousReactions);
-      if (this.reactionRollbackMap.size > MAX_ROLLBACK_ENTRIES) {
-        const oldest = this.reactionRollbackMap.keys().next().value;
-        if (oldest) this.reactionRollbackMap.delete(oldest);
-      }
+      setBoundedMapEntry(
+        this.reactionRollbackMap,
+        `${convId}:${msgId}`,
+        res.previousReactions,
+        MAX_ROLLBACK_ENTRIES
+      );
       this.emitEvent("messages_updated", { convId, messages: res.messages });
     }
     return { ok: true };
@@ -66,7 +141,7 @@ export class TelegramSyncController {
     const prevPub = this.store.toPublicAccount(acc);
     if (params.status) acc.status = String(params.status);
     if (params.unreadCount !== undefined) {
-      acc.unreadOverride = Math.max(0, Number(params.unreadCount) || 0);
+      acc.unreadOverride = toNonNegNumber(params.unreadCount, 0);
     }
     if (acc.status === "online") acc.lastSyncAt = Date.now();
     const pub = this.store.toPublicAccount(acc);
@@ -88,18 +163,14 @@ export class TelegramSyncController {
     if (!pending) return null;
     this.pendingFlows.delete(accountId);
 
-    const existingCount = this.store
-      .listAccountsRaw()
-      .filter((a) => a.platform === "telegram").length;
-    const rawLabel = String(pending.rawLabel || "").trim();
-    const label = rawLabel || (existingCount === 0 ? "Telegram" : `Telegram #${existingCount + 1}`);
-    this.store.upsertAccount({
+    const { rawLabel, resolvedLabel } = this._resolveTelegramLabel(pending.rawLabel);
+    const pub = this.store.upsertAccount({
       id: accountId,
       platform: "telegram",
       mode: "webview",
       customLabel: Boolean(rawLabel),
-      label,
-      displayName: label,
+      label: resolvedLabel,
+      displayName: resolvedLabel,
       status: "online",
       unreadOverride: 0,
     });
@@ -109,7 +180,7 @@ export class TelegramSyncController {
         flowId: accountId,
         platform: "telegram",
         state: "success",
-        account: this.store.toPublicAccount(acc),
+        account: pub,
         message: "Đã đăng nhập Telegram thành công.",
       });
     }
@@ -117,6 +188,8 @@ export class TelegramSyncController {
   }
 
   handleWebviewSync(accountId, data = {}) {
+    if (!data || typeof data !== "object") return { ok: false };
+
     if (data.kind === "qr_ready") {
       if (this.pendingFlows.has(accountId) && data.qrImage) {
         this.emitEvent("auth_flow", {
@@ -156,13 +229,12 @@ export class TelegramSyncController {
       case "media_ready":
         return this._onMediaReady(accountId, data);
       case "full_media_ready": {
-        const peerId = String(data.peerId || "");
+        const ref = this._requirePeerConv(accountId, data.peerId);
         const msgId = String(data.msgId || "");
         const fullMediaUrl = String(data.fullMediaUrl || "");
-        if (!peerId || !msgId || !fullMediaUrl) return { ok: false };
-        const convId = this.store.makeConvId(accountId, peerId);
-        this.store.setMessageFullMediaUrl(convId, msgId, fullMediaUrl);
-        this.emitEvent("full_media_ready", { convId, msgId, fullMediaUrl });
+        if (!ref || !msgId || !fullMediaUrl) return { ok: false };
+        this.store.setMessageFullMediaUrl(ref.convId, msgId, fullMediaUrl);
+        this.emitEvent("full_media_ready", { convId: ref.convId, msgId, fullMediaUrl });
         return { ok: true };
       }
       case "reactions_updated":
@@ -194,27 +266,25 @@ export class TelegramSyncController {
         this.emitEvent("gif_search_results", {
           accountId,
           query: String(data.query || ""),
-          gifs: Array.isArray(data.gifs) ? data.gifs : [],
+          gifs: toArray(data.gifs),
         });
         return { ok: true };
       case "chat_search_results":
         this.emitEvent("chat_search_results", {
           accountId,
           query: String(data.query || ""),
-          results: Array.isArray(data.results) ? data.results : [],
+          results: toArray(data.results),
         });
         return { ok: true };
       case "bot_info_ready": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
-        const conv = this.store.setBotInfo(accountId, peerId, {
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
+        const conv = this.store.setBotInfo(accountId, ref.peerId, {
           description: String(data.description || ""),
-          commands: Array.isArray(data.commands) ? data.commands : [],
+          commands: toArray(data.commands),
           menuButton: data.menuButton || { type: "commands", text: "", url: "" },
         });
-        if (conv) {
-          this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
-        }
+        if (conv) this._emitConversationsUpdated();
         return { ok: true };
       }
       case "folders_ready": {
@@ -223,86 +293,70 @@ export class TelegramSyncController {
         return { ok: true };
       }
       case "pinned_messages_ready": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
-        const convId = this.store.makeConvId(accountId, peerId);
-        const pinned = this.store.setPinnedMessages(convId, data.messages || []);
-        this.emitEvent("pinned_messages_updated", { convId, pinned });
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
+        const pinned = this.store.setPinnedMessages(ref.convId, data.messages || []);
+        this.emitEvent("pinned_messages_updated", { convId: ref.convId, pinned });
         return { ok: true };
       }
       case "older_history_batch": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
-        const convId = this.store.makeConvId(accountId, peerId);
-        if (Array.isArray(data.messages)) {
-          for (const m of data.messages) {
-            if (!m || m.id === undefined) continue;
-            this.store.mergeHistoryMessage({
-              ...m,
-              convId,
-              accountId,
-              platform: "telegram",
-              peerId,
-            });
-          }
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
+        if (this._mergeHistoryBatch(accountId, data.messages, ref.peerId, ref.convId) > 0) {
+          this.store.scheduleSave();
         }
-        this.store.scheduleSave();
         this.emitEvent("messages_updated", {
-          convId,
-          messages: this.store.getMessages(convId),
+          convId: ref.convId,
+          messages: this.store.getMessages(ref.convId),
           olderLoaded: true,
           hasMoreOlder: Boolean(data.hasMore),
         });
         return { ok: true };
       }
       case "chat_pinned_updated": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
-        const convId = this.store.makeConvId(accountId, peerId);
-        this.store.setConversationPinned(convId, Boolean(data.pinned));
-        this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
+        this.store.setConversationPinned(ref.convId, Boolean(data.pinned));
+        this._emitConversationsUpdated();
         return { ok: true };
       }
       case "chat_archived_updated": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
-        const convId = this.store.makeConvId(accountId, peerId);
-        this.store.setConversationArchived(convId, Boolean(data.isArchived));
-        this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
+        this.store.setConversationArchived(ref.convId, Boolean(data.isArchived));
+        this._emitConversationsUpdated();
         return { ok: true };
       }
       case "chat_search_messages_results": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
-        const convId = this.store.makeConvId(accountId, peerId);
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
         this.emitEvent("chat_search_messages_results", {
-          convId,
+          convId: ref.convId,
           query: String(data.query || ""),
           filterType: String(data.filterType || "text"),
-          totalCount: Number(data.totalCount || 0),
-          messages: Array.isArray(data.messages) ? data.messages : [],
+          totalCount: toNonNegNumber(data.totalCount, 0),
+          messages: toArray(data.messages),
         });
         return { ok: true };
       }
       case "chat_info_ready": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
-        const convId = this.store.makeConvId(accountId, peerId);
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
         if (Array.isArray(data.pinnedMessages)) {
-          const pinned = this.store.setPinnedMessages(convId, data.pinnedMessages);
-          this.emitEvent("pinned_messages_updated", { convId, pinned });
+          const pinned = this.store.setPinnedMessages(ref.convId, data.pinnedMessages);
+          this.emitEvent("pinned_messages_updated", { convId: ref.convId, pinned });
         }
         this.emitEvent("chat_info_ready", {
-          convId,
+          convId: ref.convId,
           accountId,
-          peerId,
+          peerId: ref.peerId,
           about: String(data.about || ""),
-          membersCount: Number(data.membersCount || 0),
+          membersCount: toNonNegNumber(data.membersCount, 0),
           inviteLink: String(data.inviteLink || ""),
-          members: Array.isArray(data.members) ? data.members : [],
-          sharedMedia: Array.isArray(data.sharedMedia) ? data.sharedMedia : [],
-          sharedFiles: Array.isArray(data.sharedFiles) ? data.sharedFiles : [],
-          sharedLinks: Array.isArray(data.sharedLinks) ? data.sharedLinks : [],
+          members: toArray(data.members),
+          sharedMedia: toArray(data.sharedMedia),
+          sharedFiles: toArray(data.sharedFiles),
+          sharedLinks: toArray(data.sharedLinks),
         });
         return { ok: true };
       }
@@ -331,19 +385,13 @@ export class TelegramSyncController {
       case "username_resolved": {
         const c = data.conversation;
         if (!c || !c.peerId) return { ok: false };
-        const conv = this.store.upsertConversation({
-          accountId,
-          platform: "telegram",
-          peerId: String(c.peerId),
-          threadType: c.threadType || "user",
-          title: c.title || String(c.peerId),
-          username: c.username || "",
-          isBot: Boolean(c.isBot),
-          avatar: c.avatar || "",
-          canSend: c.canSend !== undefined ? Boolean(c.canSend) : true,
-          membersCount: Number(c.membersCount || 0),
-          isVerified: Boolean(c.isVerified),
-        });
+        const conv = this.store.upsertConversation(
+          sanitizeConversationPatch(c, {
+            accountId,
+            platform: "telegram",
+            defaultCanSend: true,
+          })
+        );
         this.emitEvent("username_resolved", {
           accountId,
           conversation: conv,
@@ -352,12 +400,12 @@ export class TelegramSyncController {
         return { ok: true };
       }
       case "typing": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
         this.emitEvent("typing", {
-          convId: this.store.makeConvId(accountId, peerId),
+          convId: ref.convId,
           accountId,
-          peerId,
+          peerId: ref.peerId,
           senderId: String(data.senderId || ""),
           senderName: String(data.senderName || ""),
           actionType: String(data.actionType || "typing"),
@@ -366,37 +414,36 @@ export class TelegramSyncController {
         return { ok: true };
       }
       case "user_status": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
-        if (this.store.setPeerOnline(accountId, peerId, Boolean(data.isOnline))) {
-          this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
+        if (this.store.setPeerOnline(accountId, ref.peerId, Boolean(data.isOnline))) {
+          this._emitConversationsUpdated();
         }
         return { ok: true };
       }
       case "mute_state": {
-        const peerId = String(data.peerId || "");
-        if (!peerId) return { ok: false };
-        if (this.store.setPeerMuted(accountId, peerId, Boolean(data.isMuted))) {
-          this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: false };
+        if (this.store.setPeerMuted(accountId, ref.peerId, Boolean(data.isMuted))) {
+          this._emitConversationsUpdated();
           this.emitEvent("account_updated", this.store.toPublicAccount(acc));
         }
         return { ok: true };
       }
       case "messages_deleted": {
         const peerId = String(data.peerId || "");
-        const msgIds = Array.isArray(data.msgIds) ? data.msgIds : [];
+        const msgIds = toArray(data.msgIds);
         for (const cid of this.store.deleteMessages(accountId, peerId, msgIds)) {
           this.emitEvent("messages_updated", { convId: cid, messages: this.store.getMessages(cid) });
         }
         return { ok: true };
       }
       case "read_state": {
-        const peerId = String(data.peerId || "");
-        const conv = this.store.getConversation(this.store.makeConvId(accountId, peerId));
+        const ref = this._requirePeerConv(accountId, data.peerId);
+        if (!ref) return { ok: true };
+        const conv = this.store.setConversationUnread(ref.convId, data.unreadCount);
         if (conv) {
-          conv.unreadCount = Math.max(0, Number(data.unreadCount || 0));
-          this.store.scheduleSave();
-          this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+          this._emitConversationsUpdated();
           this.emitEvent("account_updated", this.store.toPublicAccount(acc));
         }
         return { ok: true };
@@ -441,7 +488,10 @@ export class TelegramSyncController {
     if (data.selfUser && typeof data.selfUser === "object") {
       if (data.selfUser.displayName) {
         acc.displayName = String(data.selfUser.displayName);
-        if (!acc.customLabel && (acc.label === "Telegram" || /^Telegram #\d+$/.test(acc.label || ""))) {
+        if (
+          !acc.customLabel &&
+          (acc.label === "Telegram" || /^Telegram #\d+$/.test(acc.label || ""))
+        ) {
           acc.label = acc.displayName;
         }
       }
@@ -456,80 +506,39 @@ export class TelegramSyncController {
     if (Array.isArray(data.conversations)) {
       for (const c of data.conversations) {
         if (!c || !c.peerId) continue;
-        this.store.upsertConversation({
-          accountId,
-          platform: "telegram",
-          peerId: String(c.peerId),
-          threadType: c.threadType || "user",
-          title: c.title || String(c.peerId),
-          username: c.username !== undefined ? String(c.username) : undefined,
-          isBot: c.isBot !== undefined ? Boolean(c.isBot) : undefined,
-          isArchived: c.isArchived !== undefined ? Boolean(c.isArchived) : undefined,
-          avatar: c.avatar || "",
-          lastMessageText: c.lastMessageText !== undefined ? String(c.lastMessageText) : undefined,
-          lastMessageAt: Number(c.lastMessageAt || 0),
-          lastMessageSender:
-            c.lastMessageSender !== undefined ? String(c.lastMessageSender) : undefined,
-          unreadCount: c.unreadCount !== undefined ? Number(c.unreadCount) : undefined,
-          pinned: c.pinned !== undefined ? Boolean(c.pinned) : undefined,
-          canSend: c.canSend !== undefined ? Boolean(c.canSend) : undefined,
-          isMuted: c.isMuted !== undefined ? Boolean(c.isMuted) : undefined,
-          isOnline: c.isOnline !== undefined ? Boolean(c.isOnline) : undefined,
-          membersCount: c.membersCount !== undefined ? Number(c.membersCount) : undefined,
-          isVerified: c.isVerified !== undefined ? Boolean(c.isVerified) : undefined,
-        });
+        this.store.upsertConversation(
+          sanitizeConversationPatch(c, { accountId, platform: "telegram" })
+        );
       }
     }
 
-    if (Array.isArray(data.messages)) {
-      for (const m of data.messages) {
-        if (!m || !m.peerId || m.id === undefined) continue;
-        this.store.mergeHistoryMessage({
-          ...m,
-          accountId,
-          platform: "telegram",
-          peerId: String(m.peerId),
-        });
-      }
-    }
+    this._mergeHistoryBatch(accountId, data.messages);
 
     this.store.scheduleSave();
     this.emitEvent("account_updated", this.store.toPublicAccount(acc));
-    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    this._emitConversationsUpdated();
     return { ok: true };
   }
 
   _onHistoryBatch(accountId, data) {
-    const peerId = String(data.peerId || "");
-    if (!peerId) return { ok: false };
-    const convId = this.store.makeConvId(accountId, peerId);
-    if (Array.isArray(data.messages)) {
-      for (const m of data.messages) {
-        if (!m || m.id === undefined) continue;
-        this.store.mergeHistoryMessage({
-          ...m,
-          convId,
-          accountId,
-          platform: "telegram",
-          peerId,
-        });
-      }
-    }
+    const ref = this._requirePeerConv(accountId, data.peerId);
+    if (!ref) return { ok: false };
+    this._mergeHistoryBatch(accountId, data.messages, ref.peerId, ref.convId);
     this.store.scheduleSave();
-    this.emitEvent("messages_updated", { convId, messages: this.store.getMessages(convId) });
-    this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
+    this.emitEvent("messages_updated", {
+      convId: ref.convId,
+      messages: this.store.getMessages(ref.convId),
+    });
+    this._emitConversationsUpdated();
     return { ok: true };
   }
 
   _onNewMessage(accountId, acc, data) {
     const prevPub = this.store.toPublicAccount(acc);
     if (data.conversation && data.conversation.peerId) {
-      this.store.upsertConversation({
-        ...data.conversation,
-        accountId,
-        platform: "telegram",
-        peerId: String(data.conversation.peerId),
-      });
+      this.store.upsertConversation(
+        sanitizeConversationPatch(data.conversation, { accountId, platform: "telegram" })
+      );
     }
     if (data.message && data.message.peerId && data.message.id !== undefined) {
       const shouldInc =
@@ -574,9 +583,7 @@ export class TelegramSyncController {
     if (!peerId || !avatarUrl) return { ok: false };
     const res = this.store.setPeerAvatar(accountId, peerId, avatarUrl, Boolean(data.isSelf));
     if (res.accountUpdated) this.emitEvent("account_updated", res.accountUpdated);
-    if (res.convUpdated) {
-      this.emitEvent("conversations_updated", { conversations: this.store.listConversations() });
-    }
+    if (res.convUpdated) this._emitConversationsUpdated();
     for (const cid of res.updatedConvIds) {
       this.emitEvent("messages_updated", { convId: cid, messages: this.store.getMessages(cid) });
     }
@@ -584,24 +591,22 @@ export class TelegramSyncController {
   }
 
   _onMediaReady(accountId, data) {
-    const peerId = String(data.peerId || "");
+    const ref = this._requirePeerConv(accountId, data.peerId);
     const msgId = String(data.msgId || "");
     const mediaUrl = String(data.mediaUrl || "");
-    if (!peerId || !msgId || !mediaUrl) return { ok: false };
-    const convId = this.store.makeConvId(accountId, peerId);
-    const updated = this.store.setMessageMediaUrl(convId, msgId, mediaUrl);
-    if (updated) this.emitEvent("messages_updated", { convId, messages: updated });
+    if (!ref || !msgId || !mediaUrl) return { ok: false };
+    const updated = this.store.setMessageMediaUrl(ref.convId, msgId, mediaUrl);
+    if (updated) this.emitEvent("messages_updated", { convId: ref.convId, messages: updated });
     return { ok: true };
   }
 
   _onReactionsUpdated(accountId, data) {
-    const peerId = String(data.peerId || "");
+    const ref = this._requirePeerConv(accountId, data.peerId);
     const msgId = String(data.msgId || "");
-    if (!peerId || !msgId) return { ok: false };
-    const convId = this.store.makeConvId(accountId, peerId);
-    this.reactionRollbackMap.delete(`${convId}:${msgId}`);
-    const updated = this.store.setMessageReactions(convId, msgId, data.reactions || []);
-    if (updated) this.emitEvent("messages_updated", { convId, messages: updated });
+    if (!ref || !msgId) return { ok: false };
+    this.reactionRollbackMap.delete(`${ref.convId}:${msgId}`);
+    const updated = this.store.setMessageReactions(ref.convId, msgId, data.reactions || []);
+    if (updated) this.emitEvent("messages_updated", { convId: ref.convId, messages: updated });
     return { ok: true };
   }
 
