@@ -25,6 +25,7 @@ import { cleanErrorMessage, isBenignError, parseTelegramDeepLink } from "../util
 import {
   focusElementNoScroll,
   jumpToMessage,
+  patchActiveConvSelectionInPlace,
   pruneExpiredTypingForConv,
   scrollMessagesToBottom,
   setPendingPrependAnchorHeight,
@@ -32,7 +33,7 @@ import {
 } from "./dom-helpers";
 import { cancelMediaSearchTimers } from "./media";
 import { clearPendingInlineButton, resetTypingThrottle } from "./message-actions";
-import { markConvColumnEnter, markInfoDrawerEnter, markStageSwitch } from "./motion";
+import { markConvColumnEnter, markConvListFilterSwitch, markInfoDrawerEnter, markStageSwitch } from "./motion";
 
 let selectConvSeq = 0;
 let chatSearchTimer: number | null = null;
@@ -150,9 +151,11 @@ export async function selectConversation(convId: string) {
     }
   }
 
+  const patchedInPlace = initialUnread === 0 && patchActiveConvSelectionInPlace(convId);
+
   scheduleRender({
     header: initialUnread > 0,
-    convList: true,
+    convList: !patchedInPlace,
     chatHeader: true,
     chatMessages: true,
     composer: true,
@@ -431,11 +434,14 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
     case "clear-search":
       clearGlobalSearch(false);
       return true;
-    case "set-subfilter":
-      state.subFilter = (target.dataset.filter as ConvSubFilter) || "all";
+    case "set-subfilter": {
+      const nextFilter = (target.dataset.filter as ConvSubFilter) || "all";
+      if (state.subFilter !== nextFilter) markConvListFilterSwitch();
+      state.subFilter = nextFilter;
       state.convRenderLimit = 120;
       scheduleRender({ convHeader: true, convList: true });
       return true;
+    }
     case "select-conv":
       if (target.dataset.convId) await selectConversation(target.dataset.convId);
       return true;
@@ -497,11 +503,14 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
     case "save-tags":
       await saveActiveTags();
       return true;
-    case "select-folder":
-      state.selectedFolderKey = target.dataset.folderKey || "all";
+    case "select-folder": {
+      const nextKey = target.dataset.folderKey || "all";
+      if (state.selectedFolderKey !== nextKey) markConvListFilterSwitch();
+      state.selectedFolderKey = nextKey;
       state.convRenderLimit = 120;
       scheduleRender({ convHeader: true, convList: true });
       return true;
+    }
     case "open-new-chat": {
       const hadHeaderMenus = state.accountMenuOpen || state.soundMenuOpen || state.themeMenuOpen;
       const hadCtx = Boolean(state.contextMenu);

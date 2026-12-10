@@ -5,6 +5,7 @@ import {
   setRegionHtml,
   showToast,
   state,
+  syncRegionHtmlCache,
 } from "../state";
 import type { TypingEventPayload } from "../types";
 import { escapeHtml, formatMembers } from "../utils";
@@ -284,4 +285,25 @@ export function clearTypingForMissingConvs(validConvIds: Set<string>) {
       delete state.typingByConv[cid];
     }
   }
+}
+
+/**
+ * Toggles `.active` directly on existing `.conv-item` rows so CSS selection transitions
+ * and `.conv-active-bar` glide smoothly without rebuilding `#conv-list`.
+ */
+export function patchActiveConvSelectionInPlace(convId: string): boolean {
+  const listEl = document.getElementById("conv-list");
+  if (!listEl) return false;
+  const target = listEl.querySelector<HTMLElement>(
+    `.conv-item[data-conv-id="${CSS.escape(convId)}"]`
+  );
+  if (!target) return false;
+
+  const prevActives = listEl.querySelectorAll<HTMLElement>(".conv-item.active");
+  for (let i = 0; i < prevActives.length; i++) {
+    if (prevActives[i] !== target) prevActives[i].classList.remove("active");
+  }
+  target.classList.add("active");
+  syncRegionHtmlCache("convList", listEl.innerHTML);
+  return true;
 }

@@ -1,7 +1,7 @@
 import { telegramApi } from "../api";
 import { syncComposerControls } from "../render/chat";
 import { soundEngine } from "../sound";
-import { activeConversation, scheduleRender, state } from "../state";
+import { activeConversation, dismissToast, scheduleRender, state } from "../state";
 import {
   closeAddModal,
   handleAccountAction,
@@ -385,6 +385,10 @@ export function bindEvents() {
     if (!action) return;
 
     try {
+      if (action === "dismiss-toast") {
+        dismissToast();
+        return;
+      }
       if (await handleAccountAction(action, target, ev)) return;
       if (await handleConvAction(action, target)) return;
       if (await handleMessageAction(action, target, ev)) return;

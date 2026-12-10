@@ -4,7 +4,9 @@ import type { Conversation, TelegramSearchResult } from "../types";
 import { escapeHtml, formatBadge, formatShortTime } from "../utils";
 import { renderAvatar } from "./avatar";
 
-export function renderFilterPillsHtml(): string {
+const SUB_FILTERS = ["all", "unread", "user", "group"] as const;
+
+function buildFoldersData() {
   const folderEntries: { key: string; label: string }[] = [];
   if (state.railView !== "zalo") {
     for (const [accId, list] of Object.entries(state.foldersByAccount)) {
@@ -29,36 +31,82 @@ export function renderFilterPillsHtml(): string {
     }
   }
 
-  const foldersHtml =
-    folderEntries.length > 0 || archivedCount > 0
-      ? `
-        <div class="folder-strip">
-          <button class="folder-chip ${state.selectedFolderKey === "all" ? "active" : ""}" data-action="select-folder" data-folder-key="all">Chính</button>
-          ${folderEntries
-            .map(
-              (f) => `
-                <button class="folder-chip ${state.selectedFolderKey === f.key ? "active" : ""}" data-action="select-folder" data-folder-key="${escapeHtml(f.key)}">${escapeHtml(f.label)}</button>
-              `
-            )
-            .join("")}
-          ${
-            archivedCount > 0
-              ? `<button class="folder-chip ${state.selectedFolderKey === "archived" ? "active" : ""}" data-action="select-folder" data-folder-key="archived">${ICONS.archive}<span>Lưu trữ (${archivedCount})</span></button>`
-              : ""
-          }
-        </div>
-      `
-      : "";
+  const signature =
+    folderEntries.map((f) => `${f.key}=${f.label}`).join("|") + `#arch:${archivedCount}`;
+  return { folderEntries, archivedCount, signature };
+}
+
+function renderFoldersStripInner(
+  folderEntries: { key: string; label: string }[],
+  archivedCount: number
+): string {
+  if (folderEntries.length === 0 && archivedCount === 0) return "";
+  return `
+    <div class="folder-strip">
+      <button class="folder-chip ${state.selectedFolderKey === "all" ? "active" : ""}" data-action="select-folder" data-folder-key="all">Chính</button>
+      ${folderEntries
+        .map(
+          (f) => `
+            <button class="folder-chip ${state.selectedFolderKey === f.key ? "active" : ""}" data-action="select-folder" data-folder-key="${escapeHtml(f.key)}">${escapeHtml(f.label)}</button>
+          `
+        )
+        .join("")}
+      ${
+        archivedCount > 0
+          ? `<button class="folder-chip ${state.selectedFolderKey === "archived" ? "active" : ""}" data-action="select-folder" data-folder-key="archived">${ICONS.archive}<span>Lưu trữ (${archivedCount})</span></button>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+export function renderFilterPillsHtml(): string {
+  const { folderEntries, archivedCount, signature } = buildFoldersData();
+  const activeTabIdx = Math.max(0, SUB_FILTERS.indexOf(state.subFilter));
+  const foldersInner = renderFoldersStripInner(folderEntries, archivedCount);
 
   return `
-    <div class="filter-pills-row">
-      <button class="filter-pill ${state.subFilter === "all" ? "active" : ""}" data-action="set-subfilter" data-filter="all">Tất cả</button>
-      <button class="filter-pill ${state.subFilter === "unread" ? "active" : ""}" data-action="set-subfilter" data-filter="unread">Chưa đọc</button>
-      <button class="filter-pill ${state.subFilter === "user" ? "active" : ""}" data-action="set-subfilter" data-filter="user">Cá nhân</button>
-      <button class="filter-pill ${state.subFilter === "group" ? "active" : ""}" data-action="set-subfilter" data-filter="group">Nhóm</button>
+    <div class="filter-pills-row" style="--active-tab:${activeTabIdx};">
+      <button class="filter-pill ${activeTabIdx === 0 ? "active" : ""}" data-action="set-subfilter" data-filter="all">Tất cả</button>
+      <button class="filter-pill ${activeTabIdx === 1 ? "active" : ""}" data-action="set-subfilter" data-filter="unread">Chưa đọc</button>
+      <button class="filter-pill ${activeTabIdx === 2 ? "active" : ""}" data-action="set-subfilter" data-filter="user">Cá nhân</button>
+      <button class="filter-pill ${activeTabIdx === 3 ? "active" : ""}" data-action="set-subfilter" data-filter="group">Nhóm</button>
+      <span class="filter-tab-slider" aria-hidden="true"></span>
     </div>
-    ${foldersHtml}
+    <div class="folder-strip-host" data-folders-sig="${escapeHtml(signature)}">${foldersInner}</div>
   `;
+}
+
+/**
+ * Patches filter tab active states, sliding underline, and folder chips in-place
+ * so tab underlines glide smoothly without recreating DOM nodes.
+ */
+export function syncFilterPillsInPlace(container: HTMLElement | null) {
+  if (!container) return;
+  const row = container.querySelector<HTMLElement>(".filter-pills-row");
+  const folderHost = container.querySelector<HTMLElement>(".folder-strip-host");
+  if (!row || !folderHost) {
+    container.innerHTML = renderFilterPillsHtml();
+    return;
+  }
+
+  const activeTabIdx = Math.max(0, SUB_FILTERS.indexOf(state.subFilter));
+  row.style.setProperty("--active-tab", String(activeTabIdx));
+  const pills = row.querySelectorAll<HTMLElement>(".filter-pill[data-filter]");
+  for (let i = 0; i < pills.length; i++) {
+    pills[i].classList.toggle("active", pills[i].dataset.filter === state.subFilter);
+  }
+
+  const { folderEntries, archivedCount, signature } = buildFoldersData();
+  if (folderHost.dataset.foldersSig !== signature) {
+    folderHost.dataset.foldersSig = signature;
+    folderHost.innerHTML = renderFoldersStripInner(folderEntries, archivedCount);
+  } else {
+    const chips = folderHost.querySelectorAll<HTMLElement>(".folder-chip[data-folder-key]");
+    for (let i = 0; i < chips.length; i++) {
+      chips[i].classList.toggle("active", chips[i].dataset.folderKey === state.selectedFolderKey);
+    }
+  }
 }
 
 function renderConversationItem(c: Conversation, showAccountTag: boolean, hasQuery: boolean): string {

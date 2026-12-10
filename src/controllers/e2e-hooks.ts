@@ -1,5 +1,5 @@
 import { getE2eAction } from "../api";
-import { ALL_REGIONS, applyAppTheme, scheduleRender, state } from "../state";
+import { ALL_REGIONS, applyAppTheme, scheduleRender, showToast, state } from "../state";
 import type { AppTheme } from "../types";
 import { isImageMedia } from "../utils";
 import { openAddModal, startTelegramQr } from "./account-flows";
@@ -173,6 +173,19 @@ export async function runE2eActionIfRequested() {
             scheduleRender({ header: true });
           }, 3800);
         }
+      }
+    } else if (e2e === "verify_toast_sidebar") {
+      applyAppTheme("obsidian", false);
+      state.railView = "telegram";
+      scheduleRender({ header: true, convHeader: true, convList: true });
+      const target =
+        state.conversations.find((c) => c.platform === "telegram" && c.title === "Vibe Chat") ||
+        state.conversations.find((c) => c.platform === "telegram" && c.canSend !== false);
+      if (target) {
+        await selectConversation(target.id);
+        window.setTimeout(() => {
+          showToast("Đã đồng bộ hội thoại Telegram thành công.");
+        }, 5600);
       }
     } else if (e2e === "verify_redesign_empty") {
       applyAppTheme("obsidian", false);

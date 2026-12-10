@@ -142,6 +142,7 @@ export interface AppState {
   editingTags: boolean;
   tagDraft: string;
   toast: string | null;
+  toastLeaving: boolean;
   modal: AddModalState;
 }
 
@@ -239,6 +240,7 @@ export const state: AppState = {
   editingTags: false,
   tagDraft: "",
   toast: null,
+  toastLeaving: false,
   modal: {
     open: false,
     platform: "zalo",
@@ -294,6 +296,7 @@ const pendingFlags: RenderFlags = {};
 let rafHandle: number | null = null;
 let flushCallback: ((flags: RenderFlags) => void) | null = null;
 let toastTimer: number | null = null;
+let toastExitTimer: number | null = null;
 const lastRegionHtml: Record<string, string> = {};
 
 export function setRenderFlusher(fn: (flags: RenderFlags) => void) {
@@ -337,14 +340,53 @@ export function clearRegionHtml(key: string, el: HTMLElement | null) {
   if (el) el.innerHTML = "";
 }
 
-export function showToast(msg: string) {
-  state.toast = msg;
+function clearToastTimers() {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (toastExitTimer !== null) {
+    window.clearTimeout(toastExitTimer);
+    toastExitTimer = null;
+  }
+}
+
+export function dismissToast() {
+  clearToastTimers();
+  if (!state.toast || state.toastLeaving) return;
+  state.toastLeaving = true;
   scheduleRender({ toast: true });
-  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastExitTimer = window.setTimeout(() => {
+    toastExitTimer = null;
+    state.toast = null;
+    state.toastLeaving = false;
+    scheduleRender({ toast: true });
+  }, 190);
+}
+
+export function pauseToastTimer() {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+}
+
+export function resumeToastTimer() {
+  if (!state.toast || state.toastLeaving || toastTimer !== null) return;
   toastTimer = window.setTimeout(() => {
     toastTimer = null;
-    state.toast = null;
-    scheduleRender({ toast: true });
+    dismissToast();
+  }, 1600);
+}
+
+export function showToast(msg: string) {
+  clearToastTimers();
+  state.toast = msg;
+  state.toastLeaving = false;
+  scheduleRender({ toast: true });
+  toastTimer = window.setTimeout(() => {
+    toastTimer = null;
+    dismissToast();
   }, 3200);
 }
 

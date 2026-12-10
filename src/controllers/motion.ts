@@ -9,6 +9,7 @@ const activeAnimations = new WeakMap<HTMLElement, Map<string, ActiveAnimationCle
 let pendingStageEnter = false;
 let pendingInfoDrawerEnter = false;
 let pendingConvColumnEnter = false;
+let pendingConvListSwitch = false;
 const pendingMsgEnters = new Set<string>();
 
 let railBadgesInitialized = false;
@@ -97,6 +98,16 @@ export function markConvColumnEnter() {
 export function consumeConvColumnEnter(): boolean {
   if (!pendingConvColumnEnter) return false;
   pendingConvColumnEnter = false;
+  return true;
+}
+
+export function markConvListFilterSwitch() {
+  pendingConvListSwitch = true;
+}
+
+export function consumeConvListFilterSwitch(): boolean {
+  if (!pendingConvListSwitch) return false;
+  pendingConvListSwitch = false;
   return true;
 }
 

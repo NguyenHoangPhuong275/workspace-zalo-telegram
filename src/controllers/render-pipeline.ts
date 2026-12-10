@@ -9,9 +9,9 @@ import {
 import { renderContextMenuHtml } from "../render/context-menu";
 import {
   renderConversationListHtml,
-  renderFilterPillsHtml,
+  syncFilterPillsInPlace,
 } from "../render/conversations";
-import { renderHeaderBrandHtml, renderHeaderRightHtml, renderSpaceRailHtml } from "../render/header";
+import { renderHeaderBrandHtml, renderHeaderRightHtml, syncSpaceRailInPlace } from "../render/header";
 import { renderInfoDrawerHtml } from "../render/info-drawer";
 import { renderMediaDrawerHtml } from "../render/media-drawer";
 import { renderLightboxHtml, renderModalHtml } from "../render/overlays";
@@ -19,6 +19,8 @@ import {
   activeConversation,
   clearRegionHtml,
   filteredConversations,
+  pauseToastTimer,
+  resumeToastTimer,
   scheduleRender,
   setRegionHtml,
   state,
@@ -36,6 +38,7 @@ import { syncLightboxImageDims } from "./lightbox";
 import { stageFileForActiveConv } from "./message-actions";
 import {
   consumeConvColumnEnter,
+  consumeConvListFilterSwitch,
   consumeInfoDrawerEnter,
   consumeMessageEnters,
   consumeStageSwitch,
@@ -59,6 +62,26 @@ const MODAL_FOCUS_IDS = [
   "input-zalo-imei",
 ] as const;
 
+let infoDrawerCloseTimer: number | null = null;
+
+function inferToastTone(msg: string): "success" | "error" | "warn" | "info" {
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes("thất bại") ||
+    lower.includes("lỗi") ||
+    lower.startsWith("không ")
+  ) {
+    return "error";
+  }
+  if (lower.includes("ngoại tuyến") || lower.includes("vui lòng") || lower.includes("cảnh báo")) {
+    return "warn";
+  }
+  if (lower.startsWith("đã ") || lower.includes("thành công")) {
+    return "success";
+  }
+  return "info";
+}
+
 export function mountAppShell() {
   const root = document.getElementById("app");
   if (!root) return;
@@ -71,35 +94,37 @@ export function mountAppShell() {
       <div class="hub-body" id="hub-body">
         <aside class="space-rail" id="region-rail"></aside>
         <section class="conv-column" id="conv-column">
-          <div class="conv-header">
-            <div class="conv-search-bar">
-              <div class="conv-search-wrap">
-                <span class="search-icon">${ICONS.search}</span>
-                <input
-                  id="search-input"
-                  class="conv-search-input"
-                  type="text"
-                  placeholder="Tìm hội thoại, @username..."
-                  autocomplete="off"
-                  spellcheck="false"
-                />
+          <div class="conv-column-inner">
+            <div class="conv-header">
+              <div class="conv-search-bar">
+                <div class="conv-search-wrap">
+                  <span class="search-icon">${ICONS.search}</span>
+                  <input
+                    id="search-input"
+                    class="conv-search-input"
+                    type="text"
+                    placeholder="Tìm hội thoại, @username..."
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <button
+                    id="btn-clear-search"
+                    class="search-clear-btn"
+                    style="display:none;"
+                    title="Xóa tìm kiếm"
+                    data-action="clear-search"
+                  >${ICONS.close}</button>
+                </div>
                 <button
-                  id="btn-clear-search"
-                  class="search-clear-btn"
-                  style="display:none;"
-                  title="Xóa tìm kiếm"
-                  data-action="clear-search"
-                >${ICONS.close}</button>
+                  class="icon-btn conv-compose-btn"
+                  title="Cuộc trò chuyện mới (SĐT Zalo / @username Telegram)"
+                  data-action="open-new-chat"
+                >${ICONS.compose}</button>
               </div>
-              <button
-                class="icon-btn conv-compose-btn"
-                title="Cuộc trò chuyện mới (SĐT Zalo / @username Telegram)"
-                data-action="open-new-chat"
-              >${ICONS.compose}</button>
+              <div class="filter-pills" id="region-filter-pills"></div>
             </div>
-            <div class="filter-pills" id="region-filter-pills"></div>
+            <div class="conv-list" id="conv-list"></div>
           </div>
-          <div class="conv-list" id="conv-list"></div>
         </section>
         <main class="chat-pane" id="chat-pane">
           <header class="chat-header" id="region-chat-header" style="display:none;"></header>
@@ -119,7 +144,9 @@ export function mountAppShell() {
             </div>
           </div>
         </main>
-        <aside class="info-drawer" id="region-info-drawer" style="display:none;"></aside>
+        <aside class="info-drawer" id="region-info-drawer">
+          <div class="info-drawer-inner" id="region-info-drawer-inner"></div>
+        </aside>
       </div>
     </div>
     <div id="region-context-menu"></div>
@@ -127,6 +154,10 @@ export function mountAppShell() {
     <div id="region-lightbox"></div>
     <div id="region-toast"></div>
   `;
+
+  const toastHost = document.getElementById("region-toast");
+  toastHost?.addEventListener("mouseenter", pauseToastTimer);
+  toastHost?.addEventListener("mouseleave", resumeToastTimer);
 
   // Passive, rAF-throttled scroll handlers to avoid layout thrashing on fast wheel/trackpad scroll
   const convList = document.getElementById("conv-list");
@@ -214,26 +245,28 @@ export function flushRender(flags: RenderFlags) {
     setRegionHtml("headerBrand", document.getElementById("region-header-brand"), renderHeaderBrandHtml());
     setRegionHtml("headerRight", document.getElementById("region-header-right"), renderHeaderRightHtml());
     const railEl = document.getElementById("region-rail");
-    if (setRegionHtml("rail", railEl, renderSpaceRailHtml())) {
+    if (syncSpaceRailInPlace(railEl)) {
       pulseChangedSpaceBadges(railEl);
     }
+    consumeConvColumnEnter();
     document.getElementById("hub-body")?.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
-    if (!state.sidebarCollapsed && consumeConvColumnEnter()) {
-      triggerTransientClass(document.getElementById("conv-column"), "conv-column-enter", 260);
-    }
   }
 
   if (flags.convHeader) {
-    setRegionHtml("filterPills", document.getElementById("region-filter-pills"), renderFilterPillsHtml());
+    syncFilterPillsInPlace(document.getElementById("region-filter-pills"));
   }
 
   if (flags.convList) {
     const convListEl = document.getElementById("conv-list");
+    const filterSwitched = consumeConvListFilterSwitch();
     if (convListEl) {
-      const prevTop = convListEl.scrollTop;
+      const prevTop = filterSwitched ? 0 : convListEl.scrollTop;
       const filtered = filteredConversations();
       if (setRegionHtml("convList", convListEl, renderConversationListHtml(filtered))) {
         convListEl.scrollTop = prevTop;
+        if (filterSwitched) {
+          triggerTransientClass(convListEl, "conv-list-enter", 240);
+        }
       }
     }
   }
@@ -352,20 +385,25 @@ export function flushRender(flags: RenderFlags) {
   }
 
   if (flags.infoDrawer) {
-    const infoEl = document.getElementById("region-info-drawer");
+    const infoInner = document.getElementById("region-info-drawer-inner");
     const bodyEl = document.getElementById("hub-body");
     const show = Boolean(state.infoDrawerOpen && activeConv);
+    consumeInfoDrawerEnter();
+    if (infoDrawerCloseTimer !== null) {
+      window.clearTimeout(infoDrawerCloseTimer);
+      infoDrawerCloseTimer = null;
+    }
     bodyEl?.classList.toggle("with-info-drawer", show);
-    if (infoEl) {
-      infoEl.style.display = show ? "flex" : "none";
+    if (infoInner) {
       if (show) {
-        setRegionHtml("infoDrawer", infoEl, renderInfoDrawerHtml(activeConv));
-        if (consumeInfoDrawerEnter()) {
-          triggerTransientClass(infoEl, "info-drawer-enter", 260);
-        }
+        setRegionHtml("infoDrawer", infoInner, renderInfoDrawerHtml(activeConv));
       } else {
-        consumeInfoDrawerEnter();
-        clearRegionHtml("infoDrawer", infoEl);
+        infoDrawerCloseTimer = window.setTimeout(() => {
+          infoDrawerCloseTimer = null;
+          if (!state.infoDrawerOpen || !activeConversation()) {
+            clearRegionHtml("infoDrawer", document.getElementById("region-info-drawer-inner"));
+          }
+        }, 280);
       }
     }
   }
@@ -382,10 +420,15 @@ export function flushRender(flags: RenderFlags) {
   }
 
   if (flags.toast) {
-    setRegionHtml(
-      "toast",
-      document.getElementById("region-toast"),
-      state.toast ? `<div class="toast">${escapeHtml(state.toast)}</div>` : ""
-    );
+    const toastHtml = state.toast
+      ? `
+        <div class="toast tone-${inferToastTone(state.toast)}${state.toastLeaving ? " toast-leaving" : ""}" role="status" aria-live="polite">
+          <span class="toast-dot" aria-hidden="true"></span>
+          <span class="toast-text">${escapeHtml(state.toast)}</span>
+          <button class="toast-close" title="Đóng" aria-label="Đóng thông báo" data-action="dismiss-toast">${ICONS.close}</button>
+        </div>
+      `
+      : "";
+    setRegionHtml("toast", document.getElementById("region-toast"), toastHtml);
   }
 }

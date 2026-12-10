@@ -45,37 +45,41 @@ export function renderHeaderBrandHtml(): string {
   `;
 }
 
+const RAIL_VIEWS = ["all", "zalo", "telegram", "unread"] as const;
+
 export function renderSpaceRailHtml(): string {
   const { totalUnread, zaloUnread, tgUnread } = computeUnreadCounts();
-  const isAll = !state.selectedAccountId && state.railView === "all";
-  const isZalo = !state.selectedAccountId && state.railView === "zalo";
-  const isTg = !state.selectedAccountId && state.railView === "telegram";
-  const isUnread = !state.selectedAccountId && state.railView === "unread";
+  const activeIdx = state.selectedAccountId
+    ? -1
+    : Math.max(0, RAIL_VIEWS.indexOf(state.railView));
+  const toneClass = activeIdx >= 0 ? RAIL_VIEWS[activeIdx] : "none";
+  const indicatorY = activeIdx >= 0 ? activeIdx * 52 + 13 : 13;
 
   return `
     <nav class="space-rail-top" aria-label="Không gian hộp thư">
-      <button class="space-btn all ${isAll ? "active" : ""}" data-action="set-rail-view" data-view="all" title="Tất cả hội thoại" aria-label="Tất cả hội thoại">
-        <span class="space-notch"></span>
+      <span
+        class="space-rail-indicator ${toneClass} ${activeIdx < 0 ? "hidden" : ""}"
+        style="transform: translate3d(0, ${indicatorY}px, 0);"
+        aria-hidden="true"
+      ></span>
+      <button class="space-btn all ${activeIdx === 0 ? "active" : ""}" data-action="set-rail-view" data-view="all" title="Tất cả hội thoại" aria-label="Tất cả hội thoại">
         <span class="space-icon">${ICONS.inbox}</span>
-        ${totalUnread > 0 ? `<span class="space-badge" data-badge-key="all">${formatBadge(totalUnread)}</span>` : ""}
+        <span class="space-badge ${totalUnread > 0 ? "" : "is-empty"}" data-badge-key="all">${totalUnread > 0 ? formatBadge(totalUnread) : ""}</span>
       </button>
 
-      <button class="space-btn zalo ${isZalo ? "active" : ""}" data-action="set-rail-view" data-view="zalo" title="Hội thoại Zalo" aria-label="Hội thoại Zalo">
-        <span class="space-notch"></span>
+      <button class="space-btn zalo ${activeIdx === 1 ? "active" : ""}" data-action="set-rail-view" data-view="zalo" title="Hội thoại Zalo" aria-label="Hội thoại Zalo">
         <span class="space-icon">${ICONS.zaloMark}</span>
-        ${zaloUnread > 0 ? `<span class="space-badge zalo" data-badge-key="zalo">${formatBadge(zaloUnread)}</span>` : ""}
+        <span class="space-badge zalo ${zaloUnread > 0 ? "" : "is-empty"}" data-badge-key="zalo">${zaloUnread > 0 ? formatBadge(zaloUnread) : ""}</span>
       </button>
 
-      <button class="space-btn telegram ${isTg ? "active" : ""}" data-action="set-rail-view" data-view="telegram" title="Hội thoại Telegram" aria-label="Hội thoại Telegram">
-        <span class="space-notch"></span>
+      <button class="space-btn telegram ${activeIdx === 2 ? "active" : ""}" data-action="set-rail-view" data-view="telegram" title="Hội thoại Telegram" aria-label="Hội thoại Telegram">
         <span class="space-icon">${ICONS.telegramMark}</span>
-        ${tgUnread > 0 ? `<span class="space-badge telegram" data-badge-key="telegram">${formatBadge(tgUnread)}</span>` : ""}
+        <span class="space-badge telegram ${tgUnread > 0 ? "" : "is-empty"}" data-badge-key="telegram">${tgUnread > 0 ? formatBadge(tgUnread) : ""}</span>
       </button>
 
-      <button class="space-btn unread ${isUnread ? "active" : ""}" data-action="set-rail-view" data-view="unread" title="Hội thoại chưa đọc" aria-label="Hội thoại chưa đọc">
-        <span class="space-notch"></span>
+      <button class="space-btn unread ${activeIdx === 3 ? "active" : ""}" data-action="set-rail-view" data-view="unread" title="Hội thoại chưa đọc" aria-label="Hội thoại chưa đọc">
         <span class="space-icon">${ICONS.unread}</span>
-        ${totalUnread > 0 ? `<span class="space-badge" data-badge-key="unread">${formatBadge(totalUnread)}</span>` : ""}
+        <span class="space-badge ${totalUnread > 0 ? "" : "is-empty"}" data-badge-key="unread">${totalUnread > 0 ? formatBadge(totalUnread) : ""}</span>
       </button>
     </nav>
 
@@ -87,6 +91,7 @@ export function renderSpaceRailHtml(): string {
       <button
         class="space-util-btn ${state.sidebarCollapsed ? "active" : ""}"
         data-action="toggle-sidebar"
+        data-rail-sidebar-toggle="1"
         title="${state.sidebarCollapsed ? "Hiện danh sách hội thoại (Ctrl+\\)" : "Thu gọn danh sách hội thoại (Ctrl+\\)"}"
         aria-label="${state.sidebarCollapsed ? "Hiện danh sách hội thoại" : "Thu gọn danh sách hội thoại"}"
       >
@@ -94,6 +99,69 @@ export function renderSpaceRailHtml(): string {
       </button>
     </div>
   `;
+}
+
+/**
+ * Patches the Space Rail in-place so the sliding active indicator and icon tints
+ * smoothly transition on GPU instead of snapping from an innerHTML wipe.
+ */
+export function syncSpaceRailInPlace(railEl: HTMLElement | null): boolean {
+  if (!railEl) return false;
+  const nav = railEl.querySelector<HTMLElement>(".space-rail-top");
+  if (!nav) {
+    railEl.innerHTML = renderSpaceRailHtml();
+    return true;
+  }
+
+  const { totalUnread, zaloUnread, tgUnread } = computeUnreadCounts();
+  const activeIdx = state.selectedAccountId
+    ? -1
+    : Math.max(0, RAIL_VIEWS.indexOf(state.railView));
+
+  const indicator = nav.querySelector<HTMLElement>(".space-rail-indicator");
+  if (indicator) {
+    indicator.className = `space-rail-indicator ${activeIdx >= 0 ? RAIL_VIEWS[activeIdx] : "none"} ${activeIdx < 0 ? "hidden" : ""}`;
+    if (activeIdx >= 0) {
+      indicator.style.transform = `translate3d(0, ${activeIdx * 52 + 13}px, 0)`;
+    }
+  }
+
+  const counts: Record<string, number> = {
+    all: totalUnread,
+    zalo: zaloUnread,
+    telegram: tgUnread,
+    unread: totalUnread,
+  };
+  let badgeChanged = false;
+  const btns = nav.querySelectorAll<HTMLElement>(".space-btn[data-view]");
+  for (let i = 0; i < btns.length; i++) {
+    const btn = btns[i];
+    const view = btn.dataset.view || "";
+    btn.classList.toggle("active", activeIdx >= 0 && RAIL_VIEWS[activeIdx] === view);
+    const badge = btn.querySelector<HTMLElement>(".space-badge");
+    if (badge) {
+      const count = counts[view] || 0;
+      const nextText = count > 0 ? formatBadge(count) : "";
+      if (badge.textContent !== nextText) {
+        badge.textContent = nextText;
+        badgeChanged = true;
+      }
+      badge.classList.toggle("is-empty", count <= 0);
+    }
+  }
+
+  const toggleBtn = railEl.querySelector<HTMLElement>("[data-rail-sidebar-toggle]");
+  if (toggleBtn) {
+    toggleBtn.classList.toggle("active", state.sidebarCollapsed);
+    const label = state.sidebarCollapsed
+      ? "Hiện danh sách hội thoại (Ctrl+\\)"
+      : "Thu gọn danh sách hội thoại (Ctrl+\\)";
+    if (toggleBtn.title !== label) {
+      toggleBtn.title = label;
+      toggleBtn.setAttribute("aria-label", label);
+    }
+  }
+  return badgeChanged;
 }
 
 function renderAccountDropdownMenuHtml(onlineCount: number): string {

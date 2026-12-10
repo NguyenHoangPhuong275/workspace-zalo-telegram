@@ -10,7 +10,7 @@ import {
 } from "../state";
 import type { AppTheme, Platform, PublicAccount, RailView } from "../types";
 import { cleanErrorMessage, isBenignError } from "../utils";
-import { markConvColumnEnter } from "./motion";
+import { markConvColumnEnter, markConvListFilterSwitch } from "./motion";
 
 const busyAccountActions = new Set<string>();
 
@@ -278,26 +278,32 @@ export async function handleAccountAction(
       state.accountMenuOpen = false;
       state.convRenderLimit = 120;
       resetInvalidFolderForCurrentView();
+      markConvListFilterSwitch();
       scheduleRender({ header: true, convHeader: true, convList: true });
       return true;
-    case "set-rail-view":
+    case "set-rail-view": {
+      const nextView = (target.dataset.view as RailView) || "all";
+      const changed = state.selectedAccountId !== null || state.railView !== nextView;
       state.selectedAccountId = null;
       state.accountMenuOpen = false;
       state.convRenderLimit = 120;
-      state.railView = (target.dataset.view as RailView) || "all";
+      state.railView = nextView;
       if (state.railView === "zalo") {
         state.remoteSearchResults = [];
         state.remoteSearchLoading = false;
       }
       resetInvalidFolderForCurrentView();
+      if (changed) markConvListFilterSwitch();
       scheduleRender({ header: true, convHeader: true, convList: true });
       return true;
+    }
     case "select-account": {
       const id = target.dataset.accountId || null;
       state.selectedAccountId = state.selectedAccountId === id ? null : id;
       state.accountMenuOpen = false;
       state.convRenderLimit = 120;
       resetInvalidFolderForCurrentView();
+      markConvListFilterSwitch();
       scheduleRender({ header: true, convHeader: true, convList: true });
       return true;
     }
