@@ -41,6 +41,8 @@ const store = new UnifiedStore(dataDir);
 const zalo = new ZaloAdapter(store, emitEvent);
 // Pending unauthenticated Telegram QR flows: flowId (= accountId) -> { accountId, rawLabel }
 const pendingTelegramFlows = new Map();
+// Optimistic reaction rollback snapshots: `${convId}:${msgId}` -> previous reactions array
+const reactionRollbackMap = new Map();
 
 function promotePendingTelegramAccount(accountId) {
   if (store.getAccount(accountId)) {
@@ -138,9 +140,14 @@ async function dispatch(method, params = {}) {
         );
       }
       // Optimistic local toggle for Telegram (server updateMessageReactions confirms right after)
-      const updated = store.toggleReaction(convId, msgId, remove ? "" : emoji, true);
-      if (updated) {
-        emitEvent("messages_updated", { convId, messages: updated });
+      const res = store.toggleReaction(convId, msgId, remove ? "" : emoji, true, "", true);
+      if (res?.messages) {
+        reactionRollbackMap.set(`${convId}:${msgId}`, res.previousReactions);
+        if (reactionRollbackMap.size > 100) {
+          const oldest = reactionRollbackMap.keys().next().value;
+          if (oldest) reactionRollbackMap.delete(oldest);
+        }
+        emitEvent("messages_updated", { convId, messages: res.messages });
       }
       return { ok: true };
     }
@@ -335,6 +342,7 @@ async function dispatch(method, params = {}) {
         }
 
         case "new_message": {
+          const prevPub = store.toPublicAccount(acc);
           if (data.conversation && data.conversation.peerId) {
             store.upsertConversation({
               ...data.conversation,
@@ -348,7 +356,7 @@ async function dispatch(method, params = {}) {
               data.incrementUnread !== undefined
                 ? Boolean(data.incrementUnread)
                 : !data.message.isSelf;
-            const { message, conversation } = store.appendMessage(
+            const { message, conversation, replacedLocalId } = store.appendMessage(
               {
                 ...data.message,
                 accountId,
@@ -357,8 +365,19 @@ async function dispatch(method, params = {}) {
               },
               { incrementUnread: shouldInc }
             );
-            emitEvent("message_new", { message, conversation });
-            emitEvent("account_updated", store.toPublicAccount(acc));
+            emitEvent("message_new", {
+              message,
+              conversation,
+              replaceLocalId: replacedLocalId || data.message.replaceLocalId || null,
+            });
+            const nextPub = store.toPublicAccount(acc);
+            if (
+              nextPub.unreadTotal !== prevPub.unreadTotal ||
+              nextPub.conversationCount !== prevPub.conversationCount ||
+              nextPub.status !== prevPub.status
+            ) {
+              emitEvent("account_updated", nextPub);
+            }
           }
           return { ok: true };
         }
@@ -398,10 +417,34 @@ async function dispatch(method, params = {}) {
           const msgId = String(data.msgId || "");
           if (!peerId || !msgId) return { ok: false };
           const convId = store.makeConvId(accountId, peerId);
+          reactionRollbackMap.delete(`${convId}:${msgId}`);
           const updated = store.setMessageReactions(convId, msgId, data.reactions || []);
           if (updated) {
             emitEvent("messages_updated", { convId, messages: updated });
           }
+          return { ok: true };
+        }
+
+        case "reaction_failed": {
+          const peerId = String(data.peerId || "");
+          const msgId = String(data.msgId || "");
+          const convId = peerId ? store.makeConvId(accountId, peerId) : "";
+          const key = `${convId}:${msgId}`;
+          if (convId && msgId && reactionRollbackMap.has(key)) {
+            const prev = reactionRollbackMap.get(key);
+            reactionRollbackMap.delete(key);
+            const updated = store.setMessageReactions(convId, msgId, prev || []);
+            if (updated) {
+              emitEvent("messages_updated", { convId, messages: updated });
+            }
+          }
+          emitEvent("reaction_failed", {
+            accountId,
+            peerId,
+            convId,
+            msgId,
+            error: String(data.error || "Không thả được cảm xúc Telegram."),
+          });
           return { ok: true };
         }
 
@@ -488,14 +531,21 @@ async function dispatch(method, params = {}) {
       const accountId = String(params.accountId || "");
       const acc = store.getAccount(accountId);
       if (!acc || acc.mode !== "webview") return { account: null };
+      const prevPub = store.toPublicAccount(acc);
       if (params.status) acc.status = String(params.status);
       if (params.unreadCount !== undefined) {
         acc.unreadOverride = Math.max(0, Number(params.unreadCount) || 0);
       }
       if (acc.status === "online") acc.lastSyncAt = Date.now();
-      store.scheduleSave();
       const pub = store.toPublicAccount(acc);
-      emitEvent("account_updated", pub);
+      const changed =
+        pub.status !== prevPub.status ||
+        pub.unreadTotal !== prevPub.unreadTotal ||
+        pub.conversationCount !== prevPub.conversationCount;
+      if (changed) {
+        store.scheduleSave();
+        emitEvent("account_updated", pub);
+      }
       return { account: pub };
     }
 

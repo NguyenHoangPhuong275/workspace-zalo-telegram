@@ -191,7 +191,10 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     const id = String(u.id);
     const prev = usersById.get(id) || {};
     const merged = Object.assign({}, prev, u);
-    if (!merged.accessHash && prev.accessHash) merged.accessHash = prev.accessHash;
+    if (prev.accessHash && (!merged.accessHash || (u.isMin && !prev.isMin))) {
+      merged.accessHash = prev.accessHash;
+      if (!prev.isMin) merged.isMin = false;
+    }
     if (!merged.avatarPhotoId && prev.avatarPhotoId) merged.avatarPhotoId = prev.avatarPhotoId;
     if (!merged.avatarHash && prev.avatarHash) merged.avatarHash = prev.avatarHash;
     usersById.set(id, merged);
@@ -203,10 +206,19 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     const id = String(c.id);
     const prev = chatsById.get(id) || {};
     const merged = Object.assign({}, prev, c);
-    if (!merged.accessHash && prev.accessHash) merged.accessHash = prev.accessHash;
+    if (prev.accessHash && (!merged.accessHash || (c.isMin && !prev.isMin))) {
+      merged.accessHash = prev.accessHash;
+      if (!prev.isMin) merged.isMin = false;
+    }
     if (!merged.avatarPhotoId && prev.avatarPhotoId) merged.avatarPhotoId = prev.avatarPhotoId;
     if (!merged.avatarHash && prev.avatarHash) merged.avatarHash = prev.avatarHash;
     chatsById.set(id, merged);
+  }
+
+  function needsFullAccessHash(id, chat) {
+    if (!chat) return true;
+    const requiresHash = !id.startsWith('-') || id.startsWith('-100');
+    return requiresHash && (!chat.accessHash || Boolean(chat.isMin));
   }
 
   function cacheUsersAny(src) {
@@ -269,6 +281,12 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     if (t.indexOf('Channel') !== -1) return 'channel';
     if (t.indexOf('Group') !== -1 || String((chat && chat.id) || '').indexOf('-') === 0) return 'group';
     return 'user';
+  }
+
+  function normalizeTelegramReactionEmoji(emoji) {
+    const stripped = String(emoji || '').replace(/\uFE0F/g, '').trim();
+    if (stripped === '😂') return '🤣';
+    return stripped;
   }
 
   function extractReactions(rawReactions) {
@@ -369,8 +387,10 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     }
 
     const reactions = extractReactions(msg.reactions);
+    const idStr = String(msg.id);
+    const isPendingLocal = idStr.indexOf('.') !== -1;
     return {
-      id: String(msg.id),
+      id: idStr,
       peerId: peerId,
       senderId: senderId,
       senderName: senderName,
@@ -382,6 +402,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       reactions: reactions,
       replyToId: replyTo ? replyTo.id : null,
       replyTo: replyTo,
+      status: isPendingLocal ? 'sending' : 'delivered',
       timestamp: toMs(msg.date) || Date.now(),
     };
   }
@@ -1115,7 +1136,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       try {
         const id = String(peerId);
         let chat = resolveChatForWorker(id);
-        if (!chat || (!id.startsWith('-') && !chat.accessHash)) {
+        if (needsFullAccessHash(id, chat)) {
           await syncFromWorker(false, true);
           chat = resolveChatForWorker(id);
         }
@@ -1155,8 +1176,8 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       const id = String(peerId);
       try {
         let chat = resolveChatForWorker(id);
-        if (!chat || (!id.startsWith('-') && !chat.accessHash)) {
-          await syncFromWorker(false);
+        if (needsFullAccessHash(id, chat)) {
+          await syncFromWorker(false, true);
           chat = resolveChatForWorker(id);
         }
         if (!chat) {
@@ -1204,23 +1225,28 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       const id = String(peerId);
       try {
         let chat = resolveChatForWorker(id);
-        if (!chat || (!id.startsWith('-') && !chat.accessHash)) {
-          await syncFromWorker(false);
+        if (needsFullAccessHash(id, chat)) {
+          await syncFromWorker(false, true);
           chat = resolveChatForWorker(id);
         }
         if (!chat) return;
         const numId = Number(msgId);
-        if (!Number.isFinite(numId) || numId <= 0) return;
-        const reactions = remove ? [] : [{ type: 'emoji', emoticon: String(emoji) }];
+        if (!Number.isFinite(numId) || numId <= 0 || String(msgId).indexOf('.') !== -1) return;
+        const emoticon = normalizeTelegramReactionEmoji(emoji);
+        const reactions = remove || !emoticon ? [] : [{ type: 'emoji', emoticon: emoticon }];
+        debugLog('sendReaction call peer=' + id + ' isMin=' + Boolean(chat.isMin) + ' hasHash=' + Boolean(chat.accessHash) + ' msg=' + numId + ' emoticon=' + emoticon + ' remove=' + Boolean(remove));
         await callWorker('sendReaction', [
           { chat: chat, messageId: numId, reactions: reactions, shouldAddToRecent: true },
         ]);
+        debugLog('sendReaction OK peer=' + id + ' msg=' + numId + ' emoticon=' + emoticon);
       } catch (err) {
+        const errMsg = String((err && err.message) || err || 'Không thả được cảm xúc Telegram.');
+        debugLog('sendReaction failed peer=' + id + ' msg=' + msgId + ' emoji=' + emoji + ' err=' + errMsg);
         pushSync({
-          kind: 'send_failed',
+          kind: 'reaction_failed',
           peerId: id,
-          localId: '',
-          error: String((err && err.message) || err || 'Không thả được cảm xúc Telegram.'),
+          msgId: String(msgId),
+          error: errMsg,
         });
       }
     },

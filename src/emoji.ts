@@ -1,4 +1,17 @@
-export const QUICK_REACTIONS = ["❤️", "👍", "😂", "😮", "😢", "🔥"] as const;
+// All 6 are verified free Telegram MTProto reactions AND supported on Zalo (zca-js).
+// Note: UI renders ❤️ (U+2764 U+FE0F) for vibrant color on Windows while MTProto strips U+FE0F -> ❤ (U+2764).
+export const QUICK_REACTIONS = ["❤️", "👍", "🤣", "😮", "😢", "🔥"] as const;
+
+export function canonicalReactionEmoji(raw: string): string {
+  const s = String(raw || "").replace(/\uFE0F/g, "").trim();
+  return s === "😂" ? "🤣" : s;
+}
+
+export function displayReactionEmoji(raw: string): string {
+  const s = String(raw || "").trim();
+  if (s === "\u2764") return "\u2764\uFE0F";
+  return s;
+}
 
 export interface EmojiCategory {
   id: string;

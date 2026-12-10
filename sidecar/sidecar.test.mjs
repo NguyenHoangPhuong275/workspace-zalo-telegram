@@ -173,12 +173,42 @@ test("UnifiedStore excludes muted channels from unreadTotal and supports avatars
     });
     assert.equal(store.getMessages(convId)[0].mediaUrl, "http://ztmedia.localhost/m_501.jpg");
 
-    store.toggleReaction(convId, "501", "❤️", true);
-    assert.deepEqual(store.getMessages(convId)[0].reactions, [{ emoji: "❤️", count: 1, isSelf: true }]);
-    store.toggleReaction(convId, "501", "❤️", true);
+    // Normalized heart emoji (strip U+FE0F) matches ❤ cleanly and toggles on/off
+    store.toggleReaction(convId, "501", "❤️", true, "", true);
+    assert.deepEqual(store.getMessages(convId)[0].reactions, [{ emoji: "❤", count: 1, isSelf: true }]);
+    // Switching to another emoji in singleSelfMode (Telegram non-premium) replaces previous self reaction
+    store.toggleReaction(convId, "501", "🤣", true, "", true);
+    assert.deepEqual(store.getMessages(convId)[0].reactions, [{ emoji: "🤣", count: 1, isSelf: true }]);
+    store.toggleReaction(convId, "501", "🤣", true, "", true);
     assert.deepEqual(store.getMessages(convId)[0].reactions, []);
 
-    const deleted = store.deleteMessages("tg_web_test01", "1001", ["502"]);
+    // Deduplicate pending optimistic self-message when confirmed message arrives without explicit replaceLocalId
+    store.appendMessage({
+      id: "0.000007",
+      accountId: "tg_web_test01",
+      platform: "telegram",
+      peerId: "1001",
+      senderId: "9001",
+      senderName: "Bạn",
+      isSelf: true,
+      text: "sắp out r",
+      timestamp: 1700000020000,
+    });
+    const dedupRes = store.appendMessage({
+      id: "505",
+      accountId: "tg_web_test01",
+      platform: "telegram",
+      peerId: "1001",
+      senderId: "9001",
+      senderName: "Bạn",
+      isSelf: true,
+      text: "sắp out r",
+      timestamp: 1700000021000,
+    });
+    assert.equal(dedupRes.replacedLocalId, "0.000007");
+    assert.equal(store.getMessages(convId).filter((m) => m.text === "sắp out r").length, 1);
+
+    const deleted = store.deleteMessages("tg_web_test01", "1001", ["502", "505"]);
     assert.deepEqual(deleted, [convId]);
     assert.equal(store.getMessages(convId).length, 1);
   } finally {
@@ -341,6 +371,17 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     const msgsDedup = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
     assert.equal(msgsDedup.messages.length, 3);
     assert.equal(msgsDedup.messages[2].id, "103");
+    const dedupEvent = events.find((e) => e.event === "message_new" && e.payload?.message?.id === "103");
+    assert.equal(dedupEvent?.payload?.replaceLocalId, "0.000001");
+
+    // Optimistic Telegram reaction rolls back cleanly on reaction_failed
+    await rpc("send_reaction", { convId: `${tgWeb.account.id}:777000`, msgId: "102", emoji: "❤️", remove: false });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: { kind: "reaction_failed", peerId: "777000", msgId: "102", error: "REACTION_INVALID" },
+    });
+    const afterFail = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
+    assert.deepEqual(afterFail.messages.find((m) => m.id === "102").reactions, []);
 
     // Realtime avatar, media, reaction, and deletion sync events
     await rpc("telegram_webview_sync", {

@@ -27,9 +27,12 @@ const ZALO_ICON_TO_EMOJI = {
 };
 
 const EMOJI_TO_ZALO_ICON = {
+  "❤": Reactions.HEART,
   "❤️": Reactions.HEART,
   "👍": Reactions.LIKE,
   "😂": Reactions.HAHA,
+  "🤣": Reactions.HAHA,
+  "😁": Reactions.HAHA,
   "😮": Reactions.WOW,
   "😢": Reactions.CRY,
   "😠": Reactions.ANGRY,
@@ -48,7 +51,9 @@ export function zaloIconToEmoji(icon) {
 
 export function emojiToZaloIcon(emoji) {
   if (!emoji) return Reactions.NONE;
-  return EMOJI_TO_ZALO_ICON[String(emoji)] || Reactions.HEART;
+  const raw = String(emoji);
+  const stripped = raw.replace(/\uFE0F/g, "");
+  return EMOJI_TO_ZALO_ICON[raw] || EMOJI_TO_ZALO_ICON[stripped] || Reactions.HEART;
 }
 
 function parseImageDimensions(buf) {
@@ -513,8 +518,8 @@ export class ZaloAdapter {
         for (const item of rMsgs) {
           const gId = item?.gMsgID ? String(item.gMsgID) : "";
           const cId = item?.cMsgID ? String(item.cMsgID) : "";
-          const list = this.store.toggleReaction(convId, gId, emoji, Boolean(reaction.isSelf), cId);
-          if (list) updated = list;
+          const res = this.store.toggleReaction(convId, gId, emoji, Boolean(reaction.isSelf), cId, false);
+          if (res?.messages) updated = res.messages;
         }
         if (updated) {
           this.emitEvent("messages_updated", { convId, messages: updated });
@@ -711,7 +716,7 @@ export class ZaloAdapter {
       mediaType = [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext) ? "Ảnh" : "Tệp";
     }
 
-    const { message, conversation } = this.store.appendMessage(
+    const { message, conversation, replacedLocalId } = this.store.appendMessage(
       {
         id: msgId,
         accountId,
@@ -731,8 +736,8 @@ export class ZaloAdapter {
       },
       { incrementUnread: false }
     );
-    this.emitEvent("message_new", { message, conversation });
-    return { message, conversation };
+    this.emitEvent("message_new", { message, conversation, replaceLocalId: replacedLocalId });
+    return { message, conversation, replaceLocalId: replacedLocalId };
   }
 
   async addReaction(accountId, peerId, threadType, msgId, cliMsgId, emoji, remove = false) {
@@ -752,9 +757,9 @@ export class ZaloAdapter {
       type: zType,
     });
     const convId = this.store.makeConvId(accountId, peerId);
-    const updated = this.store.toggleReaction(convId, msgId, remove ? "" : emoji, true, cliMsgId);
-    if (updated) {
-      this.emitEvent("messages_updated", { convId, messages: updated });
+    const res = this.store.toggleReaction(convId, msgId, remove ? "" : emoji, true, cliMsgId, false);
+    if (res?.messages) {
+      this.emitEvent("messages_updated", { convId, messages: res.messages });
     }
     return { ok: true };
   }

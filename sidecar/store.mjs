@@ -3,16 +3,33 @@ import path from "node:path";
 
 const MAX_MESSAGES_PER_CONV = 300;
 
+function canonicalEmoji(raw) {
+  return String(raw || "").replace(/\uFE0F/g, "").trim();
+}
+
+function isTempLocalId(id) {
+  const s = String(id || "");
+  return s.includes(".") || s.startsWith("local_");
+}
+
 function normalizeReactions(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
   for (const item of raw) {
     if (!item || !item.emoji) continue;
-    out.push({
-      emoji: String(item.emoji),
-      count: Math.max(1, Number(item.count || 1)),
-      isSelf: Boolean(item.isSelf),
-    });
+    const emoji = canonicalEmoji(item.emoji);
+    if (!emoji) continue;
+    const prev = out.find((r) => r.emoji === emoji);
+    if (prev) {
+      prev.count = Math.max(prev.count, Math.max(1, Number(item.count || 1)));
+      prev.isSelf = prev.isSelf || Boolean(item.isSelf);
+    } else {
+      out.push({
+        emoji,
+        count: Math.max(1, Number(item.count || 1)),
+        isSelf: Boolean(item.isSelf),
+      });
+    }
   }
   return out;
 }
@@ -332,7 +349,7 @@ export class UnifiedStore {
     return list;
   }
 
-  toggleReaction(convId, msgId, emoji, isSelf = true, cliMsgId = "") {
+  toggleReaction(convId, msgId, emoji, isSelf = true, cliMsgId = "", singleSelfMode = false) {
     if (!convId || (!msgId && !cliMsgId)) return null;
     const list = this.state.messages[convId];
     if (!Array.isArray(list)) return null;
@@ -342,9 +359,11 @@ export class UnifiedStore {
         (cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(cliMsgId))
     );
     if (!target) return null;
-    const reactions = Array.isArray(target.reactions) ? target.reactions.map((r) => ({ ...r })) : [];
+    const prevSnapshot = Array.isArray(target.reactions) ? target.reactions.map((r) => ({ ...r })) : [];
+    const reactions = prevSnapshot.map((r) => ({ ...r }));
+    const canon = canonicalEmoji(emoji);
 
-    if (!emoji) {
+    if (!canon) {
       // Remove self reaction
       for (let i = reactions.length - 1; i >= 0; i--) {
         if (reactions[i].isSelf) {
@@ -355,10 +374,10 @@ export class UnifiedStore {
       }
       target.reactions = reactions;
       this.scheduleSave();
-      return list;
+      return { messages: list, previousReactions: prevSnapshot };
     }
 
-    const existing = reactions.find((r) => r.emoji === emoji);
+    const existing = reactions.find((r) => canonicalEmoji(r.emoji) === canon);
     if (isSelf) {
       if (existing && existing.isSelf) {
         existing.count -= 1;
@@ -367,24 +386,34 @@ export class UnifiedStore {
           reactions.splice(reactions.indexOf(existing), 1);
         }
       } else {
+        if (singleSelfMode) {
+          // Non-premium Telegram replaces the user's single active reaction on the message
+          for (let i = reactions.length - 1; i >= 0; i--) {
+            if (reactions[i].isSelf && canonicalEmoji(reactions[i].emoji) !== canon) {
+              reactions[i].count -= 1;
+              reactions[i].isSelf = false;
+              if (reactions[i].count <= 0) reactions.splice(i, 1);
+            }
+          }
+        }
         if (existing) {
           existing.count += 1;
           existing.isSelf = true;
         } else {
-          reactions.push({ emoji, count: 1, isSelf: true });
+          reactions.push({ emoji: canon, count: 1, isSelf: true });
         }
       }
     } else {
       if (existing) {
         existing.count += 1;
       } else {
-        reactions.push({ emoji, count: 1, isSelf: false });
+        reactions.push({ emoji: canon, count: 1, isSelf: false });
       }
     }
 
     target.reactions = reactions;
     this.scheduleSave();
-    return list;
+    return { messages: list, previousReactions: prevSnapshot };
   }
 
   markOutgoingSeen(convId) {
@@ -461,13 +490,36 @@ export class UnifiedStore {
   appendMessage(msg, { incrementUnread = false } = {}) {
     const convId = msg.convId || this.makeConvId(msg.accountId, msg.peerId);
     const list = this.state.messages[convId] || [];
+    let replacedLocalId = null;
+
     if (msg.replaceLocalId) {
       const localIdx = list.findIndex((m) => String(m.id) === String(msg.replaceLocalId));
       if (localIdx !== -1 && String(msg.replaceLocalId) !== String(msg.id)) {
+        replacedLocalId = String(msg.replaceLocalId);
         list.splice(localIdx, 1);
       }
     }
-    const idx = list.findIndex((m) => String(m.id) === String(msg.id));
+
+    // Deduplicate pending optimistic self-message when confirmed server message arrives first
+    const incomingId = String(msg.id);
+    const incomingTs = Number(msg.timestamp || Date.now());
+    if (msg.isSelf && !isTempLocalId(incomingId)) {
+      const dupIdx = list.findIndex(
+        (m) =>
+          m.isSelf &&
+          String(m.id) !== incomingId &&
+          ((msg.cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(msg.cliMsgId)) ||
+            (isTempLocalId(m.id) &&
+              String(m.text || "").trim() === String(msg.text || "").trim() &&
+              Math.abs((m.timestamp || 0) - incomingTs) < 25000))
+      );
+      if (dupIdx !== -1) {
+        replacedLocalId = replacedLocalId || String(list[dupIdx].id);
+        list.splice(dupIdx, 1);
+      }
+    }
+
+    const idx = list.findIndex((m) => String(m.id) === incomingId);
     const prev = idx !== -1 ? list[idx] : null;
     const normalized = this._normalizeMessage(msg, convId, list, prev);
 
@@ -509,13 +561,25 @@ export class UnifiedStore {
     });
 
     this.scheduleSave();
-    return { message: normalized, conversation: conv, isNew };
+    return { message: normalized, conversation: conv, isNew, replacedLocalId };
   }
 
   mergeHistoryMessage(msg) {
     const convId = msg.convId || this.makeConvId(msg.accountId, msg.peerId);
     const list = this.state.messages[convId] || [];
-    const idx = list.findIndex((m) => String(m.id) === String(msg.id));
+    const incomingId = String(msg.id);
+    const incomingTs = Number(msg.timestamp || Date.now());
+    if (msg.isSelf && !isTempLocalId(incomingId)) {
+      const dupIdx = list.findIndex(
+        (m) =>
+          m.isSelf &&
+          isTempLocalId(m.id) &&
+          String(m.text || "").trim() === String(msg.text || "").trim() &&
+          Math.abs((m.timestamp || 0) - incomingTs) < 25000
+      );
+      if (dupIdx !== -1) list.splice(dupIdx, 1);
+    }
+    const idx = list.findIndex((m) => String(m.id) === incomingId);
     const prev = idx !== -1 ? list[idx] : null;
     const normalized = this._normalizeMessage(msg, convId, list, prev);
 
