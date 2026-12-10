@@ -4,7 +4,7 @@ import type { Platform } from "../types";
 import { escapeHtml, initials } from "../utils";
 
 export interface AvatarOptions {
-  size?: "sm" | "md" | "lg" | "default";
+  size?: "xs" | "sm" | "md" | "lg" | "default";
   seed?: string;
   isOnline?: boolean;
   showBadge?: boolean;

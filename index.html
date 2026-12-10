@@ -17,74 +17,84 @@
         font-size: 13.5px;
       }
       .boot-shell {
-        display: grid;
-        grid-template-columns: 240px 330px 1fr;
+        display: flex;
+        flex-direction: column;
         width: 100%;
         height: 100%;
       }
-      .boot-col {
-        border-right: 1px solid rgba(255, 255, 255, 0.06);
-        padding: 14px;
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
+      .boot-header {
+        height: 52px;
+        flex-shrink: 0;
+        padding: 0 14px;
         background: #0e1621;
-      }
-      .boot-col.sidebar {
-        background: #17212b;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
       }
       .boot-brand {
         display: flex;
         align-items: center;
-        gap: 10px;
+        gap: 8px;
       }
       .boot-mark {
-        width: 32px;
-        height: 32px;
-        border-radius: 10px;
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
         background: linear-gradient(135deg, #0068ff 0%, #2aabee 100%);
         display: grid;
         place-items: center;
         font-family: "Cascadia Code", Consolas, monospace;
         font-weight: 800;
-        font-size: 11.5px;
+        font-size: 11px;
         color: #ffffff;
+      }
+      .boot-body {
+        flex: 1;
+        display: grid;
+        grid-template-columns: 340px 1fr;
+        min-height: 0;
+      }
+      .boot-sidebar {
+        background: #17212b;
+        border-right: 1px solid rgba(255, 255, 255, 0.06);
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
       }
       .boot-bar {
         height: 36px;
         border-radius: 10px;
         background: rgba(255, 255, 255, 0.04);
       }
-      .boot-center {
-        display: grid;
-        place-items: center;
-        color: #6c7f93;
-        font-size: 12.5px;
+      .boot-stage {
+        background: #0e1621;
       }
     </style>
   </head>
   <body>
     <div id="app">
       <div class="boot-shell">
-        <div class="boot-col">
+        <div class="boot-header">
           <div class="boot-brand">
             <div class="boot-mark">ZT</div>
-            <div>
-              <div style="font-weight:700;font-size:14px">Chat Hub</div>
-              <div style="font-size:11px;color:#6c7f93">Đang tải phiên...</div>
-            </div>
+            <div style="font-weight:700;font-size:14px">Chat Hub</div>
           </div>
-          <div class="boot-bar"></div>
-          <div class="boot-bar"></div>
-          <div class="boot-bar"></div>
+          <div style="display:flex;gap:8px">
+            <div class="boot-bar" style="width:130px;height:34px"></div>
+            <div class="boot-bar" style="width:124px;height:34px"></div>
+          </div>
         </div>
-        <div class="boot-col sidebar">
-          <div style="font-weight:700;font-size:14.5px">Tất cả hội thoại</div>
-          <div class="boot-bar" style="border-radius:18px"></div>
-          <div class="boot-bar" style="height:58px"></div>
-          <div class="boot-bar" style="height:58px"></div>
+        <div class="boot-body">
+          <div class="boot-sidebar">
+            <div style="font-weight:700;font-size:14.5px">Tất cả hội thoại</div>
+            <div class="boot-bar" style="border-radius:18px"></div>
+            <div class="boot-bar" style="height:58px"></div>
+            <div class="boot-bar" style="height:58px"></div>
+          </div>
+          <div class="boot-stage"></div>
         </div>
-        <div class="boot-center">Đang khởi tạo không gian hội thoại Zalo &amp; Telegram...</div>
       </div>
     </div>
     <script type="module" src="/src/main.ts"></script>

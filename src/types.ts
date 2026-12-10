@@ -8,7 +8,7 @@ export type ConvSubFilter = "all" | "unread" | "user" | "group";
 export type MediaDrawerTab = "emoji" | "sticker" | "gif";
 
 export interface RenderFlags {
-  rail?: boolean;
+  header?: boolean;
   convHeader?: boolean;
   convList?: boolean;
   chatHeader?: boolean;

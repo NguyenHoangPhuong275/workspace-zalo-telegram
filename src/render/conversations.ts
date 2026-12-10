@@ -29,15 +29,10 @@ export function renderConversationListHtml(list: Conversation[]): string {
         <div class="empty-desc">
           ${
             state.accounts.length === 0
-              ? "Thêm tài khoản Zalo hoặc Telegram để đồng bộ danh sách hội thoại vào đây."
+              ? "Chưa có tài khoản kết nối."
               : "Không có cuộc trò chuyện nào khớp bộ lọc hiện tại."
           }
         </div>
-        ${
-          state.accounts.length === 0
-            ? `<button class="btn-secondary" data-action="open-add" data-platform="zalo">${ICONS.plus}<span>Thêm tài khoản ngay</span></button>`
-            : ""
-        }
       </div>
     `;
   }

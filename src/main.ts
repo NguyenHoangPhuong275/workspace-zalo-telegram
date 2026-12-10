@@ -16,7 +16,7 @@ import {
 } from "./render/conversations";
 import { patchLibraryMediaUrlInPlace, renderMediaDrawerHtml } from "./render/media-drawer";
 import { renderLightboxHtml, renderModalHtml } from "./render/overlays";
-import { renderRailBodyHtml } from "./render/rail";
+import { renderHeaderHtml } from "./render/header";
 import {
   ALL_REGIONS,
   accountById,
@@ -86,7 +86,7 @@ async function loadInitialState() {
     state.conversations = res.conversations || [];
     state.librariesByAccount = res.libraries || {};
     scheduleRender({
-      rail: true,
+      header: true,
       convHeader: true,
       convList: true,
       chatHeader: true,
@@ -142,7 +142,7 @@ async function selectConversation(convId: string) {
       if (conv.platform === "telegram") {
         telegramApi.markRead(conv.accountId, conv.peerId).catch(() => {});
       }
-      scheduleRender({ rail: true, convList: true });
+      scheduleRender({ header: true, convList: true });
     }
   } catch (err) {
     showToast(`Không tải được lịch sử tin nhắn: ${String(err)}`);
@@ -388,12 +388,13 @@ function insertEmojiIntoDraft(emoji: string) {
 }
 
 function openAddModal(platform: Platform = "zalo") {
+  state.accountMenuOpen = false;
   state.modal.open = true;
   state.modal.platform = platform;
   state.modal.error = null;
   state.modal.flow = null;
   state.modal.busy = false;
-  scheduleRender({ modal: true });
+  scheduleRender({ header: true, modal: true });
 }
 
 async function cancelActiveModalFlow() {
@@ -480,7 +481,7 @@ async function submitZaloCredentials() {
     state.modal.open = false;
     state.modal.zaloCookie = "";
     state.modal.zaloImei = "";
-    scheduleRender({ rail: true, modal: true });
+    scheduleRender({ header: true, modal: true });
     showToast(`Đã thêm tài khoản Zalo: ${res.account?.displayName || ""}`);
   } catch (err) {
     state.modal.error = String(err);
@@ -506,7 +507,7 @@ function handleBridgePush(push: BridgePushEvent) {
           state.modal.open = false;
           state.modal.flow = null;
           state.modal.label = "";
-          scheduleRender({ rail: true, modal: true });
+          scheduleRender({ header: true, modal: true });
           showToast(
             `Đã kết nối ${payload.account.platform === "zalo" ? "Zalo" : "Telegram"}: ${payload.account.displayName}`
           );
@@ -523,7 +524,7 @@ function handleBridgePush(push: BridgePushEvent) {
       upsertAccountLocal(acc);
       const affectsActive = activeConversation()?.accountId === acc.id;
       scheduleRender({
-        rail: true,
+        header: true,
         chatHeader: affectsActive,
         composer: affectsActive && statusChanged,
       });
@@ -546,7 +547,7 @@ function handleBridgePush(push: BridgePushEvent) {
         chatCleared = true;
       }
       scheduleRender({
-        rail: true,
+        header: true,
         convHeader: true,
         convList: true,
         chatHeader: chatCleared,
@@ -565,7 +566,7 @@ function handleBridgePush(push: BridgePushEvent) {
         refreshedOnSyncAccounts.add(activeConv.accountId);
         telegramApi.fetchHistory(activeConv.accountId, activeConv.peerId, 50).catch(() => {});
       }
-      scheduleRender({ rail: true, convHeader: true, convList: true, chatHeader: true });
+      scheduleRender({ header: true, convHeader: true, convList: true, chatHeader: true });
       break;
     }
     case "messages_updated": {
@@ -677,7 +678,7 @@ function handleBridgePush(push: BridgePushEvent) {
       }
       const isActiveConv = Boolean(p.message && state.selectedConvId === p.message.convId);
       scheduleRender({
-        rail: true,
+        header: true,
         convList: true,
         chatMessages: isActiveConv,
         scrollToBottom: isActiveConv && Boolean(p.message?.isSelf),
@@ -691,40 +692,40 @@ function mountAppShell() {
   const root = document.getElementById("app");
   if (!root) return;
   root.innerHTML = `
-    <div class="hub-layout">
-      <aside class="account-rail">
-        <div id="region-rail-body" style="display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden;"></div>
-      </aside>
-      <section class="conv-column">
-        <div class="conv-header">
-          <div class="conv-header-top">
-            <span class="conv-heading" id="conv-heading">Tất cả hội thoại</span>
-            <span class="conv-count-label" id="conv-count-label">0</span>
+    <div class="hub-shell">
+      <header class="app-header" id="region-header"></header>
+      <div class="hub-body">
+        <section class="conv-column">
+          <div class="conv-header">
+            <div class="conv-header-top">
+              <span class="conv-heading" id="conv-heading">Tất cả hội thoại</span>
+              <span class="conv-count-label" id="conv-count-label">0</span>
+            </div>
+            <div class="search-wrap">
+              <span class="search-icon">${ICONS.search}</span>
+              <input
+                id="search-input"
+                class="search-input"
+                type="text"
+                placeholder="Tìm hội thoại, tin nhắn, thẻ... (Ctrl+K)"
+              />
+            </div>
+            <div class="filter-pills" id="region-filter-pills"></div>
           </div>
-          <div class="search-wrap">
-            <span class="search-icon">${ICONS.search}</span>
-            <input
-              id="search-input"
-              class="search-input"
-              type="text"
-              placeholder="Tìm hội thoại, tin nhắn, thẻ... (Ctrl+K)"
-            />
+          <div class="conv-list" id="conv-list"></div>
+        </section>
+        <main class="chat-pane">
+          <header class="chat-header" id="region-chat-header" style="display:none;"></header>
+          <div class="chat-stage">
+            <div class="messages-scroll" id="messages-scroll"></div>
+            <button id="scroll-bottom-fab" class="scroll-bottom-fab" title="Xuống tin mới nhất" data-action="scroll-bottom">${ICONS.arrowDown}</button>
           </div>
-          <div class="filter-pills" id="region-filter-pills"></div>
-        </div>
-        <div class="conv-list" id="conv-list"></div>
-      </section>
-      <main class="chat-pane">
-        <header class="chat-header" id="region-chat-header" style="display:none;"></header>
-        <div class="chat-stage">
-          <div class="messages-scroll" id="messages-scroll"></div>
-          <button id="scroll-bottom-fab" class="scroll-bottom-fab" title="Xuống tin mới nhất" data-action="scroll-bottom">${ICONS.arrowDown}</button>
-        </div>
-        <footer class="composer-wrap" id="region-composer-wrap" style="display:none;">
-          <div id="region-media-drawer"></div>
-          <div id="region-composer" style="display:flex;flex-direction:column;gap:6px;"></div>
-        </footer>
-      </main>
+          <footer class="composer-wrap" id="region-composer-wrap" style="display:none;">
+            <div id="region-media-drawer"></div>
+            <div id="region-composer" style="display:flex;flex-direction:column;gap:6px;"></div>
+          </footer>
+        </main>
+      </div>
     </div>
     <div id="region-modal"></div>
     <div id="region-lightbox"></div>
@@ -745,8 +746,8 @@ function mountAppShell() {
 function flushRender(flags: RenderFlags) {
   const activeConv = activeConversation();
 
-  if (flags.rail) {
-    setRegionHtml("rail", document.getElementById("region-rail-body"), renderRailBodyHtml());
+  if (flags.header) {
+    setRegionHtml("header", document.getElementById("region-header"), renderHeaderHtml());
   }
 
   const filtered = flags.convHeader || flags.convList ? filteredConversations() : null;
@@ -907,6 +908,14 @@ function bindEvents() {
     const target = rawTarget?.closest<HTMLElement>("[data-action]");
 
     if (
+      state.accountMenuOpen &&
+      !rawTarget?.closest("#account-dropdown-wrap")
+    ) {
+      state.accountMenuOpen = false;
+      scheduleRender({ header: true });
+    }
+
+    if (
       state.mediaDrawerOpen &&
       !rawTarget?.closest("#media-drawer") &&
       !rawTarget?.closest('[data-action="open-drawer"]')
@@ -961,15 +970,26 @@ function bindEvents() {
       case "zalo-submit-creds":
         await submitZaloCredentials();
         break;
+      case "toggle-account-menu":
+        state.accountMenuOpen = !state.accountMenuOpen;
+        scheduleRender({ header: true });
+        break;
+      case "select-all-accounts":
+        state.selectedAccountId = null;
+        state.accountMenuOpen = false;
+        scheduleRender({ header: true, convHeader: true, convList: true });
+        break;
       case "set-rail-view":
         state.selectedAccountId = null;
+        state.accountMenuOpen = false;
         state.railView = (target.dataset.view as RailView) || "all";
-        scheduleRender({ rail: true, convHeader: true, convList: true });
+        scheduleRender({ header: true, convHeader: true, convList: true });
         break;
       case "select-account": {
         const id = target.dataset.accountId || null;
         state.selectedAccountId = state.selectedAccountId === id ? null : id;
-        scheduleRender({ rail: true, convHeader: true, convList: true });
+        state.accountMenuOpen = false;
+        scheduleRender({ header: true, convHeader: true, convList: true });
         break;
       }
       case "sync-or-reconnect": {
@@ -1275,6 +1295,12 @@ function bindEvents() {
         scheduleRender({ chatMessages: true });
         return;
       }
+      if (state.accountMenuOpen) {
+        ev.preventDefault();
+        state.accountMenuOpen = false;
+        scheduleRender({ header: true });
+        return;
+      }
       if (state.mediaDrawerOpen) {
         ev.preventDefault();
         state.mediaDrawerOpen = false;
@@ -1308,7 +1334,10 @@ async function boot() {
 
   try {
     const e2e = await getE2eAction();
-    if (e2e === "open_tg_modal") {
+    if (e2e === "open_account_dropdown") {
+      state.accountMenuOpen = true;
+      scheduleRender({ header: true });
+    } else if (e2e === "open_tg_modal") {
       openAddModal("telegram");
     } else if (e2e === "open_tg_direct_qr") {
       openAddModal("telegram");
@@ -1319,7 +1348,7 @@ async function boot() {
       e2e === "open_tg_gif_drawer"
     ) {
       state.railView = "telegram";
-      scheduleRender({ rail: true, convHeader: true, convList: true });
+      scheduleRender({ header: true, convHeader: true, convList: true });
       const target =
         state.conversations.find((c) => c.platform === "telegram" && c.title === "Vibe Chat") ||
         state.conversations.find((c) => c.platform === "telegram" && c.title === "Rex") ||
@@ -1337,7 +1366,7 @@ async function boot() {
       }
     } else if (e2e === "select_first_zalo_conv") {
       state.railView = "zalo";
-      scheduleRender({ rail: true, convHeader: true, convList: true });
+      scheduleRender({ header: true, convHeader: true, convList: true });
       const target =
         state.conversations.find((c) => c.platform === "zalo" && c.lastMessageAt > 0) ||
         state.conversations.find((c) => c.platform === "zalo");

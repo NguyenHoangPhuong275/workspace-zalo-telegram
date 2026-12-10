@@ -16,7 +16,7 @@ import type {
 } from "./types";
 
 export const ALL_REGIONS: RenderFlags = {
-  rail: true,
+  header: true,
   convHeader: true,
   convList: true,
   chatHeader: true,
@@ -35,6 +35,7 @@ export interface AppState {
   librariesByAccount: Record<string, TelegramLibraryState>;
   railView: RailView;
   selectedAccountId: string | null;
+  accountMenuOpen: boolean;
   subFilter: ConvSubFilter;
   searchQuery: string;
   selectedConvId: string | null;
@@ -68,6 +69,7 @@ export const state: AppState = {
   librariesByAccount: {},
   railView: "all",
   selectedAccountId: null,
+  accountMenuOpen: false,
   subFilter: "all",
   searchQuery: "",
   selectedConvId: null,

@@ -99,22 +99,7 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
 }
 
 export function renderMessagesHtml(conv: Conversation | undefined): string {
-  if (!conv) {
-    return `
-      <div class="empty-pane">
-        <div class="empty-card">
-          <div class="empty-title">Quản lý chat hợp nhất Zalo &amp; Telegram</div>
-          <div class="empty-desc">
-            Chọn một cuộc trò chuyện ở cột bên trái để bắt đầu nhắn tin, gửi ảnh, nhãn dán, GIF động, thả cảm xúc và trả lời trực tiếp trên cả Zalo lẫn Telegram.
-          </div>
-          <div class="empty-actions">
-            <button class="btn-primary accent-zalo" data-action="open-add" data-platform="zalo">${ICONS.plus}<span>Thêm Zalo (QR)</span></button>
-            <button class="btn-primary accent-telegram" data-action="open-add" data-platform="telegram">${ICONS.plus}<span>Thêm Telegram (QR)</span></button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
+  if (!conv) return "";
 
   const msgs = state.messagesByConv[conv.id] || [];
   const isGroupLike = conv.threadType !== "user";
