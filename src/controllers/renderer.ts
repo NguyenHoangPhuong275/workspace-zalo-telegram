@@ -5,6 +5,7 @@ import {
   renderComposerHtml,
   renderSlashPopupHtml,
   renderTypingDockHtml,
+  resetMessageReconciler,
   syncComposerControls,
 } from "../render/chat";
 import { renderContextMenuHtml } from "../render/context-menu";
@@ -19,6 +20,7 @@ import { renderLightboxHtml, renderModalHtml } from "../render/overlays";
 import {
   activeConversation,
   clearRegionHtml,
+  compactFrontendMemory,
   filteredConversations,
   pauseToastTimer,
   resumeToastTimer,
@@ -336,7 +338,7 @@ export function flushRender(flags: RenderFlags) {
     }
   }
 
-  if (flags.chatMessages) {
+  if (flags.chatMessages && !state.bgSuspendedDom) {
     const msgEl = document.getElementById("messages-scroll");
     if (msgEl) {
       const prevScrollTop = msgEl.scrollTop;
@@ -534,4 +536,42 @@ export function flushRender(flags: RenderFlags) {
       : "";
     setRegionHtml("toast", document.getElementById("region-toast"), toastHtml);
   }
+}
+
+export function suspendDomForBackground(trayHidden: boolean) {
+  document.documentElement.classList.add("app-backgrounded");
+  document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((m) => {
+    try {
+      m.pause();
+    } catch {}
+  });
+  compactFrontendMemory(trayHidden);
+  clearRegionHtml("mediaDrawer", document.getElementById("region-media-drawer"));
+  clearRegionHtml("contextMenu", document.getElementById("region-context-menu"));
+  if (trayHidden) {
+    state.bgSuspendedDom = true;
+    const msgEl = document.getElementById("messages-scroll");
+    if (msgEl) {
+      resetMessageReconciler();
+      msgEl.innerHTML = "";
+    }
+    if (!state.infoDrawerOpen) {
+      clearRegionHtml("infoDrawer", document.getElementById("region-info-drawer-inner"));
+    }
+  }
+}
+
+export function resumeDomFromBackground() {
+  document.documentElement.classList.remove("app-backgrounded");
+  const wasSuspended = state.bgSuspendedDom;
+  state.bgSuspendedDom = false;
+  scheduleRender({
+    header: true,
+    convHeader: true,
+    convList: true,
+    chatHeader: true,
+    chatMessages: true,
+    composer: true,
+    scrollToBottom: wasSuspended && state.stickToBottom,
+  });
 }

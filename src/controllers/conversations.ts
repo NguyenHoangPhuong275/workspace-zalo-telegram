@@ -1,4 +1,4 @@
-import { bridgeCall, telegramApi } from "../api";
+import { bridgeCall, desktopApi, telegramApi } from "../api";
 import {
   accountById,
   activeConversation,
@@ -141,6 +141,7 @@ export async function selectConversation(convId: string) {
     state.mediaDrawerTab = "emoji";
   }
   state.selectedConvId = convId;
+  desktopApi.updateActiveUiState(convId).catch(() => {});
   state.editingTags = false;
   state.mediaDrawerOpen = false;
   state.botMenuOpen = false;

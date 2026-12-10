@@ -1,4 +1,4 @@
-import { getE2eAction } from "../api";
+import { desktopApi, getE2eAction } from "../api";
 import { ALL_REGIONS, applyAppTheme, scheduleRender, showToast, state } from "../state";
 import type { AppTheme } from "../types";
 import { isImageMedia } from "../utils";
@@ -187,6 +187,37 @@ export async function runE2eActionIfRequested() {
           showToast("Đã đồng bộ hội thoại Telegram thành công.");
         }, 5600);
       }
+    } else if (e2e === "verify_tray_toast") {
+      applyAppTheme("obsidian", false);
+      state.railView = "all";
+      scheduleRender({ header: true, convHeader: true, convList: true });
+      const tgTarget =
+        state.conversations.find((c) => c.platform === "telegram" && c.threadType === "group") ||
+        state.conversations.find((c) => c.platform === "telegram");
+      const zaloTarget = state.conversations.find((c) => c.platform === "zalo" && c.lastMessageAt > 0);
+      if (tgTarget) await selectConversation(tgTarget.id);
+      window.setTimeout(() => {
+        desktopApi
+          .triggerE2eDesktopToast({
+            convId: tgTarget?.id || "e2e:tg",
+            title: tgTarget?.title || "Qwanbai Zic Zac Shop",
+            senderName: "Minh Khôi",
+            preview: "Đã bán hết GPT Plus & Gmail 2FA, nhắn mình check đơn nha!",
+            platform: "telegram",
+          })
+          .catch(() => {});
+        if (zaloTarget) {
+          desktopApi
+            .triggerE2eDesktopToast({
+              convId: zaloTarget.id,
+              title: zaloTarget.title,
+              senderName: zaloTarget.lastMessageSender || zaloTarget.title,
+              preview: "Alo bạn check Zalo giúp mình lịch triển khai 14h chiều nhé.",
+              platform: "zalo",
+            })
+            .catch(() => {});
+        }
+      }, 4200);
     } else if (e2e === "verify_redesign_empty") {
       applyAppTheme("obsidian", false);
       state.selectedConvId = null;

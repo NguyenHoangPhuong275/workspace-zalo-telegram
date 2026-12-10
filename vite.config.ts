@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
 export default defineConfig({
@@ -10,5 +11,11 @@ export default defineConfig({
     sourcemap: false,
     minify: "esbuild",
     target: "es2021",
+    rollupOptions: {
+      input: {
+        main: resolve(import.meta.dirname, "index.html"),
+        toast: resolve(import.meta.dirname, "toast.html"),
+      },
+    },
   },
 });

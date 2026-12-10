@@ -1,16 +1,25 @@
 pub mod commands;
 pub mod config;
 pub mod crypto;
+pub mod notifications;
+pub mod power;
+pub mod settings;
 pub mod sidecar;
+pub mod tray;
 pub mod webview_host;
 
 use crate::config::{
     is_debug_enabled, is_safe_media_key, is_valid_webview_account_id, media_cache_dir,
     media_url_for_key, mime_from_media_key, read_env_var, resolve_base_data_dir, sidecar_data_dir,
-    write_cached_media, DATA_DIR_ENV_VAR, LEGACY_DATA_DIR_ENV_VAR,
-    LEGACY_NO_AUTO_RECONNECT_ENV_VAR, MAX_MEDIA_BYTES, NO_AUTO_RECONNECT_ENV_VAR,
+    wake_file_path, write_cached_media, DATA_DIR_ENV_VAR, E2E_ACTION_ENV_VAR,
+    LEGACY_DATA_DIR_ENV_VAR, LEGACY_E2E_ACTION_ENV_VAR, LEGACY_NO_AUTO_RECONNECT_ENV_VAR,
+    MAX_MEDIA_BYTES, NO_AUTO_RECONNECT_ENV_VAR,
 };
+use crate::notifications::NotificationCoordinator;
+use crate::power::{spawn_wake_server, try_wake_existing_or_bind, AppPowerState, WakeBindOutcome};
+use crate::settings::DesktopSettingsState;
 use crate::sidecar::{resolve_launch_config, SidecarState};
+use crate::tray::TrayController;
 use crate::webview_host::{setup_main_window, WebviewHostState};
 use serde_json::{json, Value};
 use std::fs::File;
@@ -311,7 +320,22 @@ pub fn run() {
         .setup(|app| {
             let app_local = app.path().app_local_data_dir()?;
             let env_dir = read_env_var(DATA_DIR_ENV_VAR, LEGACY_DATA_DIR_ENV_VAR);
+            let e2e_active = read_env_var(E2E_ACTION_ENV_VAR, LEGACY_E2E_ACTION_ENV_VAR).is_some();
             let base_dir = resolve_base_data_dir(env_dir.as_deref(), app_local);
+            let wake_path = wake_file_path(&base_dir);
+
+            let wake_binding = if env_dir.is_none() && !e2e_active {
+                match try_wake_existing_or_bind(&wake_path) {
+                    WakeBindOutcome::ExistingWoken => {
+                        std::process::exit(0);
+                    }
+                    WakeBindOutcome::Bound(listener, token) => Some((listener, token)),
+                    WakeBindOutcome::BindUnavailable => None,
+                }
+            } else {
+                None
+            };
+
             let bridge_dir = sidecar_data_dir(&base_dir);
             let media_dir = media_cache_dir(&base_dir);
 
@@ -322,6 +346,24 @@ pub fn run() {
                 .name("media-cache-prune".into())
                 .spawn(move || prune_media_cache(&media_dir))
                 .ok();
+
+            let settings_state = Arc::new(DesktopSettingsState::load_or_default(&base_dir));
+            let initial_settings = settings_state.get();
+            app.manage(settings_state);
+
+            let power_state = AppPowerState::new(wake_path);
+            app.manage(power_state);
+
+            let notif_state = NotificationCoordinator::new();
+            app.manage(notif_state);
+
+            if let Ok(tray) = TrayController::install(app.handle(), &initial_settings) {
+                app.manage(tray);
+            }
+
+            if let Some((listener, token)) = wake_binding {
+                spawn_wake_server(listener, token, app.handle().clone());
+            }
 
             let (node_bin, launch_mode) = resolve_launch_config()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
@@ -368,12 +410,29 @@ pub fn run() {
             commands::stage_upload_file,
             commands::get_e2e_action,
             commands::open_external_url,
+            commands::get_desktop_settings,
+            commands::update_desktop_settings,
+            commands::hide_to_tray,
+            commands::restore_from_tray,
+            commands::update_active_ui_state,
+            commands::toast_ready,
+            commands::toast_resize,
+            commands::toast_focus_reply,
+            commands::toast_open_chat,
+            commands::toast_quick_reply,
+            commands::trigger_e2e_desktop_toast,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            if let Some(power) = app_handle.try_state::<Arc<AppPowerState>>() {
+                power.request_full_exit();
+            }
+            if let Some(tray) = app_handle.try_state::<Arc<TrayController>>() {
+                tray.shutdown();
+            }
             if let Some(sidecar) = app_handle.try_state::<Arc<SidecarState>>() {
                 sidecar.shutdown_if_ready();
             }

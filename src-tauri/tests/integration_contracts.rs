@@ -18,6 +18,12 @@ fn capability_grants_ipc_strictly_to_shell_webview() {
     let json: Value = serde_json::from_str(&raw).expect("valid JSON");
     assert_eq!(json["webviews"], json!(["shell"]));
     assert!(json.get("remote").is_none());
+
+    let toast_raw = std::fs::read_to_string(manifest_dir.join("capabilities/toast.json"))
+        .expect("toast.json must exist");
+    let toast_json: Value = serde_json::from_str(&toast_raw).expect("valid toast JSON");
+    assert_eq!(toast_json["webviews"], json!(["ztchat-toast"]));
+    assert!(toast_json.get("remote").is_none());
 }
 
 #[test]

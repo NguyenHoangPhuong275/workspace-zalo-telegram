@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "toast",
+  "description": "Strictly scoped capability for the external bottom-right desktop notification toast window.",
+  "webviews": ["ztchat-toast"],
+  "permissions": [
+    "core:default",
+    "core:event:default"
+  ]
+}

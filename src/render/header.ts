@@ -306,6 +306,18 @@ function renderSoundMenuHtml(): string {
           <button class="btn-secondary sound-preview-btn" data-action="sound-preview" data-kind="incoming_zalo">Thử Zalo</button>
           <button class="btn-secondary sound-preview-btn" data-action="sound-preview" data-kind="reaction_add">Thử Icon</button>
         </div>
+        <div class="sound-label sound-section-label">Thông báo &amp; chạy ngầm</div>
+        <div class="sound-checks">
+          <button class="sound-check-row ${state.desktopNotifications ? "active" : ""}" data-action="toggle-desktop-notifications">
+            <span>Thông báo nổi ngoài màn hình</span>
+            <span class="sound-dot"></span>
+          </button>
+          <button class="sound-check-row ${state.closeToTray ? "active" : ""}" data-action="toggle-close-to-tray">
+            <span>Thu nhỏ khay hệ thống khi bấm (×)</span>
+            <span class="sound-dot"></span>
+          </button>
+        </div>
+        <button class="btn-secondary tray-hide-now-btn" data-action="hide-to-tray">Thu gọn xuống khay &amp; tiết kiệm RAM</button>
       </div>
     </div>
   `;

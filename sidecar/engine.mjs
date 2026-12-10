@@ -356,6 +356,24 @@ async function dispatchRpcMethod(method, params = {}) {
       return { removed };
     }
 
+    case "compact_memory": {
+      const aggressive = Boolean(params.aggressive);
+      try {
+        zalo.compactCaches(aggressive);
+        await store.flush();
+        if (typeof global.gc === "function") {
+          global.gc();
+          if (aggressive) global.gc();
+        }
+      } catch {}
+      const mem = process.memoryUsage();
+      return {
+        ok: true,
+        heapUsedMB: Math.round((mem.heapUsed / 1048576) * 10) / 10,
+        rssMB: Math.round((mem.rss / 1048576) * 10) / 10,
+      };
+    }
+
     case "shutdown":
       await shutdownEngineOnce();
       setTimeout(() => process.exit(0), 30);

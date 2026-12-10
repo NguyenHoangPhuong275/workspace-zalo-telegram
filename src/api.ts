@@ -111,6 +111,32 @@ export function openExternalUrl(url: string) {
   return invoke<void>("open_external_url", { url });
 }
 
+export interface DesktopSettings {
+  closeToTray: boolean;
+  desktopNotifications: boolean;
+  theme: string;
+}
+
+export const desktopApi = {
+  getSettings: () => invoke<DesktopSettings>("get_desktop_settings"),
+  updateSettings: (patch: {
+    closeToTray?: boolean;
+    desktopNotifications?: boolean;
+    theme?: string;
+  }) => invoke<DesktopSettings>("update_desktop_settings", patch),
+  hideToTray: () => invoke<void>("hide_to_tray"),
+  restoreFromTray: () => invoke<void>("restore_from_tray"),
+  updateActiveUiState: (selectedConvId: string | null, unreadTotal?: number) =>
+    invoke<void>("update_active_ui_state", { selectedConvId, unreadTotal }),
+  triggerE2eDesktopToast: (params: {
+    convId?: string;
+    title?: string;
+    senderName?: string;
+    preview?: string;
+    platform?: string;
+  }) => invoke<void>("trigger_e2e_desktop_toast", params),
+};
+
 export function getE2eAction() {
   return invoke<string | null>("get_e2e_action");
 }

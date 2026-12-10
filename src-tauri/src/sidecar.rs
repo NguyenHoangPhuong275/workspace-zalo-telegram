@@ -1,6 +1,8 @@
+use crate::config::SHELL_WEBVIEW_LABEL;
 use crate::crypto::{
     constant_time_eq, generate_hex_token_32, load_embedded_engine_bundle, zeroize_bytes,
 };
+use crate::notifications::NotificationCoordinator;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -11,7 +13,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -76,7 +78,8 @@ impl SidecarManager {
             .map_err(|e| format!("Không thể tạo thư mục dữ liệu sidecar: {e}"))?;
 
         let mut cmd = Command::new(node_bin);
-        cmd.arg(script_path)
+        cmd.arg("--expose-gc")
+            .arg(script_path)
             .arg("--data-dir")
             .arg(data_dir)
             .stdin(Stdio::piped())
@@ -161,7 +164,8 @@ impl SidecarManager {
             .map_err(|e| format!("Không tạo được luồng nạp bộ nhớ sidecar: {e}"))?;
 
         let mut cmd = Command::new(node_bin);
-        cmd.arg("-e")
+        cmd.arg("--expose-gc")
+            .arg("-e")
             .arg(IN_MEMORY_ENGINE_LOADER)
             .arg("--")
             .arg("--data-dir")
@@ -243,11 +247,14 @@ impl SidecarManager {
                             Ok(Value::Object(mut obj)) => {
                                 if let Some(Value::String(event)) = obj.remove("event") {
                                     if let Some(ref handle) = app_handle {
-                                        let push = BridgePushEvent {
-                                            event,
-                                            payload: obj.remove("payload").unwrap_or(Value::Null),
-                                        };
-                                        let _ = handle.emit("bridge:event", push);
+                                        let payload = obj.remove("payload").unwrap_or(Value::Null);
+                                        if let Some(notif) =
+                                            handle.try_state::<Arc<NotificationCoordinator>>()
+                                        {
+                                            notif.ingest_sidecar_event(handle, &event, &payload);
+                                        }
+                                        let push = BridgePushEvent { event, payload };
+                                        let _ = handle.emit_to(SHELL_WEBVIEW_LABEL, "bridge:event", push);
                                     }
                                 } else if let Some(id) = obj.get("id").and_then(Value::as_u64) {
                                     let tx = pending_reader

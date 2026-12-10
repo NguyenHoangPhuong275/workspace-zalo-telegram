@@ -1,16 +1,22 @@
 use crate::config::{
     is_safe_external_url, is_safe_media_key, is_valid_webview_account_id, media_url_for_key,
     profile_id_for_account, read_env_var, write_cached_media, E2E_ACTION_ENV_VAR,
-    LEGACY_E2E_ACTION_ENV_VAR, MAX_MEDIA_BYTES,
+    LEGACY_E2E_ACTION_ENV_VAR, MAX_MEDIA_BYTES, SHELL_WEBVIEW_LABEL, TOAST_WEBVIEW_LABEL,
 };
+use crate::notifications::{
+    position_and_show_toast_window, DesktopToastPayload, NotificationCoordinator, ToastBootstrap,
+};
+use crate::power::AppPowerState;
+use crate::settings::{DesktopSettings, DesktopSettingsState};
 use crate::sidecar::SidecarState;
+use crate::tray::TrayController;
 use crate::webview_host::{ensure_telegram_webview, remove_telegram_webview, WebviewHostState};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -206,18 +212,27 @@ async fn eval_in_telegram_webview_opts(
 
 #[tauri::command]
 pub async fn bridge_call(
+    app: AppHandle,
     sidecar: State<'_, Arc<SidecarState>>,
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
     let state = Arc::clone(&sidecar);
     let payload = params.unwrap_or_else(|| Value::Object(Default::default()));
-    tauri::async_runtime::spawn_blocking(move || {
+    let method_for_rpc = method.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let mgr = state.get(Duration::from_secs(15))?;
-        mgr.call(&method, payload, Duration::from_secs(30))
+        mgr.call(&method_for_rpc, payload, Duration::from_secs(30))
     })
     .await
-    .map_err(|e| format!("Lỗi tác vụ IPC: {e}"))?
+    .map_err(|e| format!("Lỗi tác vụ IPC: {e}"))??;
+
+    if matches!(method.as_str(), "get_state" | "mark_read") {
+        if let Some(notif) = app.try_state::<Arc<NotificationCoordinator>>() {
+            notif.ingest_rpc_result(&app, &method, &res);
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -286,10 +301,9 @@ pub async fn telegram_fetch_history(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
-pub async fn telegram_send_message(
+pub(crate) async fn send_telegram_text_core(
     app: AppHandle,
-    host: State<'_, Arc<WebviewHostState>>,
+    host: Arc<WebviewHostState>,
     account_id: String,
     peer_id: String,
     text: String,
@@ -317,7 +331,34 @@ pub async fn telegram_send_message(
         .arg(trimmed)?
         .arg(&reply_to_id)?
         .arg(&att)?;
-    eval_in_telegram_webview(app, Arc::clone(&host), account_id, call.finish()?, true).await
+    eval_in_telegram_webview(app, host, account_id, call.finish()?, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn telegram_send_message(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    peer_id: String,
+    text: String,
+    reply_to_id: Option<String>,
+    media_key: Option<String>,
+    filename: Option<String>,
+    mime_type: Option<String>,
+) -> Result<(), String> {
+    send_telegram_text_core(
+        app,
+        Arc::clone(&host),
+        account_id,
+        peer_id,
+        text,
+        reply_to_id,
+        media_key,
+        filename,
+        mime_type,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -583,6 +624,214 @@ pub fn get_e2e_action() -> Option<String> {
 pub fn open_external_url(url: String) -> Result<(), String> {
     let valid = is_safe_external_url(&url)?;
     open_url_with_os(valid.as_str())
+}
+
+#[tauri::command]
+pub fn get_desktop_settings(settings: State<'_, Arc<DesktopSettingsState>>) -> DesktopSettings {
+    settings.get()
+}
+
+#[tauri::command]
+pub fn update_desktop_settings(
+    app: AppHandle,
+    settings: State<'_, Arc<DesktopSettingsState>>,
+    close_to_tray: Option<bool>,
+    desktop_notifications: Option<bool>,
+    theme: Option<String>,
+) -> DesktopSettings {
+    let next = settings.update(close_to_tray, desktop_notifications, theme);
+    if let Some(tray) = app.try_state::<Arc<TrayController>>() {
+        tray.sync_settings_checks(&next);
+    }
+    let _ = app.emit_to(TOAST_WEBVIEW_LABEL, "toast:theme", &next.theme);
+    next
+}
+
+#[tauri::command]
+pub fn hide_to_tray(app: AppHandle, power: State<'_, Arc<AppPowerState>>) {
+    power.enter_tray_background(&app);
+}
+
+#[tauri::command]
+pub fn restore_from_tray(app: AppHandle, power: State<'_, Arc<AppPowerState>>) {
+    power.restore_from_tray(&app);
+}
+
+#[tauri::command]
+pub fn update_active_ui_state(
+    app: AppHandle,
+    notif: State<'_, Arc<NotificationCoordinator>>,
+    selected_conv_id: Option<String>,
+    unread_total: Option<u32>,
+) {
+    notif.set_active_conversation(&app, selected_conv_id, unread_total);
+}
+
+#[tauri::command]
+pub fn toast_ready(
+    app: AppHandle,
+    notif: State<'_, Arc<NotificationCoordinator>>,
+) -> ToastBootstrap {
+    notif.take_bootstrap_for_toast(&app)
+}
+
+#[tauri::command]
+pub fn toast_resize(
+    app: AppHandle,
+    width: f64,
+    height: f64,
+    visible: Option<bool>,
+    focus: Option<bool>,
+) {
+    let show = visible.unwrap_or(height > 1.0);
+    let activate = focus.unwrap_or(false);
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        position_and_show_toast_window(&app_clone, width, height, show, activate);
+    });
+}
+
+#[tauri::command]
+pub fn toast_focus_reply(app: AppHandle, width: f64, height: f64) {
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        position_and_show_toast_window(&app_clone, width, height, true, true);
+    });
+}
+
+#[tauri::command]
+pub fn toast_open_chat(
+    app: AppHandle,
+    power: State<'_, Arc<AppPowerState>>,
+    notif: State<'_, Arc<NotificationCoordinator>>,
+    conv_id: String,
+) {
+    notif.clear_toast_for_conversation(&app, &conv_id);
+    power.restore_from_tray(&app);
+    let _ = app.emit_to(SHELL_WEBVIEW_LABEL, "toast:open-conversation", conv_id);
+}
+
+#[tauri::command]
+pub async fn toast_quick_reply(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    sidecar: State<'_, Arc<SidecarState>>,
+    notif: State<'_, Arc<NotificationCoordinator>>,
+    conv_id: String,
+    text: String,
+) -> Result<(), String> {
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Nội dung tin nhắn không được để trống.".into());
+    }
+    let meta = notif
+        .get_conversation(&conv_id)
+        .ok_or_else(|| "Không tìm thấy hội thoại để trả lời nhanh.".to_string())?;
+
+    if meta.platform == "telegram" {
+        send_telegram_text_core(
+            app.clone(),
+            Arc::clone(&host),
+            meta.account_id.clone(),
+            meta.peer_id.clone(),
+            trimmed,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let mut mark_call = BridgeCall::new("markRead");
+        mark_call.arg(&meta.peer_id)?;
+        let _ = eval_in_telegram_webview_opts(
+            app.clone(),
+            Arc::clone(&host),
+            meta.account_id,
+            mark_call.finish()?,
+            false,
+            false,
+        )
+        .await;
+    } else {
+        let sidecar_clone = Arc::clone(&sidecar);
+        let conv_for_send = conv_id.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mgr = sidecar_clone.get(Duration::from_secs(10))?;
+            mgr.call(
+                "send_message",
+                json!({ "convId": conv_for_send, "text": trimmed }),
+                Duration::from_secs(20),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+
+    let sidecar_mark = Arc::clone(&sidecar);
+    let conv_for_mark = conv_id.clone();
+    if let Ok(Ok(mark_res)) = tauri::async_runtime::spawn_blocking(move || {
+        let mgr = sidecar_mark.get(Duration::from_secs(5))?;
+        mgr.call(
+            "mark_read",
+            json!({ "convId": conv_for_mark }),
+            Duration::from_secs(10),
+        )
+    })
+    .await
+    {
+        notif.ingest_rpc_result(&app, "mark_read", &mark_res);
+    }
+    notif.clear_toast_for_conversation(&app, &conv_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn trigger_e2e_desktop_toast(
+    app: AppHandle,
+    notif: State<'_, Arc<NotificationCoordinator>>,
+    conv_id: Option<String>,
+    title: Option<String>,
+    sender_name: Option<String>,
+    preview: Option<String>,
+    platform: Option<String>,
+) {
+    let cid = conv_id.unwrap_or_else(|| "e2e:preview".to_string());
+    let existing = notif.get_conversation(&cid);
+    let payload = DesktopToastPayload {
+        toast_id: format!(
+            "demo_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(1)
+        ),
+        conv_id: existing.as_ref().map(|c| c.id.clone()).unwrap_or(cid),
+        platform: platform
+            .or_else(|| existing.as_ref().map(|c| c.platform.clone()))
+            .unwrap_or_else(|| "telegram".to_string()),
+        account_label: existing
+            .as_ref()
+            .map(|c| c.account_label.clone())
+            .unwrap_or_else(|| "Nguyen Phuong".to_string()),
+        thread_type: existing
+            .as_ref()
+            .map(|c| c.thread_type.clone())
+            .unwrap_or_else(|| "group".to_string()),
+        is_bot: existing.as_ref().map(|c| c.is_bot).unwrap_or(false),
+        title: title
+            .or_else(|| existing.as_ref().map(|c| c.title.clone()))
+            .unwrap_or_else(|| "Vibe Chat".to_string()),
+        sender_name: sender_name.unwrap_or_else(|| "Minh Khôi".to_string()),
+        preview: preview.unwrap_or_else(|| "Đã chốt đơn & gửi file báo giá mới cho bạn".to_string()),
+        avatar: existing.as_ref().map(|c| c.avatar.clone()).unwrap_or_default(),
+        peer_id: existing.as_ref().map(|c| c.peer_id.clone()).unwrap_or_default(),
+        timestamp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+        unread_count: 1,
+    };
+    notif.push_demo_toast(&app, payload);
 }
 
 #[cfg(windows)]

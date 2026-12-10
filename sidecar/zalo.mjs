@@ -1710,6 +1710,30 @@ export class ZaloAdapter {
     }
   }
 
+  compactCaches(aggressive = false) {
+    const keepRaw = aggressive ? 120 : 260;
+    while (this.rawMessages.size > keepRaw) {
+      const oldestKey = this.rawMessages.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.rawMessages.delete(oldestKey);
+    }
+    const keepMeta = aggressive ? 800 : 2000;
+    while (this.avatarByPeer.size > keepMeta) {
+      const k = this.avatarByPeer.keys().next().value;
+      if (k === undefined) break;
+      this.avatarByPeer.delete(k);
+    }
+    while (this.nameByUid.size > keepMeta) {
+      const k = this.nameByUid.keys().next().value;
+      if (k === undefined) break;
+      this.nameByUid.delete(k);
+    }
+    const now = Date.now();
+    for (const [key, lastAt] of this.lastTypingSentAt.entries()) {
+      if (now - lastAt > 60_000) this.lastTypingSentAt.delete(key);
+    }
+  }
+
   async shutdown() {
     for (const flowId of [...this.pendingFlows.keys()]) this.cancelFlow(flowId);
     for (const accountId of [...this.clients.keys()]) await this.disconnectAccount(accountId);

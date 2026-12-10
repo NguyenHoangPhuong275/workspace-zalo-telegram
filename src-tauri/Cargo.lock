@@ -4485,7 +4485,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "ztchat"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aes-gcm",
  "serde",
@@ -4493,5 +4493,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "url",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.59.0",
 ]

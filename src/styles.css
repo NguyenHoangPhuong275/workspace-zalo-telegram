@@ -624,6 +624,20 @@ html.theme-transitioning .account-dropdown-trigger {
 .sound-preview-row { display: flex; gap: 5px; }
 .sound-preview-btn { flex: 1; justify-content: center; }
 
+.tray-hide-now-btn {
+  width: 100%;
+  justify-content: center;
+  margin-top: 2px;
+  font-size: 11.5px;
+}
+
+html.app-backgrounded *,
+html.app-backgrounded *::before,
+html.app-backgrounded *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0s !important;
+}
+
 /* ==================== 06. FAR-LEFT NAVIGATION RAIL (56px, ICON-ONLY) ==================== */
 .space-rail {
   flex: 0 0 56px;

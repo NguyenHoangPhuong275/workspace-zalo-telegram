@@ -1,4 +1,4 @@
-import { telegramApi } from "../api";
+import { desktopApi, telegramApi } from "../api";
 import {
   getSlashAutocompleteMatches,
   syncComposerControls,
@@ -423,6 +423,26 @@ export function bindEvents() {
     try {
       if (action === "dismiss-toast") {
         dismissToast();
+        return;
+      }
+      if (action === "toggle-desktop-notifications") {
+        const next = !state.desktopNotifications;
+        state.desktopNotifications = next;
+        scheduleRender({ header: true });
+        desktopApi.updateSettings({ desktopNotifications: next }).catch(() => {});
+        return;
+      }
+      if (action === "toggle-close-to-tray") {
+        const next = !state.closeToTray;
+        state.closeToTray = next;
+        scheduleRender({ header: true });
+        desktopApi.updateSettings({ closeToTray: next }).catch(() => {});
+        return;
+      }
+      if (action === "hide-to-tray") {
+        state.soundMenuOpen = false;
+        scheduleRender({ header: true });
+        desktopApi.hideToTray().catch(() => {});
         return;
       }
       if (await handleAccountAction(action, target, ev)) return;

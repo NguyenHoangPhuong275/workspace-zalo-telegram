@@ -8,6 +8,8 @@ static CACHE_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const SHELL_WEBVIEW_LABEL: &str = "shell";
+pub const TOAST_WINDOW_LABEL: &str = "ztchat-toast";
+pub const TOAST_WEBVIEW_LABEL: &str = "ztchat-toast";
 pub const DEFAULT_WINDOW_WIDTH: f64 = 1240.0;
 pub const DEFAULT_WINDOW_HEIGHT: f64 = 760.0;
 pub const MIN_WINDOW_WIDTH: f64 = 900.0;
@@ -139,6 +141,14 @@ pub fn migrate_legacy_data_dir_if_needed(target_dir: PathBuf) -> PathBuf {
 
 pub fn shared_webview_data_dir(base_data_dir: &Path) -> PathBuf {
     base_data_dir.join("webview-shared")
+}
+
+pub fn desktop_settings_path(base_data_dir: &Path) -> PathBuf {
+    base_data_dir.join("desktop-settings.json")
+}
+
+pub fn wake_file_path(base_data_dir: &Path) -> PathBuf {
+    base_data_dir.join("ztchat.wake")
 }
 
 fn valid_account_hex_part(account_id: &str) -> Option<&str> {

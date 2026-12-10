@@ -1,3 +1,4 @@
+import { desktopApi } from "./api";
 import { EMOJI_CATEGORIES } from "./emoji";
 import { isTemporaryMessageId } from "./utils";
 import type {
@@ -53,6 +54,7 @@ export function applyAppTheme(theme: AppTheme, persist = true, animate = false) 
     }, 280);
   }
   document.documentElement.setAttribute("data-theme", theme);
+  desktopApi.updateSettings({ theme }).catch(() => {});
   if (persist) {
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
@@ -114,6 +116,9 @@ export interface AppState {
   soundMenuOpen: boolean;
   themeMenuOpen: boolean;
   theme: AppTheme;
+  closeToTray: boolean;
+  desktopNotifications: boolean;
+  bgSuspendedDom: boolean;
   sidebarCollapsed: boolean;
   subFilter: ConvSubFilter;
   searchQuery: string;
@@ -206,6 +211,9 @@ export const state: AppState = {
   soundMenuOpen: false,
   themeMenuOpen: false,
   theme: loadSavedTheme(),
+  closeToTray: true,
+  desktopNotifications: true,
+  bgSuspendedDom: false,
   sidebarCollapsed: false,
   subFilter: "all",
   searchQuery: "",
@@ -810,4 +818,36 @@ export function appendMessageLocal(
   }
   state.messagesByConv[msg.convId] = list;
   return { replacedId, isNew, insertedAtEnd };
+}
+
+const MAX_INACTIVE_BG_MESSAGES = 30;
+
+/**
+ * Releases heavy non-active JS message arrays and transient drawer buffers when
+ * ZTChat enters background/tray mode; sidecar still retains full history for instant reload.
+ */
+export function compactFrontendMemory(trayHidden: boolean) {
+  state.mediaDrawerOpen = false;
+  state.botMenuOpen = false;
+  state.quickReplyOpen = false;
+  state.quickReplyAdding = false;
+  state.contextMenu = null;
+  state.expandedReactionMsgId = null;
+  state.gifSearchQuery = "";
+  state.gifSearchResults = [];
+  state.gifSearchLoading = false;
+  state.zaloStickerQuery = "";
+  state.zaloStickers = [];
+  state.chatInfoByConv = state.selectedConvId && state.chatInfoByConv[state.selectedConvId]
+    ? { [state.selectedConvId]: state.chatInfoByConv[state.selectedConvId] }
+    : {};
+
+  for (const cid of Object.keys(state.messagesByConv)) {
+    const arr = state.messagesByConv[cid];
+    if (!Array.isArray(arr)) continue;
+    const cap = cid === state.selectedConvId ? (trayHidden ? 80 : 120) : MAX_INACTIVE_BG_MESSAGES;
+    if (arr.length > cap) {
+      state.messagesByConv[cid] = arr.slice(arr.length - cap);
+    }
+  }
 }

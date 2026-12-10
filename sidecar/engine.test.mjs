@@ -2484,3 +2484,23 @@ test("UnifiedStore migrates legacy v1.0.0 Telegram delivered status to sent with
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ZaloAdapter compactCaches trims rawMessages & stale typing tracking cleanly while keeping clients intact", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const zalo = new ZaloAdapter(store, () => {});
+    for (let i = 0; i < 300; i++) {
+      zalo.rawMessages.set(`z1:p1:${i}`, { msgId: String(i) });
+    }
+    zalo.lastTypingSentAt.set("z1:p1", Date.now() - 120_000);
+    zalo.lastTypingSentAt.set("z1:p2", Date.now());
+
+    zalo.compactCaches(true);
+    assert.equal(zalo.rawMessages.size, 120);
+    assert.equal(zalo.lastTypingSentAt.has("z1:p1"), false);
+    assert.equal(zalo.lastTypingSentAt.has("z1:p2"), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

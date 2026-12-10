@@ -6,6 +6,8 @@ use crate::config::{
     MIN_WINDOW_WIDTH, SHELL_PROFILE_ID, SHELL_WEBVIEW_LABEL, TELEGRAM_WEB_URL,
 };
 use crate::crypto::load_telegram_bridge_script;
+use crate::power::AppPowerState;
+use crate::settings::DesktopSettingsState;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -129,9 +131,37 @@ pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), St
         })
         .ok();
 
+    let app_events = app_handle.clone();
     window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let should_tray = app_events
+                .try_state::<Arc<DesktopSettingsState>>()
+                .map(|s| s.close_to_tray_enabled())
+                .unwrap_or(true);
+            let exit_requested = app_events
+                .try_state::<Arc<AppPowerState>>()
+                .map(|p| p.is_exit_requested())
+                .unwrap_or(false);
+            if should_tray && !exit_requested {
+                api.prevent_close();
+                if let Some(power) = app_events.try_state::<Arc<AppPowerState>>() {
+                    power.enter_tray_background(&app_events);
+                }
+            }
+        }
+        WindowEvent::Focused(focused) => {
+            if let Some(power) = app_events.try_state::<Arc<AppPowerState>>() {
+                power.set_main_focused(&app_events, *focused);
+            }
+        }
         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-            let _ = relayout_all(&app_handle);
+            let _ = relayout_all(&app_events);
+            if let Some(win) = app_events.get_window(MAIN_WINDOW_LABEL) {
+                let minimized = win.is_minimized().unwrap_or(false);
+                if let Some(power) = app_events.try_state::<Arc<AppPowerState>>() {
+                    power.on_window_minimized_changed(&app_events, minimized);
+                }
+            }
         }
         _ => {}
     });
