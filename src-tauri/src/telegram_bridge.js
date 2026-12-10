@@ -22,6 +22,8 @@
   const stickersById = new Map();
   const gifsById = new Map();
   const rawMessagesByKey = new Map();
+  const fullMediaUrlByMsgKey = new Map();
+  const fullMediaAttempted = new Set();
   const libMediaAttempted = new Set();
   const libMediaQueue = [];
   const botInfoFetched = new Set();
@@ -353,9 +355,13 @@
 
     let mediaType = null;
     let mediaFetchUrl = null;
+    let fullMediaFetchUrl = null;
     if (c.photo) {
       mediaType = 'Ảnh';
-      if (c.photo.id) mediaFetchUrl = 'photo' + String(c.photo.id) + '?size=m';
+      if (c.photo.id) {
+        mediaFetchUrl = 'photo' + String(c.photo.id) + '?size=x';
+        fullMediaFetchUrl = 'photo' + String(c.photo.id);
+      }
     } else if (c.video && c.video.isGif) {
       mediaType = 'GIF';
       if (c.video.id) mediaFetchUrl = 'document' + String(c.video.id);
@@ -365,9 +371,9 @@
       if (vid && vid.id) {
         const size = Number(vid.size || 0);
         mediaFetchUrl =
-          size > 0 && size <= 5 * 1024 * 1024
+          size > 0 && size <= 8 * 1024 * 1024
             ? 'document' + String(vid.id)
-            : 'document' + String(vid.id) + '?size=m';
+            : 'document' + String(vid.id) + '?size=x';
       }
     } else if (c.voice) {
       mediaType = 'Tin nhắn thoại';
@@ -375,7 +381,7 @@
     } else if (c.audio) {
       mediaType = 'Âm thanh';
       const asize = Number(c.audio.size || 0);
-      if (c.audio.id && asize > 0 && asize <= 5 * 1024 * 1024) {
+      if (c.audio.id && asize > 0 && asize <= 8 * 1024 * 1024) {
         mediaFetchUrl = 'document' + String(c.audio.id);
       }
     } else if (c.sticker) {
@@ -388,7 +394,9 @@
     } else if (c.document) {
       mediaType = 'Tệp';
       if (c.document.id && c.document.mimeType && String(c.document.mimeType).indexOf('image/') === 0) {
-        mediaFetchUrl = 'document' + String(c.document.id) + '?size=m';
+        mediaType = 'Ảnh';
+        mediaFetchUrl = 'document' + String(c.document.id) + '?size=x';
+        fullMediaFetchUrl = 'document' + String(c.document.id);
       }
     } else if (c.poll) {
       mediaType = 'Bình chọn';
@@ -407,7 +415,12 @@
       } else if (mediaType) text = '[' + mediaType + ']';
       else if (c.action) text = '[Thông báo hội thoại]';
     }
-    return { text: text, mediaType: mediaType, mediaFetchUrl: mediaFetchUrl };
+    return {
+      text: text,
+      mediaType: mediaType,
+      mediaFetchUrl: mediaFetchUrl,
+      fullMediaFetchUrl: fullMediaFetchUrl,
+    };
   }
 
   function toMs(rawDate) {
@@ -503,6 +516,12 @@
     const chat = chatsById.get(peerId);
     const senderName = isSelf ? 'Bạn' : u ? userDisplayName(u) : (chat && chat.title) || senderId;
     const parsed = extractMsgContent(msg);
+    if (parsed.fullMediaFetchUrl) {
+      fullMediaUrlByMsgKey.set(peerId + ':' + String(msg.id), parsed.fullMediaFetchUrl);
+      if (fullMediaUrlByMsgKey.size > MAX_RAW_MSG_CACHE) {
+        trimMap(fullMediaUrlByMsgKey, MAX_RAW_MSG_CACHE);
+      }
+    }
     const inlineButtons = extractInlineButtons(msg.inlineButtons);
     const keyboardButtons = extractKeyboardButtons(msg.keyboardButtons);
     if (!parsed.text && !parsed.mediaType && inlineButtons.length === 0 && keyboardButtons.length === 0) {
@@ -744,11 +763,15 @@
         mediaAttempted.delete(item.peerId + ':' + item.msgId);
         return;
       }
-      const dl = await downloadBlobFromWorker(item.url, 'image/jpeg');
-      if (!dl.blob || !dl.blob.size || dl.blob.size > 10 * 1024 * 1024) return;
+      let dl = await downloadBlobFromWorker(item.url, 'image/jpeg');
+      if ((!dl.blob || !dl.blob.size) && item.url.indexOf('?size=x') !== -1) {
+        dl = await downloadBlobFromWorker(item.url.replace('?size=x', ''), 'image/jpeg');
+      }
+      if (!dl.blob || !dl.blob.size || dl.blob.size > 12 * 1024 * 1024) return;
       if (!isPlayableOrImageMime(dl.mime)) return;
+      const isHiResPhoto = item.url.indexOf('photo') === 0 || item.url.indexOf('?size=x') !== -1;
       const key =
-        'm_' +
+        (isHiResPhoto ? 'mx_' : 'm_') +
         safeKeyPart(ACCOUNT_ID) +
         '_' +
         safeKeyPart(item.peerId) +
@@ -1393,6 +1416,7 @@
       case 'updateApiReady': {
         notifyApiReady();
         if (isSessionAuthenticated) {
+          callWorker('updateIsOnline', [true]).catch(function () {});
           setTimeout(function () { syncFromWorker(false, true); }, 250);
           setTimeout(function () { loadTelegramLibrary(false); }, 3200);
         }
@@ -1522,15 +1546,28 @@
         break;
       }
       case 'updateChatTypingStatus': {
-        if (upd.id) {
+        const chatIdRaw = upd.id || upd.chatId;
+        if (chatIdRaw) {
           const ts = upd.typingStatus;
-          const uid = ts && ts.userId ? String(ts.userId) : '';
+          const actionType = ts && (ts.type || ts.action) ? String(ts.type || ts.action) : '';
+          const active = Boolean(actionType && actionType !== 'cancel');
+          const uid = String(upd.peerId || (ts && ts.userId) || chatIdRaw || '');
+          if (uid && selfUserId && uid === selfUserId) break;
           const u = uid ? usersById.get(uid) : null;
+          const c = chatsById.get(String(chatIdRaw));
+          const senderName = u
+            ? userDisplayName(u)
+            : String(chatIdRaw).indexOf('-') !== 0 && c && c.title
+              ? c.title
+              : '';
+          debugLog('typing chat=' + chatIdRaw + ' sender=' + uid + ' (' + senderName + ') type=' + actionType + ' active=' + active);
           pushSync({
             kind: 'typing',
-            peerId: String(upd.id),
-            senderName: u ? userDisplayName(u) : '',
-            active: Boolean(ts && ts.action),
+            peerId: String(chatIdRaw),
+            senderId: uid,
+            senderName: senderName,
+            actionType: actionType || 'typing',
+            active: active,
           });
         }
         break;
@@ -1598,6 +1635,11 @@
     if (!initialWorkerSynced) {
       initialWorkerSynced = true;
       setTimeout(function () { syncFromWorker(false, false); }, 1800);
+      setInterval(function () {
+        if (isSessionAuthenticated && workerRef) {
+          callWorker('updateIsOnline', [true]).catch(function () {});
+        }
+      }, 50000);
       setInterval(function () {
         if (isSessionAuthenticated && workerRef) syncFromWorker(true, false);
       }, 90000);
@@ -2213,6 +2255,59 @@
         if (!workerRef || !apiFullyReady || needsFullAccessHash(id, chat)) return;
         await callWorker('sendMessageAction', [{ peer: chat, threadId: -1, action: { type: 'typing' } }]);
       } catch (_) {}
+    },
+    setOnline: async function (isOnline) {
+      try {
+        if (!workerRef || !apiFullyReady) return;
+        await callWorker('updateIsOnline', [Boolean(isOnline)]);
+      } catch (_) {}
+    },
+    fetchFullMedia: async function (peerId, msgId) {
+      const id = String(peerId);
+      const mid = String(msgId);
+      const cacheKey = id + ':' + mid;
+      if (!id || !mid || fullMediaAttempted.has(cacheKey)) return;
+      fullMediaAttempted.add(cacheKey);
+      try {
+        const chat = await ensureFullChat(id);
+        if (!chat) {
+          fullMediaAttempted.delete(cacheKey);
+          return;
+        }
+        let fullUrl = fullMediaUrlByMsgKey.get(cacheKey);
+        if (!fullUrl) {
+          const numId = Number(mid);
+          if (Number.isFinite(numId) && numId > 0) {
+            const fetched = await callWorker('fetchMessage', [{ chat: chat, messageId: numId }]);
+            if (fetched && fetched.message) {
+              const parsed = extractMsgContent(fetched.message);
+              fullUrl = parsed.fullMediaFetchUrl || parsed.mediaFetchUrl;
+              if (fullUrl) fullMediaUrlByMsgKey.set(cacheKey, fullUrl);
+            }
+          }
+        }
+        if (!fullUrl) return;
+        const dl = await downloadBlobFromWorker(fullUrl, 'image/jpeg');
+        if (!dl.blob || !dl.blob.size || dl.blob.size > 16 * 1024 * 1024) return;
+        if (!isPlayableOrImageMime(dl.mime)) return;
+        const key =
+          'mhd_' +
+          safeKeyPart(ACCOUNT_ID) +
+          '_' +
+          safeKeyPart(id) +
+          '_' +
+          safeKeyPart(mid) +
+          '.' +
+          extFromMime(dl.mime);
+        const url = await uploadBinaryToMediaCache(key, dl.blob);
+        if (url) {
+          debugLog('fetchFullMedia OK peer=' + id + ' msg=' + mid + ' bytes=' + dl.blob.size);
+          pushSync({ kind: 'full_media_ready', peerId: id, msgId: mid, fullMediaUrl: url });
+        }
+      } catch (err) {
+        fullMediaAttempted.delete(cacheKey);
+        debugLog('fetchFullMedia err peer=' + id + ' msg=' + mid + ' ' + String(err));
+      }
     },
     fetchBotInfo: function (peerId) {
       return fetchBotInfoInternal(peerId, true);

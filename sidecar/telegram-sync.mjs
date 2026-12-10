@@ -155,6 +155,16 @@ export class TelegramSyncController {
         return this._onAvatarReady(accountId, data);
       case "media_ready":
         return this._onMediaReady(accountId, data);
+      case "full_media_ready": {
+        const peerId = String(data.peerId || "");
+        const msgId = String(data.msgId || "");
+        const fullMediaUrl = String(data.fullMediaUrl || "");
+        if (!peerId || !msgId || !fullMediaUrl) return { ok: false };
+        const convId = this.store.makeConvId(accountId, peerId);
+        this.store.setMessageFullMediaUrl(convId, msgId, fullMediaUrl);
+        this.emitEvent("full_media_ready", { convId, msgId, fullMediaUrl });
+        return { ok: true };
+      }
       case "reactions_updated":
         return this._onReactionsUpdated(accountId, data);
       case "reaction_failed":
@@ -348,7 +358,9 @@ export class TelegramSyncController {
           convId: this.store.makeConvId(accountId, peerId),
           accountId,
           peerId,
+          senderId: String(data.senderId || ""),
           senderName: String(data.senderName || ""),
+          actionType: String(data.actionType || "typing"),
           active: Boolean(data.active),
         });
         return { ok: true };

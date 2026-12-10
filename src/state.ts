@@ -9,6 +9,7 @@ import type {
   Conversation,
   ForwardModalState,
   InfoDrawerTab,
+  LightboxState,
   MediaDrawerTab,
   NewChatModalState,
   PinnedMessageItem,
@@ -22,6 +23,7 @@ import type {
   TelegramGifItem,
   TelegramLibraryState,
   TelegramSearchResult,
+  TypingEntry,
   ZaloStickerItem,
 } from "./types";
 
@@ -75,6 +77,7 @@ export interface AppState {
   railView: RailView;
   selectedAccountId: string | null;
   accountMenuOpen: boolean;
+  soundMenuOpen: boolean;
   subFilter: ConvSubFilter;
   searchQuery: string;
   convRenderLimit: number;
@@ -87,7 +90,7 @@ export interface AppState {
   draftByConv: Record<string, string>;
   replyByConv: Record<string, ReplyPreview | null>;
   attachmentByConv: Record<string, StagedAttachment | null>;
-  typingByConv: Record<string, { senderName: string; expiresAt: number }>;
+  typingByConv: Record<string, TypingEntry[]>;
   mediaDrawerOpen: boolean;
   mediaDrawerTab: MediaDrawerTab;
   emojiCategory: string;
@@ -100,7 +103,7 @@ export interface AppState {
   botMenuOpen: boolean;
   replyKeyboardCollapsedByConv: Record<string, boolean>;
   botAlert: { title: string; message: string } | null;
-  lightboxUrl: string | null;
+  lightbox: LightboxState;
   showScrollFab: boolean;
   editingTags: boolean;
   tagDraft: string;
@@ -157,6 +160,7 @@ export const state: AppState = {
   railView: "all",
   selectedAccountId: null,
   accountMenuOpen: false,
+  soundMenuOpen: false,
   subFilter: "all",
   searchQuery: "",
   convRenderLimit: 120,
@@ -182,7 +186,18 @@ export const state: AppState = {
   botMenuOpen: false,
   replyKeyboardCollapsedByConv: {},
   botAlert: null,
-  lightboxUrl: null,
+  lightbox: {
+    open: false,
+    items: [],
+    index: 0,
+    zoom: 1,
+    rotation: 0,
+    panX: 0,
+    panY: 0,
+    loadingHd: false,
+    naturalWidth: 0,
+    naturalHeight: 0,
+  },
   showScrollFab: false,
   editingTags: false,
   tagDraft: "",
@@ -262,6 +277,40 @@ export function activeTelegramAccountId(): string | null {
   const conv = activeConversation();
   if (conv?.platform === "telegram") return conv.accountId;
   return state.accounts.find((a) => a.platform === "telegram")?.id || null;
+}
+
+export function formatTypingAction(actionType: string): string {
+  switch (actionType) {
+    case "uploadPhoto":
+      return "đang gửi ảnh";
+    case "uploadVideo":
+    case "recordVideo":
+      return "đang gửi video";
+    case "recordAudio":
+    case "uploadAudio":
+      return "đang ghi âm";
+    case "uploadFile":
+      return "đang gửi tệp";
+    case "chooseSticker":
+      return "đang chọn nhãn dán";
+    default:
+      return "đang soạn tin";
+  }
+}
+
+export function formatTypingText(entries: TypingEntry[] | undefined, isGroup: boolean): string {
+  if (!entries || entries.length === 0) return "";
+  const now = Date.now();
+  const active = entries.filter((e) => e.expiresAt > now);
+  if (active.length === 0) return "";
+  const verb = formatTypingAction(active[0].actionType);
+  if (!isGroup) {
+    return `${verb}...`;
+  }
+  const names = active.map((e) => e.senderName || "Ai đó");
+  if (names.length === 1) return `${names[0]} ${verb}...`;
+  if (names.length === 2) return `${names[0]} và ${names[1]} ${verb}...`;
+  return `${names[0]}, ${names[1]} và ${names.length - 2} người khác ${verb}...`;
 }
 
 export function getLibraryForAccount(accountId: string | null): TelegramLibraryState | null {

@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    zalo_telegram_desktop_lib::run();
+    zalo_telegram_hub_lib::run();
 }

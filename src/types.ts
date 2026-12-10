@@ -316,6 +316,7 @@ export interface ChatMessage {
   entities?: MessageEntity[];
   mediaType: string | null;
   mediaUrl: string | null;
+  fullMediaUrl?: string | null;
   inlineButtons?: InlineButtonItem[][];
   keyboardButtons?: KeyboardButtonItem[][];
   keyboardPlaceholder?: string;
@@ -332,8 +333,43 @@ export interface TypingEventPayload {
   convId: string;
   accountId: string;
   peerId: string;
+  senderId?: string;
   senderName: string;
+  actionType?: string;
   active: boolean;
+}
+
+export interface TypingEntry {
+  senderId: string;
+  senderName: string;
+  actionType: string;
+  expiresAt: number;
+}
+
+export interface LightboxItem {
+  convId: string;
+  msgId: string;
+  url: string;
+  fullUrl: string;
+  senderName: string;
+  caption: string;
+  timestamp: number;
+  platform: Platform;
+  accountId: string;
+  peerId: string;
+}
+
+export interface LightboxState {
+  open: boolean;
+  items: LightboxItem[];
+  index: number;
+  zoom: number;
+  rotation: number;
+  panX: number;
+  panY: number;
+  loadingHd: boolean;
+  naturalWidth: number;
+  naturalHeight: number;
 }
 
 export interface BridgeStateResponse {

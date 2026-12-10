@@ -535,6 +535,18 @@ export class UnifiedStore {
     return list;
   }
 
+  setMessageFullMediaUrl(convId, msgId, fullMediaUrl) {
+    if (!convId || !msgId || !fullMediaUrl) return null;
+    const list = this.state.messages[convId];
+    if (!Array.isArray(list)) return null;
+    const target = list.find((m) => String(m.id) === String(msgId));
+    if (!target || target.fullMediaUrl === fullMediaUrl) return null;
+    target.fullMediaUrl = fullMediaUrl;
+    if (!target.mediaUrl) target.mediaUrl = fullMediaUrl;
+    this.scheduleSave();
+    return list;
+  }
+
   setMessageReactions(convId, msgId, rawReactions) {
     if (!convId || !msgId) return null;
     const list = this.state.messages[convId];
@@ -655,6 +667,10 @@ export class UnifiedStore {
       msg.isFullEdit && msg.mediaUrl === undefined && !msg.mediaType
         ? null
         : msg.mediaUrl || prev?.mediaUrl || null;
+    const fullMediaUrl =
+      msg.isFullEdit && msg.fullMediaUrl === undefined && !msg.mediaType
+        ? null
+        : msg.fullMediaUrl || prev?.fullMediaUrl || null;
     const reactions =
       msg.reactions !== undefined ? normalizeReactions(msg.reactions) : prev?.reactions || [];
     const replyTo = normalizeReplyTo(msg, list) || prev?.replyTo || null;
@@ -702,6 +718,7 @@ export class UnifiedStore {
       entities,
       mediaType: msg.mediaType !== undefined ? msg.mediaType : prev?.mediaType || null,
       mediaUrl,
+      fullMediaUrl,
       inlineButtons,
       keyboardButtons,
       keyboardPlaceholder:

@@ -1,4 +1,5 @@
 import { ICONS } from "../icons";
+import { soundEngine } from "../sound";
 import { accountById, state } from "../state";
 import { escapeHtml, formatBadge, statusLabel } from "../utils";
 import { renderAvatar } from "./avatar";
@@ -152,6 +153,17 @@ export function renderHeaderHtml(): string {
     </div>
 
     <div class="header-right">
+      <div class="sound-dropdown-wrap" id="sound-dropdown-wrap">
+        <button
+          class="sound-trigger-btn ${state.soundMenuOpen ? "open" : ""} ${soundEngine.getSettings().enabled ? "" : "muted"}"
+          data-action="toggle-sound-menu"
+          title="Cài đặt hiệu ứng âm thanh"
+        >
+          ${soundEngine.getSettings().enabled ? ICONS.volumeOn : ICONS.volumeOff}
+        </button>
+        ${renderSoundMenuHtml()}
+      </div>
+
       <div class="account-dropdown-wrap" id="account-dropdown-wrap">
         <button
           class="account-dropdown-trigger ${state.accountMenuOpen ? "open" : ""} ${selectedAcc ? "filtered" : ""}"
@@ -171,6 +183,57 @@ export function renderHeaderHtml(): string {
         ${ICONS.plus}
         <span>Thêm tài khoản</span>
       </button>
+    </div>
+  `;
+}
+
+function renderSoundMenuHtml(): string {
+  if (!state.soundMenuOpen) return "";
+  const s = soundEngine.getSettings();
+  const pct = Math.round(s.volume * 100);
+  return `
+    <div class="sound-dropdown-menu" id="sound-dropdown-menu">
+      <div class="account-dropdown-head">
+        <span>Hiệu ứng âm thanh</span>
+        <button class="sound-toggle-pill ${s.enabled ? "on" : ""}" data-action="sound-toggle-enabled">
+          ${s.enabled ? "Đang bật" : "Đã tắt"}
+        </button>
+      </div>
+      <div class="sound-menu-body">
+        <div class="sound-row">
+          <span class="sound-label">Âm lượng</span>
+          <span class="sound-val" id="sound-vol-label">${pct}%</span>
+        </div>
+        <input
+          id="sound-volume-slider"
+          class="sound-slider"
+          type="range"
+          min="0"
+          max="100"
+          value="${pct}"
+        />
+        <div class="sound-label" style="margin-top:4px;">Phong cách âm thanh</div>
+        <div class="sound-theme-row">
+          <button class="sound-theme-chip ${s.theme === "glass" ? "active" : ""}" data-action="sound-set-theme" data-theme="glass">Telegram Glass</button>
+          <button class="sound-theme-chip ${s.theme === "crisp" ? "active" : ""}" data-action="sound-set-theme" data-theme="crisp">Zalo Crisp</button>
+          <button class="sound-theme-chip ${s.theme === "minimal" ? "active" : ""}" data-action="sound-set-theme" data-theme="minimal">Êm dịu</button>
+        </div>
+        <div class="sound-checks">
+          <button class="sound-check-row ${s.playIncoming ? "active" : ""}" data-action="sound-toggle-incoming">
+            <span>Âm tin nhắn đến (Zalo / Tele)</span>
+            <span class="sound-dot"></span>
+          </button>
+          <button class="sound-check-row ${s.playInteractions ? "active" : ""}" data-action="sound-toggle-interactions">
+            <span>Âm gửi tin, cảm xúc &amp; nút Bot</span>
+            <span class="sound-dot"></span>
+          </button>
+        </div>
+        <div class="sound-preview-row">
+          <button class="btn-secondary" style="flex:1;justify-content:center;" data-action="sound-preview" data-kind="incoming_tg">Thử Tele</button>
+          <button class="btn-secondary" style="flex:1;justify-content:center;" data-action="sound-preview" data-kind="incoming_zalo">Thử Zalo</button>
+          <button class="btn-secondary" style="flex:1;justify-content:center;" data-action="sound-preview" data-kind="reaction_add">Thử Icon</button>
+        </div>
+      </div>
     </div>
   `;
 }

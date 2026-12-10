@@ -1,5 +1,5 @@
 import { ICONS } from "../icons";
-import { accountById, state } from "../state";
+import { accountById, formatTypingText, state } from "../state";
 import type { Conversation } from "../types";
 import { escapeHtml, formatBadge, formatShortTime } from "../utils";
 import { renderAvatar } from "./avatar";
@@ -78,13 +78,13 @@ export function renderConversationListHtml(list: Conversation[]): string {
     .map((c) => {
       const acc = accountById(c.accountId);
       const isActive = state.selectedConvId === c.id;
-      const typing = state.typingByConv[c.id];
+      const typingText = formatTypingText(state.typingByConv[c.id], c.threadType !== "user");
       const tagsHtml = (c.tags || [])
         .map((t) => `<span class="user-tag">${escapeHtml(t)}</span>`)
         .join("");
 
-      const previewInner = typing
-        ? `<span class="conv-typing-text">${typing.senderName ? `${escapeHtml(typing.senderName)} đang nhập...` : "Đang nhập..."}</span>`
+      const previewInner = typingText
+        ? `<span class="conv-typing-text"><span class="typing-dots sm"><i></i><i></i><i></i></span><span>${escapeHtml(typingText)}</span></span>`
         : c.lastMessageSender && c.threadType !== "user"
           ? `<span class="conv-preview-sender">${escapeHtml(c.lastMessageSender)}: </span>${escapeHtml(c.lastMessageText || "Chưa có tin nhắn")}`
           : escapeHtml(c.lastMessageText || (c.username ? `@${c.username}` : "Chưa có tin nhắn"));
@@ -121,7 +121,7 @@ export function renderConversationListHtml(list: Conversation[]): string {
               <span class="conv-time">${escapeHtml(formatShortTime(c.lastMessageAt))}</span>
             </div>
             <div class="conv-preview-row">
-              <span class="conv-preview">${previewInner}</span>
+              <span class="conv-preview" data-conv-preview="${escapeHtml(c.id)}">${previewInner}</span>
               ${badgeHtml}
             </div>
             ${metaBadges ? `<div class="conv-meta-row">${metaBadges}</div>` : ""}

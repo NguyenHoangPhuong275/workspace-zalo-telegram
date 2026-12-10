@@ -6,7 +6,7 @@ import {
   peerPalette,
 } from "../emoji";
 import { ICONS } from "../icons";
-import { accountById, getLibraryForAccount, state } from "../state";
+import { accountById, formatTypingText, getLibraryForAccount, state } from "../state";
 import type { Conversation, InlineButtonItem, KeyboardButtonItem } from "../types";
 import {
   escapeHtml,
@@ -113,7 +113,7 @@ export function syncComposerControls(textarea: HTMLTextAreaElement) {
 export function renderChatHeaderHtml(conv: Conversation | undefined): string {
   if (!conv) return "";
   const acc = accountById(conv.accountId);
-  const typing = state.typingByConv[conv.id];
+  const typingText = formatTypingText(state.typingByConv[conv.id], conv.threadType !== "user");
   const tagEditorHtml = state.editingTags
     ? `
       <input
@@ -128,15 +128,15 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
     `
     : `<button class="btn-secondary" data-action="edit-tags">${ICONS.tag}<span>Gắn thẻ</span></button>`;
 
-  const subStatusHtml = typing
-    ? `<span class="online-text">${typing.senderName ? `${escapeHtml(typing.senderName)} đang nhập...` : "Đang nhập..."}</span>`
+  const subStatusHtml = typingText
+    ? `<span class="typing-status-inline" id="chat-header-typing"><span class="typing-dots"><i></i><i></i><i></i></span><span>${escapeHtml(typingText)}</span></span>`
     : conv.isBot
-      ? `<span>bot${conv.username ? ` · @${escapeHtml(conv.username)}` : ""}</span>`
+      ? `<span id="chat-header-typing">bot${conv.username ? ` · @${escapeHtml(conv.username)}` : ""}</span>`
       : conv.isOnline
-        ? `<span class="online-text">Đang hoạt động</span>`
+        ? `<span class="online-text" id="chat-header-typing">Đang hoạt động</span>`
         : conv.membersCount && conv.membersCount > 0
-          ? `<span>${formatMembers(conv.membersCount)} ${conv.threadType === "channel" ? "người đăng ký" : "thành viên"}</span>`
-          : `<span>${conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân"}</span>`;
+          ? `<span id="chat-header-typing">${formatMembers(conv.membersCount)} ${conv.threadType === "channel" ? "người đăng ký" : "thành viên"}</span>`
+          : `<span id="chat-header-typing">${conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân"}</span>`;
 
   return `
     <div class="chat-header-main">
@@ -326,7 +326,7 @@ export function renderMessagesHtml(conv: Conversation | undefined): string {
       } else if (isAudio) {
         mediaHtml = `<div class="msg-audio-wrap">${ICONS.mic}<audio class="msg-audio" src="${escapeHtml(url)}" controls preload="metadata"></audio></div>`;
       } else if (isPhoto) {
-        mediaHtml = `<div class="msg-photo-wrap"><img class="msg-photo" src="${escapeHtml(url)}" alt="Ảnh" decoding="async" data-action="open-lightbox" data-url="${escapeHtml(url)}" onerror="this.parentElement.remove()" /></div>`;
+        mediaHtml = `<div class="msg-photo-wrap"><img class="msg-photo" src="${escapeHtml(url)}" alt="Ảnh" loading="lazy" decoding="async" data-action="open-lightbox" data-url="${escapeHtml(m.fullMediaUrl || url)}" data-conv-id="${escapeHtml(conv.id)}" data-msg-id="${escapeHtml(m.id)}" onerror="this.parentElement.remove()" /></div>`;
       } else if (url) {
         mediaHtml = `<a class="msg-file-chip" data-action="open-tg-link" data-url="${escapeHtml(url)}">${ICONS.file}<span>Mở ${escapeHtml(m.mediaType || "đính kèm")}</span></a>`;
       }
@@ -377,6 +377,18 @@ export function renderMessagesHtml(conv: Conversation | undefined): string {
       return `${divider}<div id="msg-row-${escapeHtml(m.id)}" class="msg-group-row ${m.isSelf ? "outgoing" : "incoming"} ${conv.platform} ${isGroupStart ? "group-start" : ""} ${isGroupEnd ? "group-end" : ""}" style="${moreOpen ? "z-index:35;" : ""}">${avatarSlot}<div class="msg-bubble-col${hasInlineKb ? " has-inline-kb" : ""}">${morePopover}${hoverBar}<div class="msg-bubble ${isSticker ? "is-sticker" : ""}" data-ctx-msg-id="${escapeHtml(m.id)}" data-ctx-conv-id="${escapeHtml(conv.id)}">${showSenderName ? `<div class="msg-sender-name" style="color:${senderPal.text}">${escapeHtml(m.senderName)}</div>` : ""}${quoteHtml}${mediaHtml}${bodyText ? `<span class="msg-text-body">${renderFormattedMessageText(bodyText, m.entities, conv.platform === "telegram")}</span>` : ""}<span class="msg-inline-meta">${m.isEdited ? `<span class="msg-edited-tag">đã sửa</span>` : ""}<span>${timeStr}</span>${m.isSelf ? renderMessageTicks(m.status) : ""}</span>${reactionsHtml}</div>${inlineKbHtml}</div></div>`;
     })
     .join("");
+}
+
+export function renderTypingDockHtml(conv: Conversation | undefined): string {
+  if (!conv) return "";
+  const text = formatTypingText(state.typingByConv[conv.id], conv.threadType !== "user");
+  if (!text) return "";
+  return `
+    <div class="typing-dock-pill">
+      <span class="typing-dots"><i></i><i></i><i></i></span>
+      <span>${escapeHtml(text)}</span>
+    </div>
+  `;
 }
 
 export function renderComposerHtml(conv: Conversation | undefined): string {

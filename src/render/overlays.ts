@@ -236,15 +236,80 @@ export function renderModalHtml(): string {
 }
 
 export function renderLightboxHtml(): string {
-  if (!state.lightboxUrl) return "";
+  const lb = state.lightbox;
+  if (!lb.open || lb.items.length === 0) return "";
+  const idx = Math.max(0, Math.min(lb.index, lb.items.length - 1));
+  const cur = lb.items[idx];
+  const src = cur.fullUrl || cur.url;
+  const isHd = Boolean(cur.fullUrl && cur.fullUrl !== cur.url) || src.includes("/mhd_");
+  const zoomPct = Math.round(lb.zoom * 100);
+  const canPrev = idx > 0;
+  const canNext = idx < lb.items.length - 1;
+  const timeStr = cur.timestamp
+    ? new Date(cur.timestamp).toLocaleString("vi-VN", {
+        hour: "2-digit",
+        minute: "2-digit",
+        day: "2-digit",
+        month: "2-digit",
+        hour12: false,
+      })
+    : "";
+  const dimText =
+    lb.naturalWidth > 0 && lb.naturalHeight > 0 ? `${lb.naturalWidth}×${lb.naturalHeight}` : "";
+
   return `
     <div class="lightbox-scrim" id="lightbox-scrim">
-      <div class="lightbox-inner">
-        <img class="lightbox-img" src="${escapeHtml(state.lightboxUrl)}" alt="Xem ảnh" />
-        <div class="lightbox-bar">
-          <button class="btn-secondary" data-action="close-lightbox">${ICONS.close}<span>Đóng (Esc)</span></button>
+      <div class="lightbox-topbar">
+        <div class="lightbox-meta">
+          <span class="lightbox-sender">${escapeHtml(cur.senderName || "Ảnh")}</span>
+          ${timeStr ? `<span class="lightbox-time">${escapeHtml(timeStr)}</span>` : ""}
+          ${lb.items.length > 1 ? `<span class="lightbox-counter">${idx + 1} / ${lb.items.length}</span>` : ""}
+          ${
+            lb.loadingHd
+              ? `<span class="lightbox-hd-badge loading">Đang tải ảnh gốc HD...</span>`
+              : isHd
+                ? `<span class="lightbox-hd-badge ready">HD${dimText ? ` · ${dimText}` : ""}</span>`
+                : dimText
+                  ? `<span class="lightbox-hd-badge">${dimText}</span>`
+                  : ""
+          }
+        </div>
+        <div class="lightbox-controls">
+          <button class="lb-tool-btn" data-action="lb-zoom-out" title="Thu nhỏ (-)">${ICONS.zoomOut}</button>
+          <button class="lb-zoom-pill" data-action="lb-zoom-reset" title="Vừa màn hình / 100%">${zoomPct}%</button>
+          <button class="lb-tool-btn" data-action="lb-zoom-in" title="Phóng to (+)">${ICONS.zoomIn}</button>
+          <button class="lb-tool-btn" data-action="lb-rotate" title="Xoay 90°">${ICONS.rotateCw}</button>
+          <button class="lb-tool-btn" data-action="lb-download" title="Lưu ảnh về máy">${ICONS.download}</button>
+          <button class="lb-tool-btn close" data-action="close-lightbox" title="Đóng (Esc)">${ICONS.close}</button>
         </div>
       </div>
+
+      <div class="lightbox-stage ${lb.zoom > 1 ? "pannable" : ""}" id="lightbox-stage">
+        ${
+          canPrev
+            ? `<button class="lb-nav-btn prev" data-action="lb-prev" title="Ảnh trước (←)">${ICONS.chevronLeft}</button>`
+            : ""
+        }
+        <img
+          id="lightbox-img"
+          class="lightbox-img"
+          src="${escapeHtml(src)}"
+          alt="Xem ảnh"
+          draggable="false"
+          style="transform: translate3d(${lb.panX}px, ${lb.panY}px, 0) scale(${lb.zoom}) rotate(${lb.rotation}deg);"
+        />
+        ${
+          canNext
+            ? `<button class="lb-nav-btn next" data-action="lb-next" title="Ảnh tiếp theo (→)">${ICONS.chevronRight}</button>`
+            : ""
+        }
+      </div>
+
+      ${
+        cur.caption && cur.caption !== "[Ảnh]"
+          ? `<div class="lightbox-caption">${escapeHtml(cur.caption)}</div>`
+          : ""
+      }
     </div>
   `;
 }

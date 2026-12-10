@@ -435,7 +435,9 @@ pub async fn telegram_action(
         | "searchMessagesInChat"
         | "fetchChatInfo"
         | "fetchChatFolders"
-        | "sendTyping" => false,
+        | "sendTyping"
+        | "setOnline"
+        | "fetchFullMedia" => false,
         "editMessage"
         | "deleteMessages"
         | "forwardMessages"

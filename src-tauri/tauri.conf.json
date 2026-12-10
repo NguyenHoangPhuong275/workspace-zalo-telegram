@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Zalo Telegram Desktop",
+  "productName": "Zalo Telegram Hub",
   "version": "0.1.0",
   "identifier": "com.workspace.zalotelegram",
   "build": {

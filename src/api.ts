@@ -91,6 +91,10 @@ export const telegramApi = {
     invoke<void>("telegram_action", { accountId, method: "fetchChatFolders", args: [] }),
   sendTyping: (accountId: string, peerId: string) =>
     invoke<void>("telegram_action", { accountId, method: "sendTyping", args: [peerId] }),
+  setOnline: (accountId: string, isOnline: boolean) =>
+    invoke<void>("telegram_action", { accountId, method: "setOnline", args: [isOnline] }),
+  fetchFullMedia: (accountId: string, peerId: string, msgId: string) =>
+    invoke<void>("telegram_action", { accountId, method: "fetchFullMedia", args: [peerId, msgId] }),
 };
 
 export async function stageUploadFile(filename: string, bytes: number[]) {

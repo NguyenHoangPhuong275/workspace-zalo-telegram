@@ -21,6 +21,7 @@ export class ZaloAdapter {
     this.clients = new Map(); // accountId -> { api, ownId }
     this.pendingFlows = new Map(); // flowId -> { abort, retry, cancelled }
     this.avatarByPeer = new Map(); // `${accountId}:${peerId}` -> url
+    this.nameByUid = new Map(); // `${accountId}:${uid}` -> display name
     this.rawMessages = new Map(); // `${convId}:${msgId}` -> SendMessageQuote data
   }
 
@@ -331,11 +332,19 @@ export class ZaloAdapter {
       if (!peerId) return;
 
       const convId = this.store.makeConvId(accountId, peerId);
-      const { text, mediaType, mediaUrl } = extractZaloMessagePayload(data);
+      const { text, mediaType, mediaUrl, fullMediaUrl } = extractZaloMessagePayload(data);
       const ts = Number(data.ts || Date.now());
       const normalizedTs = ts > 1e12 ? ts : ts * 1000;
       const senderId = String(data.uidFrom || (message.isSelf ? ownId : peerId));
-      const senderName = message.isSelf ? "Bạn" : data.dName || senderId;
+      const senderName = message.isSelf
+        ? "Bạn"
+        : data.dName ||
+          this.nameByUid.get(`${accountId}:${senderId}`) ||
+          this.store.getConversation(convId)?.title ||
+          senderId;
+      if (!message.isSelf && senderName && senderName !== senderId) {
+        this.nameByUid.set(`${accountId}:${senderId}`, senderName);
+      }
       const msgId = String(data.msgId || data.cliMsgId || `${normalizedTs}_${Math.random()}`);
       const cliMsgId = String(data.cliMsgId || "");
       const senderAvatar = this.avatarByPeer.get(`${accountId}:${senderId}`) || "";
@@ -367,6 +376,7 @@ export class ZaloAdapter {
           text,
           mediaType,
           mediaUrl,
+          fullMediaUrl,
           timestamp: normalizedTs,
           replyToId: replyTo?.id || null,
           replyTo,
@@ -376,6 +386,17 @@ export class ZaloAdapter {
       );
 
       this.emitEvent("message_new", { message: savedMsg, conversation });
+      if (!message.isSelf) {
+        this.emitEvent("typing", {
+          convId,
+          accountId,
+          peerId,
+          senderId,
+          senderName: "",
+          actionType: "typing",
+          active: false,
+        });
+      }
     };
 
     const ingestReaction = (reaction) => {
@@ -427,13 +448,23 @@ export class ZaloAdapter {
       try {
         const peerId = String(typing?.threadId || typing?.data?.gid || typing?.data?.uid || "");
         if (!peerId) return;
+        const typerUid = String(typing?.data?.uid || peerId);
+        if (typerUid === ownId) return;
         const convId = this.store.makeConvId(accountId, peerId);
         const conv = this.store.getConversation(convId);
+        const isGroup = typing?.type === ThreadType.Group || Boolean(typing?.data?.gid);
+        const typerConv = this.store.getConversation(this.store.makeConvId(accountId, typerUid));
+        const senderName =
+          this.nameByUid.get(`${accountId}:${typerUid}`) ||
+          typerConv?.title ||
+          (!isGroup ? conv?.title || "" : "Ai đó");
         this.emitEvent("typing", {
           convId,
           accountId,
           peerId,
-          senderName: conv?.title || "",
+          senderId: typerUid,
+          senderName,
+          actionType: "typing",
           active: true,
         });
       } catch {}
@@ -484,6 +515,8 @@ export class ZaloAdapter {
           const peerId = String(f.userId || f.uid || "");
           if (!peerId) continue;
           const avatar = f.avatar || "";
+          const name = f.displayName || f.zaloName || peerId;
+          this.nameByUid.set(`${accountId}:${peerId}`, name);
           if (avatar) {
             this.avatarByPeer.set(`${accountId}:${peerId}`, avatar);
             this.store.setPeerAvatar(accountId, peerId, avatar, false);
@@ -493,7 +526,7 @@ export class ZaloAdapter {
             platform: "zalo",
             peerId,
             threadType: "user",
-            title: f.displayName || f.zaloName || peerId,
+            title: name,
             avatar,
           });
         }

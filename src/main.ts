@@ -8,6 +8,7 @@ import {
   renderChatHeaderHtml,
   renderComposerHtml,
   renderMessagesHtml,
+  renderTypingDockHtml,
   syncComposerControls,
 } from "./render/chat";
 import {
@@ -20,6 +21,7 @@ import { renderInfoDrawerHtml } from "./render/info-drawer";
 import { patchLibraryMediaUrlInPlace, renderMediaDrawerHtml } from "./render/media-drawer";
 import { renderLightboxHtml, renderModalHtml } from "./render/overlays";
 import { renderHeaderHtml } from "./render/header";
+import { soundEngine, type SoundKind, type SoundTheme } from "./sound";
 import {
   ALL_REGIONS,
   accountById,
@@ -28,6 +30,7 @@ import {
   appendMessageLocal,
   clearRegionHtml,
   filteredConversations,
+  formatTypingText,
   getLibraryForAccount,
   scheduleRender,
   setRegionHtml,
@@ -46,6 +49,7 @@ import type {
   ConvSubFilter,
   Conversation,
   InfoDrawerTab,
+  LightboxItem,
   MediaDrawerTab,
   PinnedMessageItem,
   Platform,
@@ -60,14 +64,16 @@ import type {
   TypingEventPayload,
   ZaloStickerItem,
 } from "./types";
-import { escapeHtml, isTempLocalId, parseTelegramDeepLink } from "./utils";
+import { escapeHtml, isImageMedia, isTempLocalId, parseTelegramDeepLink } from "./utils";
 
 let gifSearchTimer: number | null = null;
 let chatSearchTimer: number | null = null;
 let inChatSearchTimer: number | null = null;
 let zaloStickerTimer: number | null = null;
 let inlineBtnTimer: number | null = null;
+let convListThrottleTimer: number | null = null;
 let lastSentTypingAt = 0;
+let lastActiveConvFingerprint = "";
 let pendingPrependAnchorHeight: number | null = null;
 const typingTimers = new Map<string, number>();
 const refreshedOnSyncAccounts = new Set<string>();
@@ -272,6 +278,7 @@ async function handleClickInlineButton(msgId: string, rowIdx: number, colIdx: nu
   }
 
   if (btn.type === "callback" || btn.type === "game" || btn.type === "webView" || btn.type === "simpleWebView") {
+    soundEngine.play("click");
     const key = `${msgId}:${rowIdx}:${colIdx}`;
     state.pendingInlineBtnKey = key;
     scheduleRender({ chatMessages: true });
@@ -307,6 +314,7 @@ async function handleClickReplyKeyboard(rowIdx: number, colIdx: number) {
   const kb = getActiveReplyKeyboard(conv.id);
   const btn = kb?.rows?.[rowIdx]?.[colIdx];
   if (!btn) return;
+  soundEngine.play("click");
   if (kb.singleUse) {
     state.replyKeyboardCollapsedByConv[conv.id] = true;
     scheduleRender({ composer: true });
@@ -415,6 +423,7 @@ async function sendCurrentMessage() {
         filename: attachment?.filename || null,
         mimeType: attachment?.mimeType || null,
       });
+      soundEngine.play(attachment ? "media" : "send");
     } else {
       const res = await bridgeCall<{
         message: ChatMessage;
@@ -430,6 +439,7 @@ async function sendCurrentMessage() {
       });
       if (res.message) appendMessageLocal(res.message, res.replaceLocalId);
       if (res.conversation) upsertConversationLocal(res.conversation);
+      soundEngine.play(attachment ? "media" : "send");
       scheduleRender({ convList: true, chatMessages: true, scrollToBottom: true });
     }
   } catch (err) {
@@ -467,6 +477,7 @@ async function handleSendTelegramMedia(kind: "sticker" | "gif", mediaId: string)
     } else {
       await telegramApi.sendGif(conv.accountId, conv.peerId, mediaId, reply?.id || null);
     }
+    soundEngine.play("media");
   } catch (err) {
     showToast(`Gửi ${kind === "sticker" ? "nhãn dán" : "GIF"} thất bại: ${String(err)}`);
   }
@@ -490,6 +501,7 @@ async function handleToggleReaction(
   }
 
   const canon = canonicalReactionEmoji(emoji);
+  soundEngine.play(currentlySelf ? "reaction_remove" : "reaction_add");
   try {
     if (conv.platform === "telegram") {
       await bridgeCall("send_reaction", { convId: conv.id, msgId, emoji: canon, remove: currentlySelf });
@@ -525,6 +537,211 @@ function triggerGifSearch(query: string) {
     state.gifSearchLoading = false;
     scheduleRender({ mediaDrawer: true });
   });
+}
+
+function activeConvFingerprint(conv: Conversation | undefined): string {
+  if (!conv) return "";
+  return [
+    conv.id,
+    conv.title,
+    conv.avatar,
+    conv.isMuted ? "1" : "0",
+    conv.isOnline ? "1" : "0",
+    conv.pinned ? "1" : "0",
+    conv.isArchived ? "1" : "0",
+    conv.membersCount || 0,
+    (conv.tags || []).join(","),
+    conv.botInfo ? `${conv.botInfo.commands.length}:${conv.botInfo.menuButton?.type || ""}` : "",
+    conv.activeReplyKeyboard?.sourceMsgId || "",
+  ].join("|");
+}
+
+function scheduleThrottledConvListRender() {
+  if (convListThrottleTimer !== null) return;
+  convListThrottleTimer = window.setTimeout(() => {
+    convListThrottleTimer = null;
+    scheduleRender({ header: true, convHeader: true, convList: true });
+  }, 160);
+}
+
+function patchTypingInPlace(convId: string) {
+  const conv = state.conversations.find((c) => c.id === convId);
+  if (!conv) return;
+  const typingText = formatTypingText(state.typingByConv[convId], conv.threadType !== "user");
+
+  // 1. Patch single conversation preview row without rebuilding #conv-list
+  const prevEl = document.querySelector<HTMLElement>(
+    `[data-conv-preview="${CSS.escape(convId)}"]`
+  );
+  if (prevEl) {
+    if (typingText) {
+      prevEl.innerHTML = `<span class="conv-typing-text"><span class="typing-dots sm"><i></i><i></i><i></i></span><span>${escapeHtml(typingText)}</span></span>`;
+    } else if (conv.lastMessageSender && conv.threadType !== "user") {
+      prevEl.innerHTML = `<span class="conv-preview-sender">${escapeHtml(conv.lastMessageSender)}: </span>${escapeHtml(conv.lastMessageText || "Chưa có tin nhắn")}`;
+    } else {
+      prevEl.textContent = conv.lastMessageText || (conv.username ? `@${conv.username}` : "Chưa có tin nhắn");
+    }
+  }
+
+  // 2. If active conversation, patch typing dock bubble & chat header subtitle directly
+  if (state.selectedConvId === convId) {
+    const dockEl = document.getElementById("region-typing-dock");
+    if (dockEl) dockEl.innerHTML = renderTypingDockHtml(conv);
+    const hdrEl = document.getElementById("chat-header-typing");
+    if (hdrEl) {
+      if (typingText) {
+        hdrEl.className = "typing-status-inline";
+        hdrEl.innerHTML = `<span class="typing-dots"><i></i><i></i><i></i></span><span>${escapeHtml(typingText)}</span>`;
+      } else if (conv.isBot) {
+        hdrEl.className = "";
+        hdrEl.textContent = `bot${conv.username ? ` · @${conv.username}` : ""}`;
+      } else if (conv.isOnline) {
+        hdrEl.className = "online-text";
+        hdrEl.textContent = "Đang hoạt động";
+      } else if (conv.membersCount && conv.membersCount > 0) {
+        hdrEl.className = "";
+        hdrEl.textContent = `${Number(conv.membersCount).toLocaleString("vi-VN")} ${conv.threadType === "channel" ? "người đăng ký" : "thành viên"}`;
+      } else {
+        hdrEl.className = "";
+        hdrEl.textContent = conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân";
+      }
+    }
+  }
+}
+
+function applyLightboxTransformInPlace() {
+  const lb = state.lightbox;
+  const img = document.getElementById("lightbox-img") as HTMLImageElement | null;
+  if (img) {
+    img.style.transform = `translate3d(${lb.panX}px, ${lb.panY}px, 0) scale(${lb.zoom}) rotate(${lb.rotation}deg)`;
+  }
+  const zoomPill = document.querySelector<HTMLElement>(".lb-zoom-pill");
+  if (zoomPill) zoomPill.textContent = `${Math.round(lb.zoom * 100)}%`;
+  const stage = document.getElementById("lightbox-stage");
+  if (stage) stage.classList.toggle("pannable", lb.zoom > 1);
+}
+
+function requestHdForCurrentLightboxItem() {
+  const lb = state.lightbox;
+  if (!lb.open || lb.items.length === 0) return;
+  const cur = lb.items[lb.index];
+  if (!cur) return;
+  const hasHd = Boolean(cur.fullUrl && cur.fullUrl !== cur.url) || cur.url.includes("/mhd_");
+  if (cur.platform === "telegram" && cur.msgId && !cur.msgId.includes(".") && !hasHd) {
+    lb.loadingHd = true;
+    scheduleRender({ lightbox: true });
+    telegramApi.fetchFullMedia(cur.accountId, cur.peerId, cur.msgId).catch(() => {
+      if (state.lightbox.open) {
+        state.lightbox.loadingHd = false;
+        scheduleRender({ lightbox: true });
+      }
+    });
+  } else {
+    lb.loadingHd = false;
+  }
+}
+
+function openLightbox(url: string, convId?: string, msgId?: string) {
+  const cid = convId || state.selectedConvId || "";
+  const conv = state.conversations.find((c) => c.id === cid);
+  const items: LightboxItem[] = [];
+  const seenMsg = new Set<string>();
+
+  if (conv) {
+    const combined = [
+      ...(state.messagesByConv[conv.id] || []),
+      ...(state.chatInfoByConv[conv.id]?.sharedMedia || []),
+    ].sort((a, b) => a.timestamp - b.timestamp);
+
+    for (const m of combined) {
+      if (!m.mediaUrl || seenMsg.has(m.id)) continue;
+      if (!isImageMedia(m) || (m.mediaType === "Sticker" && m.id !== msgId)) continue;
+      seenMsg.add(m.id);
+      items.push({
+        convId: conv.id,
+        msgId: m.id,
+        url: m.mediaUrl,
+        fullUrl: m.fullMediaUrl || "",
+        senderName: m.isSelf ? "Bạn" : m.senderName || conv.title,
+        caption: m.text || "",
+        timestamp: m.timestamp,
+        platform: conv.platform,
+        accountId: conv.accountId,
+        peerId: conv.peerId,
+      });
+    }
+  }
+
+  let idx = msgId ? items.findIndex((it) => it.msgId === msgId) : -1;
+  if (idx === -1) idx = items.findIndex((it) => it.url === url || it.fullUrl === url);
+  if (idx === -1) {
+    items.push({
+      convId: cid,
+      msgId: msgId || "",
+      url,
+      fullUrl: "",
+      senderName: conv?.title || "Ảnh",
+      caption: "",
+      timestamp: 0,
+      platform: conv?.platform || "telegram",
+      accountId: conv?.accountId || "",
+      peerId: conv?.peerId || "",
+    });
+    idx = items.length - 1;
+  }
+
+  state.lightbox = {
+    open: true,
+    items,
+    index: idx,
+    zoom: 1,
+    rotation: 0,
+    panX: 0,
+    panY: 0,
+    loadingHd: false,
+    naturalWidth: 0,
+    naturalHeight: 0,
+  };
+  requestHdForCurrentLightboxItem();
+  scheduleRender({ lightbox: true });
+}
+
+function closeLightbox() {
+  state.lightbox.open = false;
+  state.lightbox.items = [];
+  state.lightbox.zoom = 1;
+  state.lightbox.rotation = 0;
+  state.lightbox.panX = 0;
+  state.lightbox.panY = 0;
+  state.lightbox.loadingHd = false;
+  scheduleRender({ lightbox: true });
+}
+
+function navigateLightbox(delta: number) {
+  const lb = state.lightbox;
+  if (!lb.open || lb.items.length <= 1) return;
+  const next = Math.max(0, Math.min(lb.items.length - 1, lb.index + delta));
+  if (next === lb.index) return;
+  lb.index = next;
+  lb.zoom = 1;
+  lb.rotation = 0;
+  lb.panX = 0;
+  lb.panY = 0;
+  lb.naturalWidth = 0;
+  lb.naturalHeight = 0;
+  requestHdForCurrentLightboxItem();
+  scheduleRender({ lightbox: true });
+}
+
+function zoomLightbox(nextZoom: number) {
+  const lb = state.lightbox;
+  if (!lb.open) return;
+  lb.zoom = Math.max(0.25, Math.min(4.5, Math.round(nextZoom * 100) / 100));
+  if (lb.zoom <= 1) {
+    lb.panX = 0;
+    lb.panY = 0;
+  }
+  applyLightboxTransformInPlace();
 }
 
 function fetchChatInfoForConv(conv: Conversation) {
@@ -969,7 +1186,12 @@ function handleBridgePush(push: BridgePushEvent) {
           telegramApi.fetchBotInfo(activeConv.accountId, activeConv.peerId).catch(() => {});
         }
       }
-      scheduleRender({ header: true, convHeader: true, convList: true, chatHeader: true, composer: true });
+      const nextFp = activeConvFingerprint(activeConv);
+      if (nextFp !== lastActiveConvFingerprint) {
+        lastActiveConvFingerprint = nextFp;
+        scheduleRender({ chatHeader: true, composer: true });
+      }
+      scheduleThrottledConvListRender();
       break;
     }
     case "messages_updated": {
@@ -1050,8 +1272,33 @@ function handleBridgePush(push: BridgePushEvent) {
       scheduleRender({ chatHeader: true });
       break;
     }
+    case "full_media_ready": {
+      const p = push.payload as { convId: string; msgId: string; fullMediaUrl: string };
+      if (!p?.convId || !p.msgId || !p.fullMediaUrl) break;
+      const list = state.messagesByConv[p.convId];
+      if (Array.isArray(list)) {
+        const target = list.find((m) => m.id === p.msgId);
+        if (target) target.fullMediaUrl = p.fullMediaUrl;
+      }
+      const lb = state.lightbox;
+      if (lb.open) {
+        let hitCurrent = false;
+        for (let i = 0; i < lb.items.length; i++) {
+          if (lb.items[i].convId === p.convId && lb.items[i].msgId === p.msgId) {
+            lb.items[i].fullUrl = p.fullMediaUrl;
+            if (i === lb.index) hitCurrent = true;
+          }
+        }
+        if (hitCurrent) {
+          lb.loadingHd = false;
+          scheduleRender({ lightbox: true });
+        }
+      }
+      break;
+    }
     case "action_feedback": {
       const p = push.payload as { ok?: boolean; message?: string };
+      if (p?.ok === false) soundEngine.play("alert");
       if (p?.message) showToast(p.message);
       break;
     }
@@ -1066,8 +1313,10 @@ function handleBridgePush(push: BridgePushEvent) {
       state.pendingInlineBtnKey = null;
       scheduleRender({ chatMessages: true });
       if (p?.error) {
+        soundEngine.play("alert");
         showToast(p.error);
       } else if (p?.alert && p.message) {
+        soundEngine.play("alert");
         const conv = activeConversation();
         state.botAlert = { title: conv?.title || "Thông báo từ Bot", message: p.message };
         scheduleRender({ modal: true });
@@ -1154,24 +1403,38 @@ function handleBridgePush(push: BridgePushEvent) {
     case "typing": {
       const p = push.payload as TypingEventPayload;
       if (!p?.convId) break;
-      const prevTimer = typingTimers.get(p.convId);
+      const senderKey = String(p.senderId || p.senderName || p.peerId || "peer");
+      const timerKey = `${p.convId}::${senderKey}`;
+      const prevTimer = typingTimers.get(timerKey);
       if (prevTimer) window.clearTimeout(prevTimer);
+
+      const list = (state.typingByConv[p.convId] || []).filter(
+        (e) => e.expiresAt > Date.now() && e.senderId !== senderKey
+      );
       if (p.active) {
-        state.typingByConv[p.convId] = {
+        list.push({
+          senderId: senderKey,
           senderName: p.senderName || "",
-          expiresAt: Date.now() + 5000,
-        };
+          actionType: p.actionType || "typing",
+          expiresAt: Date.now() + 6000,
+        });
+        state.typingByConv[p.convId] = list;
         const t = window.setTimeout(() => {
-          delete state.typingByConv[p.convId];
-          typingTimers.delete(p.convId);
-          scheduleRender({ convList: true, chatHeader: state.selectedConvId === p.convId });
-        }, 5000);
-        typingTimers.set(p.convId, t);
+          typingTimers.delete(timerKey);
+          const next = (state.typingByConv[p.convId] || []).filter(
+            (e) => e.senderId !== senderKey && e.expiresAt > Date.now()
+          );
+          if (next.length > 0) state.typingByConv[p.convId] = next;
+          else delete state.typingByConv[p.convId];
+          patchTypingInPlace(p.convId);
+        }, 6000);
+        typingTimers.set(timerKey, t);
       } else {
-        delete state.typingByConv[p.convId];
-        typingTimers.delete(p.convId);
+        if (list.length > 0) state.typingByConv[p.convId] = list;
+        else delete state.typingByConv[p.convId];
+        typingTimers.delete(timerKey);
       }
-      scheduleRender({ convList: true, chatHeader: state.selectedConvId === p.convId });
+      patchTypingInPlace(p.convId);
       break;
     }
     case "telegram_qr_authenticated":
@@ -1193,9 +1456,15 @@ function handleBridgePush(push: BridgePushEvent) {
         conversation: Conversation;
         replaceLocalId?: string | null;
       };
+      const existedBefore = Boolean(
+        p.message && (state.messagesByConv[p.message.convId] || []).some((m) => m.id === p.message.id)
+      );
       if (p.message) {
         appendMessageLocal(p.message, p.replaceLocalId);
-        delete state.typingByConv[p.message.convId];
+        if (!p.message.isSelf && state.typingByConv[p.message.convId]) {
+          delete state.typingByConv[p.message.convId];
+          patchTypingInPlace(p.message.convId);
+        }
       }
       if (p.conversation) {
         if (state.selectedConvId === p.conversation.id && p.conversation.unreadCount > 0) {
@@ -1208,6 +1477,21 @@ function handleBridgePush(push: BridgePushEvent) {
         upsertConversationLocal(p.conversation);
       }
       const isActiveConv = Boolean(p.message && state.selectedConvId === p.message.convId);
+      const isFreshIncoming = Boolean(
+        p.message &&
+          !p.message.isSelf &&
+          !existedBefore &&
+          !p.message.isEdited &&
+          !isTempLocalId(p.message.id) &&
+          Date.now() - p.message.timestamp < 90_000
+      );
+      if (isFreshIncoming) {
+        if (isActiveConv && document.hasFocus()) {
+          soundEngine.play("incoming_active");
+        } else if (p.conversation && !p.conversation.isMuted && !p.conversation.isArchived) {
+          soundEngine.play(p.conversation.platform === "zalo" ? "incoming_zalo" : "incoming_tg");
+        }
+      }
       const hasKbChange = Boolean(
         p.message &&
           ((p.message.keyboardButtons && p.message.keyboardButtons.length > 0) ||
@@ -1261,6 +1545,7 @@ function mountAppShell() {
           <header class="chat-header" id="region-chat-header" style="display:none;"></header>
           <div class="chat-stage">
             <div class="messages-scroll" id="messages-scroll"></div>
+            <div class="typing-dock" id="region-typing-dock"></div>
             <button id="scroll-bottom-fab" class="scroll-bottom-fab" title="Xuống tin mới nhất" data-action="scroll-bottom">${ICONS.arrowDown}</button>
           </div>
           <footer class="composer-wrap" id="region-composer-wrap" style="display:none;">
@@ -1361,6 +1646,8 @@ function flushRender(flags: RenderFlags) {
   }
 
   if (flags.chatHeader) {
+    const dockEl = document.getElementById("region-typing-dock");
+    if (dockEl) dockEl.innerHTML = renderTypingDockHtml(activeConv);
     const headerEl = document.getElementById("region-chat-header");
     if (headerEl) {
       if (activeConv) {
@@ -1512,7 +1799,27 @@ function flushRender(flags: RenderFlags) {
   }
 
   if (flags.lightbox) {
-    setRegionHtml("lightbox", document.getElementById("region-lightbox"), renderLightboxHtml());
+    const lbEl = document.getElementById("region-lightbox");
+    if (setRegionHtml("lightbox", lbEl, renderLightboxHtml())) {
+      const img = document.getElementById("lightbox-img") as HTMLImageElement | null;
+      if (img) {
+        const updateDims = () => {
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            state.lightbox.naturalWidth = img.naturalWidth;
+            state.lightbox.naturalHeight = img.naturalHeight;
+            const badge = document.querySelector<HTMLElement>(".lightbox-hd-badge");
+            if (badge && !badge.classList.contains("loading")) {
+              const isHd = badge.classList.contains("ready");
+              badge.textContent = isHd
+                ? `HD · ${img.naturalWidth}×${img.naturalHeight}`
+                : `${img.naturalWidth}×${img.naturalHeight}`;
+            }
+          }
+        };
+        if (img.complete) updateDims();
+        else img.addEventListener("load", updateDims, { once: true });
+      }
+    }
   }
 
   if (flags.toast) {
@@ -1553,6 +1860,63 @@ function bindEvents() {
     }
   });
 
+  window.addEventListener("focus", () => {
+    for (const acc of state.accounts) {
+      if (acc.platform === "telegram" && acc.status === "online") {
+        telegramApi.setOnline(acc.id, true).catch(() => {});
+      }
+    }
+  });
+
+  // Pro Lightbox wheel zoom, double-click zoom, and drag-to-pan
+  let lbDragging = false;
+  let lbDragStartX = 0;
+  let lbDragStartY = 0;
+  let lbStartPanX = 0;
+  let lbStartPanY = 0;
+
+  document.addEventListener(
+    "wheel",
+    (ev) => {
+      if (!state.lightbox.open) return;
+      ev.preventDefault();
+      const delta = ev.deltaY < 0 ? 0.25 : -0.25;
+      zoomLightbox(state.lightbox.zoom + delta);
+    },
+    { passive: false }
+  );
+
+  document.addEventListener("dblclick", (ev) => {
+    if (!state.lightbox.open) return;
+    const raw = ev.target as HTMLElement | null;
+    if (raw?.id === "lightbox-img" || raw?.id === "lightbox-stage") {
+      zoomLightbox(state.lightbox.zoom > 1.05 ? 1 : 2.2);
+    }
+  });
+
+  document.addEventListener("mousedown", (ev) => {
+    if (!state.lightbox.open || state.lightbox.zoom <= 1) return;
+    const raw = ev.target as HTMLElement | null;
+    if (raw?.id !== "lightbox-img" && raw?.id !== "lightbox-stage") return;
+    ev.preventDefault();
+    lbDragging = true;
+    lbDragStartX = ev.clientX;
+    lbDragStartY = ev.clientY;
+    lbStartPanX = state.lightbox.panX;
+    lbStartPanY = state.lightbox.panY;
+  });
+
+  document.addEventListener("mousemove", (ev) => {
+    if (!lbDragging || !state.lightbox.open) return;
+    state.lightbox.panX = lbStartPanX + (ev.clientX - lbDragStartX);
+    state.lightbox.panY = lbStartPanY + (ev.clientY - lbDragStartY);
+    applyLightboxTransformInPlace();
+  });
+
+  document.addEventListener("mouseup", () => {
+    lbDragging = false;
+  });
+
   document.addEventListener("click", async (ev) => {
     const rawTarget = ev.target as HTMLElement | null;
     const target = rawTarget?.closest<HTMLElement>("[data-action]");
@@ -1567,6 +1931,14 @@ function bindEvents() {
       !rawTarget?.closest("#account-dropdown-wrap")
     ) {
       state.accountMenuOpen = false;
+      scheduleRender({ header: true });
+    }
+
+    if (
+      state.soundMenuOpen &&
+      !rawTarget?.closest("#sound-dropdown-wrap")
+    ) {
+      state.soundMenuOpen = false;
       scheduleRender({ header: true });
     }
 
@@ -1618,9 +1990,8 @@ function bindEvents() {
       } else if (rawTarget?.id === "bot-alert-scrim") {
         state.botAlert = null;
         scheduleRender({ modal: true });
-      } else if (rawTarget?.id === "lightbox-scrim") {
-        state.lightboxUrl = null;
-        scheduleRender({ lightbox: true });
+      } else if (rawTarget?.id === "lightbox-scrim" || rawTarget?.id === "lightbox-stage") {
+        closeLightbox();
       }
       return;
     }
@@ -1655,8 +2026,45 @@ function bindEvents() {
         break;
       case "toggle-account-menu":
         state.accountMenuOpen = !state.accountMenuOpen;
+        state.soundMenuOpen = false;
         scheduleRender({ header: true });
         break;
+      case "toggle-sound-menu":
+        state.soundMenuOpen = !state.soundMenuOpen;
+        state.accountMenuOpen = false;
+        scheduleRender({ header: true });
+        break;
+      case "sound-toggle-enabled": {
+        const cur = soundEngine.getSettings();
+        const next = soundEngine.updateSettings({ enabled: !cur.enabled });
+        if (next.enabled) soundEngine.play("click", true);
+        scheduleRender({ header: true });
+        break;
+      }
+      case "sound-set-theme": {
+        const theme = (target.dataset.theme as SoundTheme) || "glass";
+        soundEngine.updateSettings({ theme, enabled: true });
+        soundEngine.play("incoming_tg", true);
+        scheduleRender({ header: true });
+        break;
+      }
+      case "sound-toggle-incoming": {
+        const cur = soundEngine.getSettings();
+        soundEngine.updateSettings({ playIncoming: !cur.playIncoming });
+        scheduleRender({ header: true });
+        break;
+      }
+      case "sound-toggle-interactions": {
+        const cur = soundEngine.getSettings();
+        soundEngine.updateSettings({ playInteractions: !cur.playInteractions });
+        scheduleRender({ header: true });
+        break;
+      }
+      case "sound-preview": {
+        const kind = (target.dataset.kind as SoundKind) || "incoming_tg";
+        soundEngine.play(kind, true);
+        break;
+      }
       case "select-all-accounts":
         state.selectedAccountId = null;
         state.accountMenuOpen = false;
@@ -1879,14 +2287,54 @@ function bindEvents() {
         break;
       case "open-lightbox":
         if (target.dataset.url) {
-          state.lightboxUrl = target.dataset.url;
-          scheduleRender({ lightbox: true });
+          openLightbox(target.dataset.url, target.dataset.convId, target.dataset.msgId);
         }
         break;
       case "close-lightbox":
-        state.lightboxUrl = null;
-        scheduleRender({ lightbox: true });
+        closeLightbox();
         break;
+      case "lb-prev":
+        navigateLightbox(-1);
+        break;
+      case "lb-next":
+        navigateLightbox(1);
+        break;
+      case "lb-zoom-in":
+        zoomLightbox(state.lightbox.zoom + 0.35);
+        break;
+      case "lb-zoom-out":
+        zoomLightbox(state.lightbox.zoom - 0.35);
+        break;
+      case "lb-zoom-reset":
+        state.lightbox.rotation = 0;
+        zoomLightbox(1);
+        break;
+      case "lb-rotate":
+        state.lightbox.rotation = (state.lightbox.rotation + 90) % 360;
+        applyLightboxTransformInPlace();
+        break;
+      case "lb-download": {
+        const lb = state.lightbox;
+        const cur = lb.items[lb.index];
+        const src = cur ? cur.fullUrl || cur.url : "";
+        if (!src) break;
+        try {
+          const resp = await fetch(src);
+          const blob = await resp.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = objUrl;
+          a.download = `photo_${cur.msgId || Date.now()}.jpg`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          window.setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+          showToast("Đã lưu ảnh về máy.");
+        } catch {
+          openExternalUrl(src).catch(() => showToast("Không tải được ảnh."));
+        }
+        break;
+      }
       case "scroll-bottom":
         scrollMessagesToBottom(true);
         break;
@@ -2528,6 +2976,13 @@ function bindEvents() {
       case "new-chat-query-input":
         state.newChatModal.query = el.value;
         break;
+      case "sound-volume-slider": {
+        const pct = Math.max(0, Math.min(100, Number(el.value || 0)));
+        soundEngine.updateSettings({ volume: pct / 100, enabled: pct > 0 });
+        const lbl = document.getElementById("sound-vol-label");
+        if (lbl) lbl.textContent = `${pct}%`;
+        break;
+      }
       case "composer-input":
         if (state.selectedConvId) {
           state.draftByConv[state.selectedConvId] = el.value;
@@ -2572,6 +3027,34 @@ function bindEvents() {
       requestAnimationFrame(() => document.getElementById("inchat-search-input")?.focus());
       return;
     }
+    if (state.lightbox.open) {
+      if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        navigateLightbox(-1);
+        return;
+      }
+      if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        navigateLightbox(1);
+        return;
+      }
+      if (ev.key === "+" || ev.key === "=") {
+        ev.preventDefault();
+        zoomLightbox(state.lightbox.zoom + 0.35);
+        return;
+      }
+      if (ev.key === "-") {
+        ev.preventDefault();
+        zoomLightbox(state.lightbox.zoom - 0.35);
+        return;
+      }
+      if (ev.key === "0") {
+        ev.preventDefault();
+        state.lightbox.rotation = 0;
+        zoomLightbox(1);
+        return;
+      }
+    }
     if (ev.key === "Escape") {
       if (state.contextMenu) {
         ev.preventDefault();
@@ -2579,10 +3062,15 @@ function bindEvents() {
         scheduleRender({ contextMenu: true });
         return;
       }
-      if (state.lightboxUrl) {
+      if (state.lightbox.open) {
         ev.preventDefault();
-        state.lightboxUrl = null;
-        scheduleRender({ lightbox: true });
+        closeLightbox();
+        return;
+      }
+      if (state.soundMenuOpen) {
+        ev.preventDefault();
+        state.soundMenuOpen = false;
+        scheduleRender({ header: true });
         return;
       }
       if (state.expandedReactionMsgId) {
@@ -2775,6 +3263,41 @@ async function boot() {
           state.quickReplyOpen = true;
           scheduleRender({ chatHeader: true, composer: true });
         }, 4500);
+      }
+    } else if (e2e === "verify_lightbox_hd") {
+      state.railView = "telegram";
+      scheduleRender({ header: true, convHeader: true, convList: true });
+      const target =
+        state.conversations.find((c) => c.platform === "telegram" && c.title === "Vibe Chat") ||
+        state.conversations.find((c) => c.platform === "telegram" && c.threadType === "group");
+      if (target) {
+        await selectConversation(target.id);
+        window.setTimeout(() => {
+          const msgs = state.messagesByConv[target.id] || [];
+          const photoMsg =
+            [...msgs].reverse().find((m) => m.mediaUrl && m.mediaType !== "Sticker" && isImageMedia(m)) ||
+            [...msgs].reverse().find((m) => m.mediaUrl && isImageMedia(m));
+          if (photoMsg?.mediaUrl) {
+            openLightbox(photoMsg.fullMediaUrl || photoMsg.mediaUrl, target.id, photoMsg.id);
+          }
+        }, 4200);
+      }
+    } else if (e2e === "verify_typing_sound") {
+      state.railView = "telegram";
+      scheduleRender({ header: true, convHeader: true, convList: true });
+      const target =
+        state.conversations.find((c) => c.platform === "telegram" && c.title === "Vibe Chat") ||
+        state.conversations.find((c) => c.platform === "telegram" && c.canSend !== false);
+      if (target) {
+        await selectConversation(target.id);
+        window.setTimeout(() => {
+          state.soundMenuOpen = true;
+          state.typingByConv[target.id] = [
+            { senderId: "demo_1", senderName: "Gau Sama", actionType: "typing", expiresAt: Date.now() + 20000 },
+          ];
+          scheduleRender({ header: true });
+          patchTypingInPlace(target.id);
+        }, 3800);
       }
     } else if (e2e === "select_first_zalo_conv") {
       state.railView = "zalo";

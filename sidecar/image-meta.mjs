@@ -109,13 +109,33 @@ export async function imageMetadataGetter(filePath) {
 export function extractZaloMessagePayload(data) {
   const raw = data?.content;
   if (typeof raw === "string") {
-    return { text: raw, mediaType: null, mediaUrl: null };
+    return { text: raw, mediaType: null, mediaUrl: null, fullMediaUrl: null };
   }
   if (raw && typeof raw === "object") {
     const title = typeof raw.title === "string" ? raw.title : "";
     const desc = typeof raw.description === "string" ? raw.description : "";
     const href = typeof raw.href === "string" ? raw.href : "";
     const thumb = typeof raw.thumb === "string" ? raw.thumb : "";
+    let hdFromParams = "";
+    let oriFromParams = "";
+    if (typeof raw.params === "string" && raw.params.trim().startsWith("{")) {
+      try {
+        const p = JSON.parse(raw.params);
+        hdFromParams = typeof p.hd === "string" ? p.hd : typeof p.hdUrl === "string" ? p.hdUrl : "";
+        oriFromParams = typeof p.ori === "string" ? p.ori : typeof p.oriUrl === "string" ? p.oriUrl : "";
+      } catch {}
+    } else if (raw.params && typeof raw.params === "object") {
+      hdFromParams = typeof raw.params.hd === "string" ? raw.params.hd : typeof raw.params.hdUrl === "string" ? raw.params.hdUrl : "";
+      oriFromParams = typeof raw.params.ori === "string" ? raw.params.ori : typeof raw.params.oriUrl === "string" ? raw.params.oriUrl : "";
+    }
+    const hdDirect =
+      (typeof raw.hdUrl === "string" && raw.hdUrl) ||
+      (typeof raw.oriUrl === "string" && raw.oriUrl) ||
+      (typeof raw.normalUrl === "string" && raw.normalUrl) ||
+      hdFromParams ||
+      oriFromParams ||
+      "";
+    const bestUrl = hdDirect || href || thumb || null;
     const msgType = String(data?.msgType || raw.type || "");
 
     let mediaType = "attachment";
@@ -131,8 +151,9 @@ export function extractZaloMessagePayload(data) {
     return {
       text,
       mediaType,
-      mediaUrl: href || thumb || null,
+      mediaUrl: bestUrl,
+      fullMediaUrl: hdDirect || href || null,
     };
   }
-  return { text: "", mediaType: null, mediaUrl: null };
+  return { text: "", mediaType: null, mediaUrl: null, fullMediaUrl: null };
 }

@@ -4,7 +4,7 @@ param(
     [int]$RootPid = 0,
 
     [Parameter(Mandatory = $false)]
-    [string]$ProcessName = "zalo-telegram-desktop",
+    [string]$ProcessName = "zalo-telegram-hub",
 
     [Parameter(Mandatory = $false)]
     [ValidateSet("both", "json", "markdown")]
@@ -272,7 +272,7 @@ function Get-HostNativeAppSnapshot {
     $matchedRoots = New-Object System.Collections.Generic.List[uint32]
     foreach ($rec in $ProcessSnapshot) {
         if ($excludeSet.Contains($rec.pid)) { continue }
-        if ($rec.name -ilike "zalo-telegram-desktop*") { continue }
+        if ($rec.name -ilike "zalo-telegram-hub*") { continue }
 
         foreach ($prefix in $NamePrefixes) {
             if ($rec.name -ilike "$prefix*") {
@@ -421,7 +421,7 @@ function Format-MemoryComparisonMarkdown {
     $lines.Add("")
     $lines.Add("| Subject | Source / State | Processes | Private Bytes (MB) | Working Set (MB) |")
     $lines.Add("|---|---|---:|---:|---:|")
-    $lines.Add(("| **Unified Tauri v2 App** (``zalo-telegram-desktop.exe`` + WebView2) | Live Win32 ``K32GetProcessMemoryInfo`` | {0} | {1:N2} | {2:N2} |" -f $app.processCount, $app.totalPrivateMb, $app.totalWorkingSetMb))
+    $lines.Add(("| **Unified Tauri v2 App** (``zalo-telegram-hub.exe`` + WebView2) | Live Win32 ``K32GetProcessMemoryInfo`` | {0} | {1:N2} | {2:N2} |" -f $app.processCount, $app.totalPrivateMb, $app.totalWorkingSetMb))
     $lines.Add(("| Host ``Zalo*`` check | ``{0}`` @ ``{1}`` | {2} | {3:N2} | {4:N2} |" -f $hz.state, $hz.timestamp, $hz.processCount, $hz.privateMb, $hz.workingSetMb))
     $lines.Add(("| Host ``Telegram*`` check | ``{0}`` @ ``{1}`` | {2} | {3:N2} | {4:N2} |" -f $ht.state, $ht.timestamp, $ht.processCount, $ht.privateMb, $ht.workingSetMb))
     $lines.Add(("| $($ref.zaloPc.app) | Caller-supplied baseline | {0} | {1:N2} | {2:N2} |" -f $ref.zaloPc.processCount, $ref.zaloPc.privateMb, $ref.zaloPc.workingSetMb))

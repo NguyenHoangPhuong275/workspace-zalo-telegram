@@ -89,7 +89,7 @@ export function renderInfoDrawerHtml(conv: Conversation | undefined): string {
           if (isVideoUrl(url)) {
             return `<button class="info-media-tile" data-action="jump-msg" data-msg-id="${escapeHtml(m.id)}" title="Nhảy tới tin nhắn"><video src="${escapeHtml(url)}" muted playsinline></video><span class="info-tile-tag">VID</span></button>`;
           }
-          return `<button class="info-media-tile" data-action="open-lightbox" data-url="${escapeHtml(url)}" title="Xem ảnh"><img src="${escapeHtml(url)}" alt="" loading="lazy" /></button>`;
+          return `<button class="info-media-tile" data-action="open-lightbox" data-url="${escapeHtml(m.fullMediaUrl || url)}" data-conv-id="${escapeHtml(conv.id)}" data-msg-id="${escapeHtml(m.id)}" title="Xem ảnh HD"><img src="${escapeHtml(url)}" alt="" loading="lazy" /></button>`;
         })
         .join("")}</div>`;
     }

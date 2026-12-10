@@ -1,12 +1,12 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
-use zalo_telegram_desktop_lib::config::{
+use zalo_telegram_hub_lib::config::{
     browser_args_for_ui, is_allowed_telegram_url, is_safe_external_url, is_safe_media_key,
     mime_from_media_key, parse_unread_from_title, profile_id_for_account, resolve_base_data_dir,
     shared_webview_data_dir, sidecar_data_dir, SHELL_PROFILE_ID,
 };
-use zalo_telegram_desktop_lib::sidecar::{resolve_default_paths, SidecarManager};
+use zalo_telegram_hub_lib::sidecar::{resolve_default_paths, SidecarManager};
 
 #[test]
 fn capability_grants_ipc_strictly_to_shell_webview() {

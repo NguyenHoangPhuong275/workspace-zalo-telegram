@@ -75,13 +75,21 @@ test("extractZaloMessagePayload normalizes string and attachment payloads", () =
     text: "Hello",
     mediaType: null,
     mediaUrl: null,
+    fullMediaUrl: null,
   });
   const photo = extractZaloMessagePayload({
     msgType: "chat.photo",
-    content: { title: "Ảnh gửi", description: "", href: "https://example.com/a.jpg", thumb: "" },
+    content: {
+      title: "Ảnh gửi",
+      description: "",
+      href: "https://example.com/a.jpg",
+      thumb: "https://example.com/thumb.jpg",
+      params: JSON.stringify({ hd: "https://example.com/a_hd.jpg" }),
+    },
   });
   assert.equal(photo.mediaType, "Ảnh");
-  assert.equal(photo.mediaUrl, "https://example.com/a.jpg");
+  assert.equal(photo.mediaUrl, "https://example.com/a_hd.jpg");
+  assert.equal(photo.fullMediaUrl, "https://example.com/a_hd.jpg");
   assert.equal(zaloIconToEmoji("/-heart"), "❤️");
   assert.equal(emojiToZaloIcon("👍"), "/-strong");
 });
@@ -626,6 +634,23 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     assert.equal(stateFull.quickReplies.length, 1);
     const qrDel = await rpc("quick_replies_delete", { id: qrSaved.quickReplies[0].id });
     assert.equal(qrDel.quickReplies.length, 0);
+
+    // Full HD photo upgrade & rich typing payload
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: { kind: "full_media_ready", peerId: "777000", msgId: "102", fullMediaUrl: "http://ztmedia.localhost/mhd_102.jpg" },
+    });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: { kind: "typing", peerId: "777000", senderId: "777000", senderName: "Telegram", actionType: "uploadPhoto", active: true },
+    });
+    const fullEv = await waitForEvent((e) => e.event === "full_media_ready" && e.payload.msgId === "102", 3000);
+    assert.equal(fullEv.payload.fullMediaUrl, "http://ztmedia.localhost/mhd_102.jpg");
+    const typEv = await waitForEvent((e) => e.event === "typing" && e.payload.actionType === "uploadPhoto", 3000);
+    assert.equal(typEv.payload.senderName, "Telegram");
+    assert.equal(typEv.payload.active, true);
+    const msgsHd = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
+    assert.equal(msgsHd.messages.find((m) => m.id === "102").fullMediaUrl, "http://ztmedia.localhost/mhd_102.jpg");
 
     // Modal QR flow for Telegram promotes pending account only upon login and cleans up on cancel
     const tgQrFlow = await rpc("telegram_start_qr", { label: "TG Modal" });
