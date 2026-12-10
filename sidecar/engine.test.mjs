@@ -7,8 +7,9 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import vm from "node:vm";
-import { ThreadType } from "zca-js";
+import { ThreadType, Reactions } from "zca-js";
 import {
+  RECALLED_TEXT,
   UnifiedStore,
   canonicalEmoji,
   errorMessage,
@@ -1598,4 +1599,888 @@ test("telegram_bridge.js suppresses benign MTProto errors, falls back on REACTIO
   methodResponder = () => ({ error: { message: "TIMEOUT" } });
   await bridge.searchGifs("cat");
   assert.ok(pushed.some((p) => p.kind === "gif_search_results" && p.query === "cat" && p.gifs.length === 0));
+});
+
+test("ZaloAdapter optimistic send reconciles local_* IDs, preserves preview URLs across WS races, splits file+text, and rolls back on failure", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const zalo = new ZaloAdapter(store, (event, payload) => events.push({ event, payload }));
+    const listener = new EventEmitter();
+    listener.start = () => {};
+    listener.stop = () => {};
+
+    const accountId = "zalo_opt1";
+    const peerId = "peer_1";
+    const convId = `${accountId}:${peerId}`;
+    store.upsertAccount({ id: accountId, platform: "zalo", externalUserId: "me_1", status: "online" });
+    store.upsertConversation({ accountId, platform: "zalo", peerId, threadType: "user", title: "Khách" });
+    store.appendMessage({
+      id: "m_orig",
+      accountId,
+      platform: "zalo",
+      peerId,
+      senderId: peerId,
+      senderName: "Khách",
+      isSelf: false,
+      text: "Tin gốc",
+      timestamp: 1700000000000,
+    });
+
+    const sampleImg = path.join(dir, "pic.png");
+    const samplePdf = path.join(dir, "baocao.pdf");
+    fs.writeFileSync(sampleImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    fs.writeFileSync(samplePdf, Buffer.from("%PDF-1.4"));
+
+    let sendImpl = async () => ({ message: { msgId: 9001 }, attachment: [] });
+    let stickerImpl = async () => ({ msgId: 9050 });
+    const mockApi = {
+      listener,
+      sendMessage: (...args) => sendImpl(...args),
+      sendSticker: (...args) => stickerImpl(...args),
+    };
+    zalo.clients.set(accountId, { api: mockApi, ownId: "me_1" });
+    zalo._attachListener(accountId, mockApi, "me_1");
+
+    // 1. Photo send: emits optimistic local_* with previewUrl, reconciles to 9002 without losing previewUrl
+    sendImpl = async () => ({ message: null, attachment: [{ msgId: 9002 }] });
+    events.length = 0;
+    const photoRes = await zalo.sendMessage(accountId, peerId, "user", "", {
+      filePath: sampleImg,
+      filename: "pic.png",
+      previewUrl: "http://ztmedia.localhost/local_pic.png",
+      replyToId: "m_orig",
+    });
+    assert.equal(photoRes.message.id, "9002");
+    assert.equal(photoRes.message.mediaUrl, "http://ztmedia.localhost/local_pic.png");
+    assert.equal(photoRes.message.mediaType, "Ảnh");
+    assert.equal(photoRes.message.replyTo?.id, "m_orig");
+    assert.ok(photoRes.replaceLocalId?.startsWith("local_"));
+    assert.equal(events.filter((e) => e.event === "message_new").length, 1);
+    assert.equal(events.find((e) => e.event === "message_new").payload.message.status, "sending");
+    const confirmEv = events.find((e) => e.event === "message_updated" && e.payload.message.id === "9002");
+    assert.ok(confirmEv);
+    assert.equal(confirmEv.payload.replaceLocalId, photoRes.replaceLocalId);
+    assert.equal(store.getMessages(convId).filter((m) => m.isSelf).length, 1);
+
+    // 2. Race: WS self-echo arrives BEFORE api.sendMessage HTTP resolves -> reconciles local_*, upgrades CDN URL, late HTTP response does NOT clobber CDN URL or regress status
+    events.length = 0;
+    sendImpl = async () => {
+      listener.emit("message", {
+        type: ThreadType.User,
+        threadId: peerId,
+        isSelf: true,
+        data: {
+          uidFrom: "me_1",
+          idTo: peerId,
+          msgId: "9003",
+          cliMsgId: "cli_9003",
+          msgType: "chat.photo",
+          ts: Date.now(),
+          content: {
+            title: "",
+            href: "https://cdn.zalo/9003.jpg",
+            thumb: "https://cdn.zalo/9003_t.jpg",
+            params: JSON.stringify({ hd: "https://cdn.zalo/9003_hd.jpg" }),
+          },
+        },
+      });
+      return { message: null, attachment: [{ msgId: 9003 }] };
+    };
+    const raceRes = await zalo.sendMessage(accountId, peerId, "user", "", {
+      filePath: sampleImg,
+      filename: "pic.png",
+      previewUrl: "http://ztmedia.localhost/local_race.png",
+      replyToId: "m_orig",
+    });
+    assert.equal(raceRes.message.id, "9003");
+    assert.equal(raceRes.message.mediaUrl, "https://cdn.zalo/9003_hd.jpg");
+    assert.equal(raceRes.message.fullMediaUrl, "https://cdn.zalo/9003_hd.jpg");
+    assert.equal(raceRes.message.cliMsgId, "cli_9003");
+    assert.equal(raceRes.message.status, "delivered");
+    assert.equal(raceRes.message.replyTo?.id, "m_orig");
+    assert.equal(store.getMessages(convId).filter((m) => m.id.startsWith("local_")).length, 0);
+    assert.equal(store.getMessages(convId).filter((m) => m.id === "9003").length, 1);
+
+    // 3. Sticker send preserves sticker URL even when WS echo arrives with empty content URL
+    events.length = 0;
+    const stRes = await zalo.sendSticker(accountId, peerId, "user", {
+      id: 77,
+      cateId: 3,
+      type: 1,
+      url: "https://zalo-stickers/77.webp",
+    });
+    assert.equal(stRes.message.id, "9050");
+    assert.equal(stRes.message.mediaUrl, "https://zalo-stickers/77.webp");
+    listener.emit("message", {
+      type: ThreadType.User,
+      threadId: peerId,
+      isSelf: true,
+      data: {
+        uidFrom: "me_1",
+        idTo: peerId,
+        msgId: "9050",
+        cliMsgId: "cli_9050",
+        msgType: "chat.sticker",
+        ts: Date.now(),
+        content: { id: 77, catId: 3, type: 1 },
+      },
+    });
+    assert.equal(store.getMessage(convId, "9050").mediaUrl, "https://zalo-stickers/77.webp");
+    assert.equal(store.getMessage(convId, "9050").status, "delivered");
+
+    // 4. Split file + text response keeps both messages without duplicate local_*
+    sendImpl = async () => ({ message: { msgId: 9010 }, attachment: [{ msgId: 9011 }] });
+    await zalo.sendMessage(accountId, peerId, "user", "Gửi báo cáo", {
+      filePath: samplePdf,
+      filename: "baocao.pdf",
+      previewUrl: null,
+    });
+    assert.equal(store.getMessage(convId, "9010").text, "Gửi báo cáo");
+    assert.equal(store.getMessage(convId, "9011").mediaType, "Tệp");
+    assert.equal(store.getMessage(convId, "9011").text, "baocao.pdf");
+    assert.equal(store.getMessages(convId).filter((m) => m.id.startsWith("local_")).length, 0);
+
+    // 5. Failed send rolls back optimistic local_* message cleanly
+    const countBeforeFail = store.getMessages(convId).length;
+    sendImpl = async () => {
+      throw new Error("Network down");
+    };
+    await assert.rejects(() => zalo.sendMessage(accountId, peerId, "user", "Will fail"), /Network down/);
+    assert.equal(store.getMessages(convId).length, countBeforeFail);
+    assert.equal(store.getMessages(convId).filter((m) => m.id.startsWith("local_")).length, 0);
+
+    await zalo.disconnectAccount(accountId, { purgeCaches: true });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ZaloAdapter handles self-sent mobile sync, authentic recall/undo with quote sync, and reconnect/teardown guards", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const zalo = new ZaloAdapter(store, (event, payload) => events.push({ event, payload }));
+    const listener = new EventEmitter();
+    let oldMsgReqCount = 0;
+    let oldReactReqCount = 0;
+    listener.start = () => {};
+    listener.stop = () => {};
+    listener.canRetry = () => true;
+    listener.requestOldMessages = () => {
+      oldMsgReqCount += 1;
+    };
+    listener.requestOldReactions = () => {
+      oldReactReqCount += 1;
+    };
+
+    const accountId = "zalo_sync1";
+    const peerId = "peer_2";
+    const convId = `${accountId}:${peerId}`;
+    store.upsertAccount({ id: accountId, platform: "zalo", externalUserId: "own_2", status: "online" });
+    store.upsertConversation({
+      accountId,
+      platform: "zalo",
+      peerId,
+      threadType: "user",
+      title: "Minh",
+      unreadCount: 3,
+      lastMessageAt: 1700000100000,
+    });
+
+    const mockApi = {
+      listener,
+      undo: async () => ({ status: 0 }),
+      deleteMessage: async () => ({ status: 0 }),
+    };
+    zalo.clients.set(accountId, { api: mockApi, ownId: "own_2" });
+    zalo._attachListener(accountId, mockApi, "own_2");
+
+    // 1. Live self-sent message from Zalo mobile clears stale unread badge without incrementing self-unread
+    events.length = 0;
+    listener.emit("message", {
+      type: ThreadType.User,
+      threadId: peerId,
+      isSelf: true,
+      data: {
+        uidFrom: "own_2",
+        idTo: peerId,
+        msgId: "z_100",
+        cliMsgId: "zc_100",
+        msgType: "chat.photo",
+        ts: 1700000200,
+        content: {
+          title: "Ảnh nhạy cảm",
+          href: "https://cdn.zalo/secret.jpg",
+          thumb: "https://cdn.zalo/secret_t.jpg",
+        },
+      },
+    });
+    assert.equal(store.getConversation(convId).unreadCount, 0);
+    assert.equal(store.toPublicAccount(store.getAccount(accountId)).unreadTotal, 0);
+    assert.ok(events.some((e) => e.event === "message_new" && e.payload.message.id === "z_100"));
+    assert.ok(events.some((e) => e.event === "account_updated" && e.payload.unreadTotal === 0));
+
+    // Add a reply quoting z_100, reaction on z_100, and pin z_100
+    store.applyActorReaction(convId, "z_100", { emoji: "❤️", isSelf: false, actorId: peerId });
+    store.setPinnedMessages(convId, [{ id: "z_100", senderName: "Bạn", text: "Ảnh nhạy cảm", timestamp: 1700000200000 }]);
+    listener.emit("message", {
+      type: ThreadType.User,
+      threadId: peerId,
+      isSelf: false,
+      data: {
+        uidFrom: peerId,
+        idTo: "own_2",
+        dName: "Minh",
+        msgId: "z_101",
+        cliMsgId: "zc_101",
+        ts: 1700000210,
+        content: "Ok nhận rồi",
+        quote: { globalMsgId: "z_100", fromD: "Bạn", msg: "Ảnh nhạy cảm" },
+      },
+    });
+
+    // 2. Outgoing recall updates z_100 in-place, clears media/reactions/pin, updates quote preview on z_101, and self-echo undo is idempotent
+    events.length = 0;
+    await zalo.undoOrDeleteMessage(accountId, peerId, "user", "z_100", "zc_100", "own_2", true);
+    const recalledMsg = store.getMessage(convId, "z_100");
+    assert.equal(recalledMsg.recalled, true);
+    assert.equal(recalledMsg.text, RECALLED_TEXT);
+    assert.equal(recalledMsg.mediaType, null);
+    assert.equal(recalledMsg.mediaUrl, null);
+    assert.equal(recalledMsg.fullMediaUrl, null);
+    assert.deepEqual(recalledMsg.reactions, []);
+    // Reply z_101 quote text updated to recalled placeholder while preserving quote link & senderName
+    const replyMsg = store.getMessage(convId, "z_101");
+    assert.equal(replyMsg.replyTo.id, "z_100");
+    assert.equal(replyMsg.replyTo.senderName, "Bạn");
+    assert.equal(replyMsg.replyTo.text, RECALLED_TEXT);
+    assert.deepEqual(store.getPinnedMessages(convId), []);
+    assert.ok(events.some((e) => e.event === "message_updated" && e.payload.message.id === "z_100" && e.payload.message.recalled));
+    assert.ok(events.some((e) => e.event === "message_updated" && e.payload.message.id === "z_101"));
+    assert.ok(events.some((e) => e.event === "pinned_messages_updated" && e.payload.pinned.length === 0));
+
+    // Duplicate self-echo undo event emits nothing (idempotent)
+    events.length = 0;
+    listener.emit("undo", {
+      threadId: peerId,
+      isSelf: true,
+      isGroup: false,
+      data: { content: { globalMsgId: "z_100", cliMsgId: "zc_100", deleteMsg: 1 } },
+    });
+    assert.equal(events.length, 0);
+
+    // 3. Incoming peer undo recalls z_101 (latest message) and updates conversation preview
+    events.length = 0;
+    listener.emit("undo", {
+      threadId: peerId,
+      isSelf: false,
+      isGroup: false,
+      data: { content: { globalMsgId: "z_101", cliMsgId: "zc_101", deleteMsg: 1 } },
+    });
+    assert.equal(store.getMessage(convId, "z_101").recalled, true);
+    assert.equal(store.getConversation(convId).lastMessageText, RECALLED_TEXT);
+    assert.ok(events.some((e) => e.event === "conversations_updated"));
+
+    // 4. Subsequent old_messages replay of z_100 MUST NOT un-recall it; chat.undo inside old_messages recalls target
+    listener.emit("message", {
+      type: ThreadType.User,
+      threadId: peerId,
+      isSelf: false,
+      data: { uidFrom: peerId, msgId: "z_102", cliMsgId: "zc_102", ts: 1700000220, content: "Will recall via old_messages" },
+    });
+    listener.emit("old_messages", [
+      {
+        type: ThreadType.User,
+        threadId: peerId,
+        isSelf: true,
+        data: { uidFrom: "own_2", idTo: peerId, msgId: "z_100", ts: 1700000200, content: "Stale un-recalled text" },
+      },
+      {
+        type: ThreadType.User,
+        threadId: peerId,
+        isSelf: false,
+        data: {
+          uidFrom: peerId,
+          msgId: "z_undo_evt",
+          msgType: "chat.undo",
+          ts: 1700000225,
+          content: { globalMsgId: "z_102", cliMsgId: "zc_102", deleteMsg: 1 },
+        },
+      },
+    ]);
+    assert.equal(store.getMessage(convId, "z_100").recalled, true);
+    assert.equal(store.getMessage(convId, "z_100").text, RECALLED_TEXT);
+    assert.equal(store.getMessage(convId, "z_102").recalled, true);
+    assert.equal(store.getMessage(convId, "z_undo_evt"), null);
+
+    // 5. Reconnect catch-up & DuplicateConnection (3000) suppression + listener teardown defuses zombie retry
+    events.length = 0;
+    listener.emit("disconnected", 1006, "");
+    listener.emit("connected");
+    assert.equal(oldMsgReqCount, 2);
+    assert.equal(oldReactReqCount, 2);
+
+    events.length = 0;
+    listener.emit("disconnected", 3000, "dup");
+    assert.equal(events.length, 0); // no transient reconnecting flicker on code 3000
+    listener.emit("closed", 3000, "dup");
+    const closedEv = events.find((e) => e.event === "account_updated");
+    assert.equal(closedEv.payload.status, "offline");
+    assert.match(closedEv.payload.error, /3000/);
+    assert.equal(zalo.reconnectTimers.has(accountId), false);
+
+    // Teardown defuses zca-js internal retry start()
+    await zalo.disconnectAccount(accountId, { purgeCaches: true });
+    assert.equal(listener.canRetry(1006), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ZaloAdapter handles idempotent reactions (no self-echo double-toggle), JSON-string old_reactions, typing debounce, and seen/delivered sync", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const zalo = new ZaloAdapter(store, (event, payload) => events.push({ event, payload }));
+    const listener = new EventEmitter();
+    listener.start = () => {};
+    listener.stop = () => {};
+
+    const accountId = "zalo_react1";
+    const peerId = "grp_react";
+    const convId = `${accountId}:${peerId}`;
+    store.upsertAccount({ id: accountId, platform: "zalo", externalUserId: "me_r", status: "online" });
+    store.upsertConversation({
+      accountId,
+      platform: "zalo",
+      peerId,
+      threadType: "group",
+      title: "Nhóm Dev",
+      unreadCount: 2,
+    });
+    store.appendMessage({
+      id: "rm_1",
+      cliMsgId: "rc_1",
+      accountId,
+      platform: "zalo",
+      peerId,
+      senderId: "me_r",
+      senderName: "Bạn",
+      isSelf: true,
+      text: "Hello team",
+      timestamp: 1700001000000,
+      status: "sent",
+    });
+
+    let reactionShouldFail = false;
+    let typingCalls = 0;
+    const seenPayloads = [];
+    const mockApi = {
+      listener,
+      addReaction: async () => {
+        if (reactionShouldFail) throw new Error("API error");
+        return { msgIds: [1] };
+      },
+      sendTypingEvent: async () => {
+        typingCalls += 1;
+      },
+      sendSeenEvent: async (msgs) => {
+        seenPayloads.push(msgs);
+        return { status: 0 };
+      },
+    };
+    zalo.clients.set(accountId, { api: mockApi, ownId: "me_r" });
+    zalo._attachListener(accountId, mockApi, "me_r");
+
+    // 1. Self adds 😂/🤣 -> optimistic update -> WS self-echo with Reactions.HAHA is idempotent (NO double-toggle vanish!)
+    events.length = 0;
+    await zalo.addReaction(accountId, peerId, "group", "rm_1", "", "🤣", false);
+    assert.deepEqual(store.getMessage(convId, "rm_1").reactions, [{ emoji: "🤣", count: 1, isSelf: true }]);
+    assert.equal(events.filter((e) => e.event === "message_updated").length, 1);
+
+    events.length = 0;
+    listener.emit("reaction", {
+      threadId: peerId,
+      isSelf: true,
+      isGroup: true,
+      data: {
+        uidFrom: "me_r",
+        idTo: peerId,
+        content: { rMsg: [{ gMsgID: "rm_1", cMsgID: "rc_1" }], rIcon: Reactions.HAHA, rType: 0 },
+      },
+    });
+    assert.deepEqual(store.getMessage(convId, "rm_1").reactions, [{ emoji: "🤣", count: 1, isSelf: true }]);
+    assert.equal(events.length, 0);
+
+    // 2. Peer u1 adds 🤣 (count -> 2), u1 changes to ❤️, u2 adds ❤️ via old_reactions JSON string, u1 removes ❤️ (never touches self!)
+    listener.emit("reaction", {
+      threadId: peerId,
+      isSelf: false,
+      isGroup: true,
+      data: {
+        uidFrom: "u1",
+        idTo: peerId,
+        content: { rMsg: [{ gMsgID: "rm_1", cMsgID: "rc_1" }], rIcon: Reactions.HAHA, rType: 0 },
+      },
+    });
+    assert.deepEqual(store.getMessage(convId, "rm_1").reactions, [{ emoji: "🤣", count: 2, isSelf: true }]);
+
+    listener.emit("reaction", {
+      threadId: peerId,
+      isSelf: false,
+      isGroup: true,
+      data: {
+        uidFrom: "u1",
+        idTo: peerId,
+        content: { rMsg: [{ gMsgID: "rm_1", cMsgID: "rc_1" }], rIcon: Reactions.HEART, rType: 5 },
+      },
+    });
+    assert.deepEqual(store.getMessage(convId, "rm_1").reactions, [
+      { emoji: "🤣", count: 1, isSelf: true },
+      { emoji: "❤", count: 1, isSelf: false },
+    ]);
+
+    // old_reactions with stringified content (zca-js cmd 610/611 behavior) + duplicate replay idempotency
+    const oldReactPayload = [
+      {
+        threadId: peerId,
+        isSelf: false,
+        isGroup: true,
+        data: {
+          uidFrom: "u2",
+          idTo: peerId,
+          content: JSON.stringify({ rMsg: [{ gMsgID: "rm_1", cMsgID: "rc_1" }], rIcon: Reactions.HEART, rType: 5 }),
+        },
+      },
+    ];
+    listener.emit("old_reactions", oldReactPayload);
+    listener.emit("old_reactions", oldReactPayload);
+    assert.deepEqual(store.getMessage(convId, "rm_1").reactions, [
+      { emoji: "🤣", count: 1, isSelf: true },
+      { emoji: "❤", count: 2, isSelf: false },
+    ]);
+
+    // Peer u1 removes reaction -> count drops 2 -> 1, self's 🤣 untouched
+    listener.emit("reaction", {
+      threadId: peerId,
+      isSelf: false,
+      isGroup: true,
+      data: {
+        uidFrom: "u1",
+        idTo: peerId,
+        content: { rMsg: [{ gMsgID: "rm_1", cMsgID: "rc_1" }], rIcon: Reactions.NONE, rType: -1 },
+      },
+    });
+    assert.deepEqual(store.getMessage(convId, "rm_1").reactions, [
+      { emoji: "🤣", count: 1, isSelf: true },
+      { emoji: "❤", count: 1, isSelf: false },
+    ]);
+
+    // Failed outgoing addReaction rolls back cleanly
+    reactionShouldFail = true;
+    await assert.rejects(() => zalo.addReaction(accountId, peerId, "group", "rm_1", "rc_1", "👍", false), /API error/);
+    assert.deepEqual(store.getMessage(convId, "rm_1").reactions, [
+      { emoji: "🤣", count: 1, isSelf: true },
+      { emoji: "❤", count: 1, isSelf: false },
+    ]);
+
+    // 3. Typing debounce for repeated same-sender events & outgoing sendTyping throttle
+    events.length = 0;
+    listener.emit("typing", { type: ThreadType.Group, threadId: peerId, data: { gid: peerId, uid: "u1" } });
+    listener.emit("typing", { type: ThreadType.Group, threadId: peerId, data: { gid: peerId, uid: "u1" } });
+    listener.emit("typing", { type: ThreadType.Group, threadId: peerId, data: { gid: peerId, uid: "u2" } });
+    assert.equal(events.filter((e) => e.event === "typing" && e.payload.active).length, 2);
+
+    await zalo.sendTyping(accountId, peerId, "group");
+    await zalo.sendTyping(accountId, peerId, "group");
+    assert.equal(typingCalls, 1);
+
+    // 4. Group seen_messages by ONLY self clears local unread without falsely marking outgoing seen; delivered & peer seen progress status cleanly
+    events.length = 0;
+    listener.emit("seen_messages", [
+      { type: ThreadType.Group, threadId: peerId, isSelf: true, data: { groupId: peerId, msgId: "rm_1", seenUids: ["me_r"] } },
+    ]);
+    assert.equal(store.getConversation(convId).unreadCount, 0);
+    assert.equal(store.getMessage(convId, "rm_1").status, "sent");
+    assert.equal(events.filter((e) => e.event === "messages_read").length, 0);
+
+    listener.emit("delivered_messages", [
+      { type: ThreadType.Group, threadId: peerId, isSelf: false, data: { groupId: peerId, msgId: "rm_1", deliveredUids: ["u1"], seen: 0 } },
+    ]);
+    assert.equal(store.getMessage(convId, "rm_1").status, "delivered");
+    assert.ok(events.some((e) => e.event === "messages_read" && e.payload.status === "delivered"));
+
+    listener.emit("seen_messages", [
+      { type: ThreadType.Group, threadId: peerId, isSelf: false, data: { groupId: peerId, msgId: "rm_1", seenUids: ["u1"] } },
+    ]);
+    assert.equal(store.getMessage(convId, "rm_1").status, "seen");
+    assert.ok(events.some((e) => e.event === "messages_read" && e.payload.status === "seen" && e.payload.updatedIds.includes("rm_1")));
+
+    // 5. Incoming message captured -> markConversationSeen sends sendSeenEvent once
+    listener.emit("message", {
+      type: ThreadType.Group,
+      threadId: peerId,
+      isSelf: false,
+      data: { uidFrom: "u1", idTo: peerId, dName: "An", msgId: "rm_2", cliMsgId: "rc_2", msgType: "webchat", ts: 1700001050, content: "Ping" },
+    });
+    await zalo.markConversationSeen(accountId, peerId, "group");
+    await zalo.markConversationSeen(accountId, peerId, "group");
+    assert.equal(seenPayloads.length, 1);
+    assert.equal(seenPayloads[0][0].msgId, "rm_2");
+
+    await zalo.disconnectAccount(accountId, { purgeCaches: true });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("UnifiedStore supports Telegram readOutboxMaxId receipts, monotonic status, partial edit field preservation, and skips no-op saves", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    store.upsertAccount({ id: "tg_rr", platform: "telegram", mode: "webview", externalUserId: "me_tg", status: "online" });
+    const conv = store.upsertConversation({
+      accountId: "tg_rr",
+      platform: "telegram",
+      peerId: "bot_1",
+      title: "Shop Bot",
+      isBot: true,
+      readOutboxMaxId: 100,
+    });
+    const convId = conv.id;
+
+    // Messages <= readOutboxMaxId auto-mark as "read"; newer stays "sent"; temp stays "sending"
+    store.appendMessage({ id: "95", accountId: "tg_rr", platform: "telegram", peerId: "bot_1", senderId: "me_tg", isSelf: true, text: "Old out", status: "sent", timestamp: 1700002000000 });
+    store.appendMessage({ id: "105", accountId: "tg_rr", platform: "telegram", peerId: "bot_1", senderId: "me_tg", isSelf: true, text: "New out", status: "sent", timestamp: 1700002010000 });
+    store.appendMessage({ id: "106", accountId: "tg_rr", platform: "telegram", peerId: "bot_1", senderId: "bot_1", isSelf: false, text: "Bot reply", status: "delivered", timestamp: 1700002020000 });
+    store.appendMessage({ id: "0.0001", accountId: "tg_rr", platform: "telegram", peerId: "bot_1", senderId: "me_tg", isSelf: true, text: "Sending...", status: "sending", timestamp: 1700002030000 });
+
+    assert.equal(store.getMessage(convId, "95").status, "read");
+    assert.equal(store.getMessage(convId, "105").status, "sent");
+    assert.equal(store.getMessage(convId, "106").status, "delivered");
+    assert.equal(store.getMessage(convId, "0.0001").status, "sending");
+
+    // Advance readOutboxMaxId -> upgrades 105 to "read", ignores incoming 106 & temp 0.0001
+    const readRes = store.markOutgoingReadUpTo(convId, 110);
+    assert.deepEqual(readRes.updatedIds, ["105"]);
+    assert.equal(store.getMessage(convId, "105").status, "read");
+    assert.equal(store.getMessage(convId, "106").status, "delivered");
+    assert.equal(store.getMessage(convId, "0.0001").status, "sending");
+    assert.equal(store.getConversation(convId).readOutboxMaxId, 110);
+    // Repeat call returns null
+    assert.equal(store.markOutgoingReadUpTo(convId, 110), null);
+
+    // Status NEVER regresses from "read" -> "sent" on edit or history merge
+    store.mergeHistoryMessage({
+      id: "105",
+      accountId: "tg_rr",
+      platform: "telegram",
+      peerId: "bot_1",
+      senderId: "me_tg",
+      isSelf: true,
+      text: "New out",
+      status: "sent",
+      timestamp: 1700002010000,
+    });
+    assert.equal(store.getMessage(convId, "105").status, "read");
+
+    // Partial & full message update preserves media, inlineButtons, replyTo, and reactions when incoming fields are null/undefined
+    store.appendMessage({
+      id: "200",
+      accountId: "tg_rr",
+      platform: "telegram",
+      peerId: "bot_1",
+      senderId: "bot_1",
+      senderName: "Shop Bot",
+      isSelf: false,
+      text: "Sản phẩm A",
+      mediaType: "Ảnh",
+      mediaUrl: "http://ztmedia.localhost/prod_a.jpg",
+      fullMediaUrl: "http://ztmedia.localhost/prod_a_hd.jpg",
+      replyTo: { id: "105", senderName: "Bạn", text: "New out" },
+      reactions: [{ emoji: "🔥", count: 2, isSelf: true }],
+      inlineButtons: [[{ type: "callback", text: "Chọn", data: "pick" }]],
+      keyboardButtons: [[{ type: "command", text: "Menu" }]],
+      keyboardPlaceholder: "Nhập lệnh...",
+      oneTime: true,
+      selective: true,
+      timestamp: 1700002040000,
+    });
+    assert.equal(store.getConversation(convId).activeReplyKeyboard.oneTime, true);
+    assert.equal(store.getConversation(convId).activeReplyKeyboard.selective, true);
+
+    // Full caption edit with null media/reactions/replyTo/inlineButtons preserves all valid fields
+    store.appendMessage({
+      id: "200",
+      accountId: "tg_rr",
+      platform: "telegram",
+      peerId: "bot_1",
+      senderId: "bot_1",
+      isSelf: false,
+      isFullEdit: true,
+      edited: true,
+      text: "Sản phẩm A (giảm 20%)",
+      mediaType: null,
+      mediaUrl: null,
+      fullMediaUrl: null,
+      reactions: null,
+      replyToId: "105",
+      inlineButtons: undefined,
+      timestamp: 1700002040000,
+    });
+    const m200 = store.getMessage(convId, "200");
+    assert.equal(m200.isEdited, true);
+    assert.equal(m200.text, "Sản phẩm A (giảm 20%)");
+    assert.equal(m200.mediaType, "Ảnh");
+    assert.equal(m200.mediaUrl, "http://ztmedia.localhost/prod_a.jpg");
+    assert.equal(m200.fullMediaUrl, "http://ztmedia.localhost/prod_a_hd.jpg");
+    assert.deepEqual(m200.reactions, [{ emoji: "🔥", count: 2, isSelf: true }]);
+    assert.equal(m200.replyTo.text, "New out");
+    assert.equal(m200.inlineButtons.length, 1);
+
+    // inlineButtonsUpdated: true explicitly clears inlineButtons even on partial edit
+    store.appendMessage({
+      id: "200",
+      accountId: "tg_rr",
+      platform: "telegram",
+      peerId: "bot_1",
+      senderId: "bot_1",
+      isSelf: false,
+      isFullEdit: false,
+      inlineButtonsUpdated: true,
+      inlineButtons: [],
+      timestamp: 1700002040000,
+    });
+    assert.deepEqual(store.getMessage(convId, "200").inlineButtons, []);
+
+    // No-op persistence guards skip redundant _dirtyVersion bumps
+    store.setBotInfo("tg_rr", "bot_1", { description: "Desc", commands: [{ command: "start", description: "Go" }] });
+    store.setPinnedMessages(convId, [{ id: "200", senderName: "Shop Bot", text: "Sản phẩm A (giảm 20%)", timestamp: 1700002040000 }]);
+    store.setTelegramFolders("tg_rr", [{ id: 1, title: "Work" }]);
+    const dirtyBefore = store._dirtyVersion;
+    store.setBotInfo("tg_rr", "bot_1", { description: "Desc", commands: [{ command: "start", description: "Go" }] });
+    store.setPinnedMessages(convId, [{ id: "200", senderName: "Shop Bot", text: "Sản phẩm A (giảm 20%)", timestamp: 1700002040000 }]);
+    store.setTelegramFolders("tg_rr", [{ id: 1, title: "Work" }]);
+    assert.equal(store.setMessageReactions(convId, "200", [{ emoji: "🔥", count: 2, isSelf: true }]), null);
+    assert.equal(store._dirtyVersion, dirtyBefore);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TelegramSyncController integrates with UnifiedStore for read_outbox -> messages_read and message_updated edits", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const tg = new TelegramSyncController(store, (event, payload) => events.push({ event, payload }));
+    const { account } = tg.addWebviewAccount("TG Contract");
+    const convId = store.makeConvId(account.id, "555");
+
+    tg.handleWebviewSync(account.id, {
+      kind: "sync_snapshot",
+      conversations: [{ peerId: "555", title: "Bot Shop", isBot: true, readOutboxMaxId: 10 }],
+      messages: [
+        { id: "10", peerId: "555", senderId: "me", isSelf: true, text: "/start", status: "sent", timestamp: 1700003000000 },
+        { id: "11", peerId: "555", senderId: "me", isSelf: true, text: "Buy", status: "sent", timestamp: 1700003001000 },
+        {
+          id: "12",
+          peerId: "555",
+          senderId: "555",
+          senderName: "Bot Shop",
+          isSelf: false,
+          text: "Item 1",
+          mediaType: "Ảnh",
+          mediaUrl: "http://ztmedia.localhost/item1.jpg",
+          inlineButtons: [[{ type: "callback", text: "Buy", data: "b1" }]],
+          timestamp: 1700003002000,
+        },
+      ],
+    });
+    assert.equal(store.getMessage(convId, "10").status, "read");
+    assert.equal(store.getMessage(convId, "11").status, "sent");
+
+    events.length = 0;
+    tg.handleWebviewSync(account.id, { kind: "read_outbox", peerId: "555", readOutboxMaxId: 11 });
+    assert.equal(store.getMessage(convId, "11").status, "read");
+    const readEv = events.find((e) => e.event === "messages_read");
+    assert.ok(readEv);
+    assert.deepEqual(readEv.payload.updatedIds, ["11"]);
+    assert.equal(readEv.payload.status, "read");
+
+    events.length = 0;
+    tg.handleWebviewSync(account.id, {
+      kind: "message_updated",
+      isFullEdit: true,
+      callbackDone: true,
+      message: {
+        id: "12",
+        peerId: "555",
+        senderId: "555",
+        isSelf: false,
+        isFullEdit: true,
+        isEdited: true,
+        text: "Item 1 — Sold",
+        inlineButtonsUpdated: true,
+        inlineButtons: [],
+        timestamp: 1700003002000,
+      },
+    });
+    const m12 = store.getMessage(convId, "12");
+    assert.equal(m12.text, "Item 1 — Sold");
+    assert.equal(m12.mediaUrl, "http://ztmedia.localhost/item1.jpg");
+    assert.deepEqual(m12.inlineButtons, []);
+    const updEv = events.find((e) => e.event === "message_updated" && e.payload.message.id === "12");
+    assert.ok(updEv);
+    assert.equal(updEv.payload.callbackDone, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("UnifiedStore migrates legacy v1.0.0 Telegram delivered status to sent without regressing read/Zalo, and clears stale fullMediaUrl on media swaps", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    store.upsertAccount({ id: "tg_leg", platform: "telegram", mode: "webview", externalUserId: "me_t", status: "online" });
+    store.upsertAccount({ id: "zalo_leg", platform: "zalo", externalUserId: "me_z", status: "online" });
+
+    const tgConv = store.upsertConversation({
+      accountId: "tg_leg",
+      platform: "telegram",
+      peerId: "700",
+      title: "Peer TG",
+      readOutboxMaxId: 50,
+    });
+    const zaloConv = store.upsertConversation({
+      accountId: "zalo_leg",
+      platform: "zalo",
+      peerId: "800",
+      title: "Peer Zalo",
+    });
+
+    // Seed legacy v1.0.0 Telegram self messages stored with status: "delivered"
+    store.appendMessage({
+      id: "60",
+      accountId: "tg_leg",
+      platform: "telegram",
+      peerId: "700",
+      senderId: "me_t",
+      isSelf: true,
+      text: "Unread legacy TG msg",
+      status: "delivered",
+      timestamp: 1700004000000,
+    });
+    store.appendMessage({
+      id: "40",
+      accountId: "tg_leg",
+      platform: "telegram",
+      peerId: "700",
+      senderId: "me_t",
+      isSelf: true,
+      text: "Read legacy TG msg",
+      status: "delivered",
+      timestamp: 1700003990000,
+    });
+    assert.equal(store.getMessage(tgConv.id, "60").status, "delivered");
+    assert.equal(store.getMessage(tgConv.id, "40").status, "read");
+
+    // Authoritative Telegram history merge with status: "sent" migrates unread legacy "delivered" -> "sent"
+    store.mergeHistoryMessage({
+      id: "60",
+      accountId: "tg_leg",
+      platform: "telegram",
+      peerId: "700",
+      senderId: "me_t",
+      isSelf: true,
+      text: "Unread legacy TG msg",
+      status: "sent",
+      timestamp: 1700004000000,
+    });
+    assert.equal(store.getMessage(tgConv.id, "60").status, "sent");
+
+    // Already-"read" Telegram message NEVER regresses back to "sent"
+    store.mergeHistoryMessage({
+      id: "40",
+      accountId: "tg_leg",
+      platform: "telegram",
+      peerId: "700",
+      senderId: "me_t",
+      isSelf: true,
+      text: "Read legacy TG msg",
+      status: "sent",
+      timestamp: 1700003990000,
+    });
+    assert.equal(store.getMessage(tgConv.id, "40").status, "read");
+
+    // Zalo outgoing message at "delivered" STILL never regresses back to "sent"
+    store.appendMessage({
+      id: "z_60",
+      accountId: "zalo_leg",
+      platform: "zalo",
+      peerId: "800",
+      senderId: "me_z",
+      isSelf: true,
+      text: "Zalo msg",
+      status: "delivered",
+      timestamp: 1700004000000,
+    });
+    store.appendMessage({
+      id: "z_60",
+      accountId: "zalo_leg",
+      platform: "zalo",
+      peerId: "800",
+      senderId: "me_z",
+      isSelf: true,
+      text: "Zalo msg",
+      status: "sent",
+      timestamp: 1700004000000,
+    });
+    assert.equal(store.getMessage(zaloConv.id, "z_60").status, "delivered");
+
+    // Media swap clears stale fullMediaUrl both via setMessageMediaUrl AND via _normalizeMessage
+    store.appendMessage({
+      id: "70",
+      accountId: "tg_leg",
+      platform: "telegram",
+      peerId: "700",
+      senderId: "700",
+      isSelf: false,
+      text: "Slide A",
+      mediaType: "Ảnh",
+      mediaUrl: "http://ztmedia.localhost/slide_a.jpg",
+      fullMediaUrl: "http://ztmedia.localhost/slide_a_hd.jpg",
+      timestamp: 1700004010000,
+    });
+    // Swapping mediaUrl via setMessageMediaUrl (e.g. bot EditMessageMedia) clears stale fullMediaUrl
+    const swappedList = store.setMessageMediaUrl(tgConv.id, "70", "http://ztmedia.localhost/slide_b.jpg");
+    assert.ok(swappedList);
+    assert.equal(store.getMessage(tgConv.id, "70").mediaUrl, "http://ztmedia.localhost/slide_b.jpg");
+    assert.equal(store.getMessage(tgConv.id, "70").fullMediaUrl, null);
+
+    // Load HD for Slide B, then swap directly via appendMessage -> stale Slide B HD cleared
+    store.setMessageFullMediaUrl(tgConv.id, "70", "http://ztmedia.localhost/slide_b_hd.jpg");
+    assert.equal(store.getMessage(tgConv.id, "70").fullMediaUrl, "http://ztmedia.localhost/slide_b_hd.jpg");
+    store.appendMessage({
+      id: "70",
+      accountId: "tg_leg",
+      platform: "telegram",
+      peerId: "700",
+      senderId: "700",
+      isSelf: false,
+      isFullEdit: true,
+      text: "Slide C",
+      mediaType: "Ảnh",
+      mediaUrl: "http://ztmedia.localhost/slide_c.jpg",
+      timestamp: 1700004010000,
+    });
+    assert.equal(store.getMessage(tgConv.id, "70").mediaUrl, "http://ztmedia.localhost/slide_c.jpg");
+    assert.equal(store.getMessage(tgConv.id, "70").fullMediaUrl, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

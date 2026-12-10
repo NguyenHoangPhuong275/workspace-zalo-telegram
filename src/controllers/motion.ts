@@ -7,8 +7,6 @@ interface ActiveAnimationCleanup {
 const activeAnimations = new WeakMap<HTMLElement, Map<string, ActiveAnimationCleanup>>();
 
 let pendingStageEnter = false;
-let pendingInfoDrawerEnter = false;
-let pendingConvColumnEnter = false;
 let pendingConvListSwitch = false;
 const pendingMsgEnters = new Set<string>();
 
@@ -78,26 +76,6 @@ export function markStageSwitch() {
 export function consumeStageSwitch(): boolean {
   if (!pendingStageEnter) return false;
   pendingStageEnter = false;
-  return true;
-}
-
-export function markInfoDrawerEnter() {
-  pendingInfoDrawerEnter = true;
-}
-
-export function consumeInfoDrawerEnter(): boolean {
-  if (!pendingInfoDrawerEnter) return false;
-  pendingInfoDrawerEnter = false;
-  return true;
-}
-
-export function markConversationColumnEnter() {
-  pendingConvColumnEnter = true;
-}
-
-export function consumeConversationColumnEnter(): boolean {
-  if (!pendingConvColumnEnter) return false;
-  pendingConvColumnEnter = false;
   return true;
 }
 

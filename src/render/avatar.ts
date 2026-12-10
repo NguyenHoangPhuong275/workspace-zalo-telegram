@@ -27,7 +27,7 @@ export function renderAvatarHtml(
   return `
     <div class="avatar${sizeClass}">
       <div class="avatar-inner" style="--avatar-bg:${pal.bg}">
-        <span class="avatar-getInitials">${escapeHtml(getInitials(title))}</span>
+        <span class="avatar-initials">${escapeHtml(getInitials(title))}</span>
         ${imgTag}
       </div>
       ${isOnline ? `<span class="online-ring"></span>` : ""}

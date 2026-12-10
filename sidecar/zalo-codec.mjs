@@ -4,6 +4,7 @@ import { Reactions } from "zca-js";
 const DEFAULT_IMAGE_DIMS = Object.freeze({ width: 800, height: 800 });
 const HEADER_PROBE_BYTES = 65536;
 const MAX_JPEG_SCAN_BYTES = 4 * 1024 * 1024;
+export const ZALO_RECALLED_TEXT = "Tin nhắn đã được thu hồi";
 
 const ZALO_ICON_TO_EMOJI = new Map([
   [Reactions.HEART, "❤️"],
@@ -11,17 +12,36 @@ const ZALO_ICON_TO_EMOJI = new Map([
   [Reactions.HAHA, "😂"],
   [Reactions.BIG_LAUGH, "😂"],
   [Reactions.TEARS_OF_JOY, "😂"],
+  [Reactions.BIG_SMILE, "😁"],
   [Reactions.WOW, "😮"],
   [Reactions.SURPRISE, "😮"],
   [Reactions.CRY, "😢"],
   [Reactions.SAD, "😢"],
   [Reactions.VERY_SAD, "😢"],
+  [Reactions.SAD_FACE, "😢"],
+  [Reactions.SAD2, "😢"],
   [Reactions.ANGRY, "😠"],
   [Reactions.ANGRY_FACE, "😠"],
   [Reactions.SUN, "🔥"],
   [Reactions.KISS, "😘"],
   [Reactions.OK, "👌"],
   [Reactions.LOVE_YOU, "🥰"],
+  [Reactions.LOVE, "😍"],
+  [Reactions.BROKEN_HEART, "💔"],
+  [Reactions.ROSE, "🌹"],
+  [Reactions.DISLIKE, "👎"],
+  [Reactions.WINK, "😉"],
+  [Reactions.COOL, "😎"],
+  [Reactions.SUNGLASSES, "😎"],
+  [Reactions.CONFUSED, "😕"],
+  [Reactions.HANDCLAP, "👏"],
+  [Reactions.PRAY, "🙏"],
+  [Reactions.THANKS, "🙏"],
+  [Reactions.BEER, "🍻"],
+  [Reactions.BIRTHDAY, "🎂"],
+  [Reactions.SHIT, "💩"],
+  [Reactions.BOMB, "💣"],
+  [Reactions.PEACE, "✌️"],
   [Reactions.NONE, ""],
 ]);
 
@@ -34,11 +54,28 @@ const EMOJI_TO_ZALO_ICON = new Map([
   ["😁", Reactions.HAHA],
   ["😮", Reactions.WOW],
   ["😢", Reactions.CRY],
+  ["😭", Reactions.CRY],
   ["😠", Reactions.ANGRY],
+  ["😡", Reactions.ANGRY],
   ["🔥", Reactions.SUN],
   ["😘", Reactions.KISS],
   ["👌", Reactions.OK],
   ["🥰", Reactions.LOVE_YOU],
+  ["😍", Reactions.LOVE],
+  ["💔", Reactions.BROKEN_HEART],
+  ["🌹", Reactions.ROSE],
+  ["👎", Reactions.DISLIKE],
+  ["😉", Reactions.WINK],
+  ["😎", Reactions.COOL],
+  ["😕", Reactions.CONFUSED],
+  ["👏", Reactions.HANDCLAP],
+  ["🙏", Reactions.PRAY],
+  ["🍻", Reactions.BEER],
+  ["🎂", Reactions.BIRTHDAY],
+  ["💩", Reactions.SHIT],
+  ["💣", Reactions.BOMB],
+  ["✌", Reactions.PEACE],
+  ["✌️", Reactions.PEACE],
 ]);
 
 export function zaloIconToEmoji(icon) {
@@ -207,6 +244,7 @@ function parseZaloParams(params) {
 
 function classifyZaloMediaType(msgType) {
   const lower = String(msgType || "").toLowerCase();
+  if (lower.includes("gif")) return "GIF";
   if (lower.includes("photo") || lower.includes("image")) return "Ảnh";
   if (lower.includes("video")) return "Video";
   if (lower.includes("voice")) return "Tin nhắn thoại";
@@ -215,7 +253,23 @@ function classifyZaloMediaType(msgType) {
   return "attachment";
 }
 
+export function isZaloRecallPayload(data) {
+  if (!data || typeof data !== "object") return false;
+  if (String(data.msgType || "").toLowerCase() === "chat.undo") return true;
+  const raw = data.content;
+  return Boolean(raw && typeof raw === "object" && Object.prototype.hasOwnProperty.call(raw, "deleteMsg"));
+}
+
 export function extractZaloMessagePayload(data) {
+  if (isZaloRecallPayload(data)) {
+    return {
+      text: ZALO_RECALLED_TEXT,
+      mediaType: null,
+      mediaUrl: null,
+      fullMediaUrl: null,
+      recalled: true,
+    };
+  }
   const raw = data?.content;
   if (typeof raw === "string") {
     return { text: raw, mediaType: null, mediaUrl: null, fullMediaUrl: null };
@@ -230,10 +284,13 @@ export function extractZaloMessagePayload(data) {
       raw.hdUrl,
       raw.oriUrl,
       raw.normalUrl,
+      raw.stickerWebpUrl,
+      raw.stickerUrl,
       paramsObj?.hd,
       paramsObj?.hdUrl,
       paramsObj?.ori,
-      paramsObj?.oriUrl
+      paramsObj?.oriUrl,
+      paramsObj?.url
     );
     const bestUrl = hdDirect || href || thumb || null;
     const mediaType = classifyZaloMediaType(data?.msgType || raw.type || "");

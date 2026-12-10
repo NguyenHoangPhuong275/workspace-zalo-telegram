@@ -10,7 +10,7 @@ import {
 } from "../state";
 import type { AppTheme, Platform, PublicAccount, RailView } from "../types";
 import { cleanErrorMessage, isBenignError } from "../utils";
-import { markConversationColumnEnter, markConversationListSwitch } from "./motion";
+import { markConversationListSwitch } from "./motion";
 
 const busyAccountActions = new Set<string>();
 
@@ -165,7 +165,6 @@ export async function submitZaloCredentials() {
 
 export function setSidebarCollapsed(collapsed: boolean) {
   if (state.sidebarCollapsed === collapsed) return;
-  if (!collapsed) markConversationColumnEnter();
   state.sidebarCollapsed = collapsed;
   scheduleRender({ header: true });
 }

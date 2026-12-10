@@ -148,10 +148,17 @@ async function dispatchRpcMethod(method, params = {}) {
     }
 
     case "mark_read": {
-      const conv = store.markConversationRead(String(params.convId || ""));
+      const convId = String(params.convId || "");
+      const hadUnread = (store.getConversation(convId)?.unreadCount || 0) > 0;
+      const conv = store.markConversationRead(convId);
       if (conv) {
-        const acc = store.getAccount(conv.accountId);
-        if (acc) emitBridgeEvent("account_updated", store.toPublicAccount(acc));
+        if (hadUnread) {
+          const acc = store.getAccount(conv.accountId);
+          if (acc) emitBridgeEvent("account_updated", store.toPublicAccount(acc));
+        }
+        if (conv.platform === "zalo") {
+          zalo.markConversationSeen(conv.accountId, conv.peerId, conv.threadType).catch(() => {});
+        }
       }
       return { conversation: conv };
     }
@@ -284,9 +291,6 @@ async function dispatchRpcMethod(method, params = {}) {
 
     case "zalo_start_qr":
       return await zalo.startQrLogin({ label: params.label || "" });
-
-    case "zalo_retry_qr":
-      return zalo.retryQrFlow(String(params.flowId || ""));
 
     case "zalo_login_credentials": {
       const account = await zalo.loginWithCredentials({

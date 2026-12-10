@@ -1,10 +1,13 @@
 import { bridgeCall, telegramApi } from "../api";
+import { registerMessageIdRename } from "../render/chat";
 import { patchLibraryMediaUrlInPlace } from "../render/media-drawer";
 import { soundEngine } from "../sound";
 import {
   accountById,
   activeConversation,
   appendMessageLocal,
+  normalizeIncomingMessage,
+  pickMonotonicStatus,
   scheduleRender,
   setAccountsLocal,
   setConversationsLocal,
@@ -29,7 +32,12 @@ import type {
   TypingEventPayload,
 } from "../types";
 import { cleanErrorMessage, isBenignError, isTemporaryMessageId } from "../utils";
-import { clearRemoteSearchGuard, selectConversation } from "./conversations";
+import {
+  clearRemoteSearchGuard,
+  recordHistoryFetched,
+  selectConversation,
+  wasRecentlyHistoryFetched,
+} from "./conversations";
 import {
   applyTypingEvent,
   clearTypingForConversation,
@@ -65,7 +73,9 @@ function activeConvFingerprint(conv: Conversation | undefined): string {
     conv.isArchived ? "1" : "0",
     conv.membersCount || 0,
     (conv.tags || []).join(","),
-    conv.botInfo ? `${conv.botInfo.commands.length}:${conv.botInfo.menuButton?.type || ""}` : "",
+    conv.botInfo
+      ? `${conv.botInfo.commands.map((c) => c.command).join(",")}:${conv.botInfo.menuButton?.type || ""}:${conv.botInfo.menuButton?.url || ""}`
+      : "",
     conv.activeReplyKeyboard
       ? `${conv.activeReplyKeyboard.sourceMsgId}:${conv.activeReplyKeyboard.rows?.length || 0}`
       : "",
@@ -194,7 +204,10 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       const activeConv = activeConversation();
       if (activeConv?.platform === "telegram" && !refreshedOnSyncAccounts.has(activeConv.accountId)) {
         refreshedOnSyncAccounts.add(activeConv.accountId);
-        telegramApi.fetchHistory(activeConv.accountId, activeConv.peerId, 50).catch(() => {});
+        if (!wasRecentlyHistoryFetched(activeConv.id)) {
+          recordHistoryFetched(activeConv.id);
+          telegramApi.fetchHistory(activeConv.accountId, activeConv.peerId, 50).catch(() => {});
+        }
         if (activeConv.isBot && !activeConv.botInfo) {
           telegramApi.fetchBotInfo(activeConv.accountId, activeConv.peerId).catch(() => {});
         }
@@ -202,7 +215,7 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       const nextFp = activeConvFingerprint(activeConv);
       if (nextFp !== lastActiveConvFingerprint) {
         lastActiveConvFingerprint = nextFp;
-        scheduleRender({ chatHeader: true, composer: true });
+        scheduleRender({ chatHeader: true, composer: true, slashPopup: true });
       }
       scheduleThrottledConvListRender();
       break;
@@ -215,20 +228,109 @@ export function handleBridgeEvent(push: BridgePushEvent) {
         hasMoreOlder?: boolean;
       };
       if (!p?.convId || !Array.isArray(p.messages)) break;
-      const hadNone = !(state.messagesByConv[p.convId]?.length);
-      state.messagesByConv[p.convId] = p.messages;
+      const prevList = state.messagesByConv[p.convId] || [];
+      const hadNone = prevList.length === 0;
+      const prevById = new Map<string, ChatMessage>();
+      for (let i = 0; i < prevList.length; i++) prevById.set(String(prevList[i].id), prevList[i]);
+      state.messagesByConv[p.convId] = p.messages.map((m) =>
+        normalizeIncomingMessage(m, prevById.get(String(m.id)))
+      );
       if (p.olderLoaded) {
         state.loadingOlderByConv[p.convId] = false;
         if (p.hasMoreOlder === false) state.hasMoreOlderByConv[p.convId] = false;
       }
       if (state.selectedConvId === p.convId) {
         state.loadingMessages = false;
-        clearPendingInlineButton();
         scheduleRender({
           chatMessages: true,
-          composer: true,
-          scrollToBottom: !p.olderLoaded && hadNone,
+          composer: hadNone,
+          scrollToBottom: !p.olderLoaded && (hadNone || state.stickToBottom),
         });
+      }
+      break;
+    }
+    case "message_updated": {
+      const p = push.payload as {
+        convId?: string;
+        message?: ChatMessage;
+        conversation?: Conversation;
+        replaceLocalId?: string | null;
+        isFullEdit?: boolean;
+        callbackDone?: boolean;
+      };
+      if (!p?.message) break;
+      const convId = p.convId || p.message.convId;
+      if (!convId) break;
+      const msgWithConv: ChatMessage = p.message.convId ? p.message : { ...p.message, convId };
+      if (p.replaceLocalId) {
+        registerMessageIdRename(p.replaceLocalId, msgWithConv.id);
+      }
+      const appRes = appendMessageLocal(msgWithConv, p.replaceLocalId);
+      if (appRes.replacedId) {
+        registerMessageIdRename(appRes.replacedId, msgWithConv.id);
+      }
+      if (p.conversation) {
+        if (state.selectedConvId === p.conversation.id && p.conversation.unreadCount > 0) {
+          p.conversation.unreadCount = 0;
+        }
+        upsertConversationLocal(p.conversation);
+      }
+      if (p.callbackDone) {
+        clearPendingInlineButton();
+      } else {
+        clearPendingInlineButton(msgWithConv.id);
+      }
+      const isActiveConv = state.selectedConvId === convId;
+      const hasKbChange = Boolean(
+        (msgWithConv.keyboardButtons && msgWithConv.keyboardButtons.length > 0) ||
+          msgWithConv.shouldHideKeyboardButtons
+      );
+      if (isActiveConv && msgWithConv.keyboardButtons?.length) {
+        state.replyKeyboardCollapsedByConv[convId] = false;
+      }
+      scheduleRender({
+        header: Boolean(p.conversation),
+        convList: Boolean(p.conversation),
+        chatMessages: isActiveConv,
+        composer: isActiveConv && hasKbChange,
+      });
+      break;
+    }
+    case "messages_read": {
+      const p = push.payload as {
+        convId?: string;
+        readOutboxMaxId?: number;
+        updatedIds?: string[];
+        status?: string;
+      };
+      if (!p?.convId) break;
+      const list = state.messagesByConv[p.convId];
+      if (!Array.isArray(list) || list.length === 0) break;
+      const targetStatus = p.status || "read";
+      const idSet = Array.isArray(p.updatedIds) && p.updatedIds.length > 0
+        ? new Set(p.updatedIds.map(String))
+        : null;
+      const maxId = typeof p.readOutboxMaxId === "number" && p.readOutboxMaxId > 0 ? p.readOutboxMaxId : 0;
+      let changed = false;
+      for (let i = 0; i < list.length; i++) {
+        const m = list[i];
+        if (!m.isSelf) continue;
+        let matches = false;
+        if (idSet && idSet.has(String(m.id))) {
+          matches = true;
+        } else if (maxId > 0 && !isTemporaryMessageId(m.id)) {
+          const n = Number(m.id);
+          if (Number.isInteger(n) && n > 0 && n <= maxId) matches = true;
+        }
+        if (!matches) continue;
+        const nextStatus = pickMonotonicStatus(m.status, targetStatus, true, m.platform);
+        if (nextStatus !== m.status) {
+          m.status = nextStatus;
+          changed = true;
+        }
+      }
+      if (changed && state.selectedConvId === p.convId) {
+        scheduleRender({ chatMessages: true });
       }
       break;
     }
@@ -296,7 +398,12 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       const list = state.messagesByConv[p.convId];
       if (Array.isArray(list)) {
         const target = list.find((m) => m.id === p.msgId);
-        if (target) target.fullMediaUrl = p.fullMediaUrl;
+        if (target && target.fullMediaUrl !== p.fullMediaUrl) {
+          target.fullMediaUrl = p.fullMediaUrl;
+          if (state.selectedConvId === p.convId) {
+            scheduleRender({ chatMessages: true });
+          }
+        }
       }
       onLightboxFullMediaReady(p.convId, p.msgId, p.fullMediaUrl);
       break;
@@ -312,16 +419,18 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       }
       break;
     }
-    case "callback_answer": {
+    case "callback_answer":
+    case "bot_callback_answer": {
       const p = push.payload as {
         convId?: string;
+        messageId?: string;
         message?: string;
         alert?: boolean;
         url?: string;
         error?: string;
+        callbackDone?: boolean;
       };
-      clearPendingInlineButton();
-      scheduleRender({ chatMessages: true });
+      clearPendingInlineButton(p?.callbackDone ? undefined : p?.messageId || undefined);
       if (p?.error) {
         if (!isBenignError(p.error)) {
           soundEngine.play("alert");
@@ -333,7 +442,7 @@ export function handleBridgeEvent(push: BridgePushEvent) {
         state.botAlert = { title: conv?.title || "Thông báo từ Bot", message: p.message };
         scheduleRender({ modal: true });
       } else if (p?.message) {
-        showToast(p.message);
+        showToast(p.message, { kind: "bot" });
       }
       if (p?.url) {
         handleTelegramLinkOrUrl(p.url);
@@ -445,8 +554,16 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       const existedBefore = Boolean(
         p.message && (state.messagesByConv[p.message.convId] || []).some((m) => m.id === p.message.id)
       );
+      let replacedExisting = false;
       if (p.message) {
-        appendMessageLocal(p.message, p.replaceLocalId);
+        if (p.replaceLocalId) {
+          registerMessageIdRename(p.replaceLocalId, p.message.id);
+        }
+        const appRes = appendMessageLocal(p.message, p.replaceLocalId);
+        if (appRes.replacedId) {
+          registerMessageIdRename(appRes.replacedId, p.message.id);
+          replacedExisting = true;
+        }
         if (!p.message.isSelf && state.typingByConv[p.message.convId]) {
           clearTypingForConversation(p.message.convId);
         }
@@ -474,12 +591,16 @@ export function handleBridgeEvent(push: BridgePushEvent) {
         p.message &&
           !p.message.isSelf &&
           !existedBefore &&
+          !replacedExisting &&
           !p.message.isEdited &&
           !isTemporaryMessageId(p.message.id) &&
           Date.now() - p.message.timestamp < 90_000
       );
-      if (isActiveConv && p.message && !existedBefore && !p.message.isEdited) {
+      if (isActiveConv && p.message && !existedBefore && !replacedExisting && !p.message.isEdited) {
         markMessageEnter(p.message.id);
+      }
+      if (isActiveConv && p.message && !p.message.isSelf && state.pendingInlineBtnKey) {
+        clearPendingInlineButton();
       }
       if (isFreshIncoming) {
         if (isActiveConv && document.hasFocus()) {
@@ -501,7 +622,7 @@ export function handleBridgeEvent(push: BridgePushEvent) {
         convList: true,
         chatMessages: isActiveConv,
         composer: isActiveConv && hasKbChange,
-        scrollToBottom: isActiveConv && Boolean(p.message?.isSelf),
+        scrollToBottom: isActiveConv && Boolean(p.message?.isSelf) && !replacedExisting,
       });
       break;
     }

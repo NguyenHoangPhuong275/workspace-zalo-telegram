@@ -1,8 +1,9 @@
 import { ICONS } from "../icons";
 import {
+  reconcileChatMessages,
   renderChatHeaderHtml,
   renderComposerHtml,
-  renderMessagesHtml,
+  renderSlashPopupHtml,
   renderTypingDockHtml,
   syncComposerControls,
 } from "../render/chat";
@@ -30,16 +31,18 @@ import { escapeHtml } from "../utils";
 import { loadOlderHistory } from "./conversations";
 import {
   getPrependAnchorHeight,
+  noteUserScrollUpIntent,
+  pinMessagesToBottomNow,
   renderRegionPreservingFocus,
   scrollMessagesToBottom,
   setPrependAnchorHeight,
+  syncObservedScrollTop,
+  syncScrollFabInPlace,
 } from "./dom";
 import { syncLightboxImageDimensions } from "./lightbox";
 import { stageAttachment } from "./messages";
 import {
-  consumeConversationColumnEnter,
   consumeConversationListSwitch,
-  consumeInfoDrawerEnter,
   consumeMessageEnters,
   consumeStageSwitch,
   pulseChangedSpaceBadges,
@@ -131,10 +134,14 @@ export function mountAppShell() {
           <div class="chat-stage">
             <div class="messages-scroll" id="messages-scroll"></div>
             <div class="typing-dock" id="region-typing-dock"></div>
-            <button id="scroll-bottom-fab" class="scroll-bottom-fab" title="Xuống tin mới nhất" data-action="scroll-bottom">${ICONS.arrowDown}</button>
+            <button id="scroll-bottom-fab" class="scroll-bottom-fab" title="Xuống tin mới nhất" data-action="scroll-bottom">
+              <span class="scroll-fab-badge is-empty" id="scroll-fab-badge"></span>
+              ${ICONS.arrowDown}
+            </button>
           </div>
           <footer class="composer-wrap" id="region-composer-wrap" style="display:none;">
             <div id="region-media-drawer"></div>
+            <div id="region-slash-popup"></div>
             <div id="region-composer" style="display:flex;flex-direction:column;gap:6px;"></div>
           </footer>
           <div class="chat-drop-overlay" id="chat-drop-overlay">
@@ -184,6 +191,51 @@ export function mountAppShell() {
 
   const scroller = document.getElementById("messages-scroll");
   let msgScrollRaf: number | null = null;
+  let stickRaf: number | null = null;
+  const scheduleStickBottom = () => {
+    if (!scroller || !state.stickToBottom || getPrependAnchorHeight() !== null) return;
+    if (stickRaf !== null) return;
+    stickRaf = requestAnimationFrame(() => {
+      stickRaf = null;
+      if (state.stickToBottom && getPrependAnchorHeight() === null) {
+        pinMessagesToBottomNow(scroller);
+      }
+    });
+  };
+
+  scroller?.addEventListener(
+    "wheel",
+    (ev) => {
+      if (ev.deltaY < 0) noteUserScrollUpIntent();
+    },
+    { passive: true }
+  );
+
+  // Re-stick to bottom when async images/videos load or container shrinks (pinned banner, composer, drawer)
+  scroller?.addEventListener(
+    "load",
+    (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && (target.tagName === "IMG" || target.tagName === "VIDEO")) {
+        scheduleStickBottom();
+      }
+    },
+    true
+  );
+  scroller?.addEventListener(
+    "loadedmetadata",
+    () => {
+      scheduleStickBottom();
+    },
+    true
+  );
+  if (scroller && typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      scheduleStickBottom();
+    });
+    ro.observe(scroller);
+  }
+
   scroller?.addEventListener(
     "scroll",
     () => {
@@ -194,12 +246,7 @@ export function mountAppShell() {
       if (msgScrollRaf !== null) return;
       msgScrollRaf = requestAnimationFrame(() => {
         msgScrollRaf = null;
-        const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-        const shouldShow = dist > 220;
-        if (shouldShow !== state.showScrollFab) {
-          state.showScrollFab = shouldShow;
-          document.getElementById("scroll-bottom-fab")?.classList.toggle("visible", shouldShow);
-        }
+        syncObservedScrollTop(scroller);
         if (scroller.scrollTop < 48 && state.selectedConvId) {
           loadOlderHistory();
         }
@@ -248,7 +295,6 @@ export function flushRender(flags: RenderFlags) {
     if (syncSpaceRailInPlace(railEl)) {
       pulseChangedSpaceBadges(railEl);
     }
-    consumeConversationColumnEnter();
     document.getElementById("hub-body")?.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
   }
 
@@ -294,37 +340,79 @@ export function flushRender(flags: RenderFlags) {
     const msgEl = document.getElementById("messages-scroll");
     if (msgEl) {
       const prevScrollTop = msgEl.scrollTop;
-      const wasNearBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight < 100;
-      const changed = setRegionHtml("chatMessages", msgEl, renderMessagesHtml(activeConv));
+      const distBefore = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight;
+      const wasNearBottom = distBefore < 110;
       const stageSwitched = consumeStageSwitch();
       const enterMsgIds = consumeMessageEnters();
+      const prependHeight = getPrependAnchorHeight();
+      const shouldStick =
+        prependHeight === null && (Boolean(flags.scrollToBottom) || state.stickToBottom || wasNearBottom);
 
-      if (changed) {
-        const prependHeight = getPrependAnchorHeight();
+      // Anchor first visible row before in-place patches so edits above viewport never jump scroll
+      let anchorRowId = "";
+      let anchorBeforeTop = 0;
+      if (!shouldStick && !stageSwitched && prependHeight === null) {
+        const containerTop = msgEl.getBoundingClientRect().top;
+        const rows = msgEl.querySelectorAll<HTMLElement>(".msg-group-row[data-msg-id]");
+        for (let i = 0; i < rows.length; i++) {
+          const rect = rows[i].getBoundingClientRect();
+          if (rect.bottom > containerTop) {
+            anchorRowId = rows[i].id;
+            anchorBeforeTop = rect.top;
+            break;
+          }
+        }
+      }
+
+      const res = reconcileChatMessages(msgEl, activeConv, {
+        forceFull: stageSwitched || prependHeight !== null,
+        onAnimate: triggerTransientClass,
+        enterMsgIds,
+      });
+
+      if (res.mode === "full") {
         if (prependHeight !== null) {
           const delta = msgEl.scrollHeight - prependHeight;
           msgEl.scrollTop = Math.max(0, prevScrollTop + delta);
+          state.stickToBottom = false;
           setPrependAnchorHeight(null);
-        } else if (flags.scrollToBottom || wasNearBottom) {
-          msgEl.scrollTop = msgEl.scrollHeight;
-          state.showScrollFab = false;
-          document.getElementById("scroll-bottom-fab")?.classList.remove("visible");
+        } else if (shouldStick) {
+          pinMessagesToBottomNow(msgEl);
         } else {
           msgEl.scrollTop = prevScrollTop;
         }
-
         if (stageSwitched) {
           triggerTransientClass(msgEl, "chat-stage-enter", 260);
-        } else if (enterMsgIds.length > 0) {
-          for (let i = 0; i < enterMsgIds.length; i++) {
-            const row = document.getElementById(`msg-row-${enterMsgIds[i]}`);
-            if (row) triggerTransientClass(row, "msg-enter", 300);
+        }
+      } else if (res.mode === "append") {
+        if (shouldStick || res.appendedSelf) {
+          pinMessagesToBottomNow(msgEl);
+        } else {
+          msgEl.scrollTop = prevScrollTop;
+          if (res.appendedIncomingCount > 0) {
+            state.scrollFabUnreadCount += res.appendedIncomingCount;
+            state.showScrollFab = true;
+            syncScrollFabInPlace(true);
           }
         }
-      } else if (flags.scrollToBottom) {
-        msgEl.scrollTop = msgEl.scrollHeight;
-        state.showScrollFab = false;
-        document.getElementById("scroll-bottom-fab")?.classList.remove("visible");
+      } else if (res.mode === "patch") {
+        if (shouldStick) {
+          pinMessagesToBottomNow(msgEl);
+        } else if (anchorRowId) {
+          const anchorAfter = document.getElementById(anchorRowId);
+          if (anchorAfter) {
+            const deltaY = anchorAfter.getBoundingClientRect().top - anchorBeforeTop;
+            if (Math.abs(deltaY) > 0.5) {
+              msgEl.scrollTop = Math.max(0, prevScrollTop + deltaY);
+            }
+          } else {
+            msgEl.scrollTop = prevScrollTop;
+          }
+        } else {
+          msgEl.scrollTop = prevScrollTop;
+        }
+      } else if (flags.scrollToBottom || state.stickToBottom) {
+        pinMessagesToBottomNow(msgEl);
       }
     }
   } else if (flags.scrollToBottom) {
@@ -333,6 +421,17 @@ export function flushRender(flags: RenderFlags) {
 
   const wrapEl = document.getElementById("region-composer-wrap");
   if (wrapEl) wrapEl.style.display = activeConv ? "flex" : "none";
+
+  if (flags.slashPopup || flags.composer) {
+    const slashEl = document.getElementById("region-slash-popup");
+    if (slashEl) {
+      if (activeConv) {
+        setRegionHtml("slashPopup", slashEl, renderSlashPopupHtml(activeConv));
+      } else {
+        clearRegionHtml("slashPopup", slashEl);
+      }
+    }
+  }
 
   if (flags.composer) {
     const compEl = document.getElementById("region-composer");
@@ -388,7 +487,6 @@ export function flushRender(flags: RenderFlags) {
     const infoInner = document.getElementById("region-info-drawer-inner");
     const bodyEl = document.getElementById("hub-body");
     const show = Boolean(state.infoDrawerOpen && activeConv);
-    consumeInfoDrawerEnter();
     if (infoDrawerCloseTimer !== null) {
       window.clearTimeout(infoDrawerCloseTimer);
       infoDrawerCloseTimer = null;
@@ -420,10 +518,15 @@ export function flushRender(flags: RenderFlags) {
   }
 
   if (flags.toast) {
+    const isBotToast = state.toastKind === "bot";
+    const tone = isBotToast ? "bot" : state.toast ? inferToastTone(state.toast) : "info";
+    const leadHtml = isBotToast
+      ? `<span class="toast-bot-badge" aria-hidden="true">${ICONS.telegramMark}</span>`
+      : `<span class="toast-dot" aria-hidden="true"></span>`;
     const toastHtml = state.toast
       ? `
-        <div class="toast tone-${inferToastTone(state.toast)}${state.toastLeaving ? " toast-leaving" : ""}" role="status" aria-live="polite">
-          <span class="toast-dot" aria-hidden="true"></span>
+        <div class="toast tone-${tone}${state.toastLeaving ? " toast-leaving" : ""}" role="status" aria-live="polite">
+          ${leadHtml}
           <span class="toast-text">${escapeHtml(state.toast)}</span>
           <button class="toast-close" title="Đóng" aria-label="Đóng thông báo" data-action="dismiss-toast">${ICONS.close}</button>
         </div>

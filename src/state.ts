@@ -24,6 +24,7 @@ import type {
   TelegramGifItem,
   TelegramLibraryState,
   TelegramSearchResult,
+  ToastKind,
   TypingEntry,
   ZaloStickerItem,
 } from "./types";
@@ -66,6 +67,7 @@ export const ALL_REGIONS: RenderFlags = {
   chatHeader: true,
   chatMessages: true,
   composer: true,
+  slashPopup: true,
   mediaDrawer: true,
   infoDrawer: true,
   contextMenu: true,
@@ -136,13 +138,18 @@ export interface AppState {
   expandedReactionMsgId: string | null;
   pendingInlineBtnKey: string | null;
   botMenuOpen: boolean;
+  slashMenuIndex: number;
+  slashMenuDismissedDraft: string | null;
   replyKeyboardCollapsedByConv: Record<string, boolean>;
   botAlert: { title: string; message: string } | null;
   lightbox: LightboxState;
   showScrollFab: boolean;
+  scrollFabUnreadCount: number;
+  stickToBottom: boolean;
   editingTags: boolean;
   tagDraft: string;
   toast: string | null;
+  toastKind: ToastKind;
   toastLeaving: boolean;
   modal: AddModalState;
 }
@@ -223,6 +230,8 @@ export const state: AppState = {
   expandedReactionMsgId: null,
   pendingInlineBtnKey: null,
   botMenuOpen: false,
+  slashMenuIndex: 0,
+  slashMenuDismissedDraft: null,
   replyKeyboardCollapsedByConv: {},
   botAlert: null,
   lightbox: {
@@ -238,9 +247,12 @@ export const state: AppState = {
     naturalHeight: 0,
   },
   showScrollFab: false,
+  scrollFabUnreadCount: 0,
+  stickToBottom: true,
   editingTags: false,
   tagDraft: "",
   toast: null,
+  toastKind: "default",
   toastLeaving: false,
   modal: {
     open: false,
@@ -380,15 +392,17 @@ export function resumeToastTimer() {
   }, 1600);
 }
 
-export function showToast(msg: string) {
+export function showToast(msg: string, opts?: { kind?: ToastKind; durationMs?: number }) {
   clearToastTimers();
   state.toast = msg;
+  state.toastKind = opts?.kind || "default";
   state.toastLeaving = false;
   scheduleRender({ toast: true });
+  const dur = opts?.durationMs ?? (state.toastKind === "bot" ? 3600 : 3200);
   toastTimer = window.setTimeout(() => {
     toastTimer = null;
     dismissToast();
-  }, 3200);
+  }, dur);
 }
 
 export function accountById(id: string): PublicAccount | undefined {
@@ -646,44 +660,154 @@ export function upsertConversationLocal(conv: Conversation) {
   indexedConvsLen = list.length;
 }
 
-export function appendMessageLocal(msg: ChatMessage, replaceLocalId?: string | null) {
-  const list = state.messagesByConv[msg.convId] || [];
-  const msgIdStr = String(msg.id);
+export interface AppendMessageResult {
+  replacedId: string | null;
+  isNew: boolean;
+  insertedAtEnd: boolean;
+}
+
+function statusRank(status: string | undefined): number {
+  switch (status) {
+    case "sending":
+      return 1;
+    case "sent":
+      return 2;
+    case "delivered":
+      return 3;
+    case "read":
+    case "seen":
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+export function pickMonotonicStatus(
+  prevStatus: string | undefined,
+  nextStatus: string | undefined,
+  isSelf: boolean,
+  platform?: string
+): string {
+  if (!isSelf) return nextStatus || prevStatus || "delivered";
+  if (!prevStatus) return nextStatus || "sent";
+  if (!nextStatus) return prevStatus;
+  if (platform === "telegram" && prevStatus === "delivered" && nextStatus === "sent") {
+    return "sent";
+  }
+  return statusRank(nextStatus) >= statusRank(prevStatus) ? nextStatus : prevStatus;
+}
+
+export function normalizeIncomingMessage(raw: ChatMessage, prev?: ChatMessage): ChatMessage {
+  const inlineButtons =
+    raw.inlineButtons !== undefined
+      ? raw.inlineButtons
+      : raw.inlineKeyboard !== undefined
+        ? raw.inlineKeyboard
+        : prev?.inlineButtons;
+  const isEdited = Boolean(raw.isEdited || raw.edited || prev?.isEdited);
+  const recalled = Boolean(raw.recalled || raw.status === "recalled" || prev?.recalled);
+  if (recalled) {
+    return {
+      ...(prev || ({} as ChatMessage)),
+      ...raw,
+      id: String(raw.id),
+      recalled: true,
+      text: raw.text || "Tin nhắn đã được thu hồi",
+      mediaType: null,
+      mediaUrl: null,
+      fullMediaUrl: null,
+      inlineButtons: [],
+      reactions: [],
+    };
+  }
+  const isSelf = raw.isSelf !== undefined ? Boolean(raw.isSelf) : Boolean(prev?.isSelf);
+  const platform = raw.platform || prev?.platform;
+  const nextMediaType = raw.mediaType != null ? raw.mediaType : (prev?.mediaType ?? null);
+  const nextMediaUrl = raw.mediaUrl != null ? raw.mediaUrl : (prev?.mediaUrl ?? null);
+  const mediaUrlSwapped = Boolean(prev?.mediaUrl && raw.mediaUrl && raw.mediaUrl !== prev.mediaUrl);
+  const nextFullMediaUrl =
+    raw.fullMediaUrl != null
+      ? raw.fullMediaUrl
+      : mediaUrlSwapped
+        ? null
+        : (prev?.fullMediaUrl ?? null);
+
+  return {
+    ...(prev || ({} as ChatMessage)),
+    ...raw,
+    id: String(raw.id),
+    isSelf,
+    isEdited,
+    status: pickMonotonicStatus(prev?.status, raw.status, isSelf, platform),
+    mediaType: nextMediaType,
+    mediaUrl: nextMediaUrl,
+    fullMediaUrl: nextFullMediaUrl,
+    replyTo: raw.replyTo != null ? raw.replyTo : (prev?.replyTo ?? null),
+    replyToId: raw.replyToId != null ? raw.replyToId : (prev?.replyToId ?? null),
+    reactions: raw.reactions != null ? raw.reactions : prev?.reactions,
+    inlineButtons,
+  };
+}
+
+export function appendMessageLocal(
+  rawMsg: ChatMessage,
+  replaceLocalId?: string | null
+): AppendMessageResult {
+  const list = state.messagesByConv[rawMsg.convId] || [];
+  const msgIdStr = String(rawMsg.id);
+  let replacedId: string | null = null;
+  let replacedPrev: ChatMessage | undefined;
 
   if (replaceLocalId && String(replaceLocalId) !== msgIdStr) {
     const replaceStr = String(replaceLocalId);
     const rIdx = list.findIndex((m) => String(m.id) === replaceStr);
-    if (rIdx !== -1) list.splice(rIdx, 1);
+    if (rIdx !== -1) {
+      replacedId = replaceStr;
+      replacedPrev = list[rIdx];
+      list.splice(rIdx, 1);
+    }
   }
 
-  if (msg.isSelf && !isTemporaryMessageId(msg.id)) {
-    const msgTextTrim = String(msg.text || "").trim();
+  if (rawMsg.isSelf && !isTemporaryMessageId(rawMsg.id)) {
+    const msgTextTrim = String(rawMsg.text || "").trim();
     const dupIdx = list.findIndex(
       (m) =>
         m.isSelf &&
         String(m.id) !== msgIdStr &&
-        ((msg.cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(msg.cliMsgId)) ||
+        ((rawMsg.cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(rawMsg.cliMsgId)) ||
           (isTemporaryMessageId(m.id) &&
             String(m.text || "").trim() === msgTextTrim &&
-            Math.abs((m.timestamp || 0) - (msg.timestamp || 0)) < 25000))
+            Math.abs((m.timestamp || 0) - (rawMsg.timestamp || 0)) < 25000))
     );
-    if (dupIdx !== -1) list.splice(dupIdx, 1);
+    if (dupIdx !== -1) {
+      if (!replacedId) replacedId = String(list[dupIdx].id);
+      if (!replacedPrev) replacedPrev = list[dupIdx];
+      list.splice(dupIdx, 1);
+    }
   }
 
   const idx = list.findIndex((m) => String(m.id) === msgIdStr);
+  const msg = normalizeIncomingMessage(rawMsg, idx !== -1 ? list[idx] : replacedPrev);
+
+  let isNew = false;
+  let insertedAtEnd = false;
   if (idx === -1) {
+    isNew = !replacedId;
     const len = list.length;
     if (len === 0 || msg.timestamp >= list[len - 1].timestamp) {
       list.push(msg);
+      insertedAtEnd = true;
     } else {
       let insertAt = len;
       while (insertAt > 0 && list[insertAt - 1].timestamp > msg.timestamp) {
         insertAt--;
       }
       list.splice(insertAt, 0, msg);
+      insertedAtEnd = insertAt === list.length - 1;
     }
   } else {
     list[idx] = msg;
   }
   state.messagesByConv[msg.convId] = list;
+  return { replacedId, isNew, insertedAtEnd };
 }

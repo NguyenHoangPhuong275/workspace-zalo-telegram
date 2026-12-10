@@ -1,5 +1,9 @@
 import { telegramApi } from "../api";
-import { syncComposerControls } from "../render/chat";
+import {
+  getSlashAutocompleteMatches,
+  syncComposerControls,
+  syncSlashSelectionInPlace,
+} from "../render/chat";
 import { soundEngine } from "../sound";
 import { activeConversation, dismissToast, scheduleRender, state } from "../state";
 import {
@@ -37,6 +41,7 @@ import {
   handleMessageAction,
   notifyComposerTyping,
   sendCurrentMessage,
+  sendQuickText,
   stageAttachment,
 } from "./messages";
 
@@ -79,7 +84,19 @@ function dismissPopoversOnOutsideClick(rawTarget: HTMLElement | null) {
     !rawTarget?.closest('[data-action="toggle-bot-menu"]')
   ) {
     state.botMenuOpen = false;
-    scheduleRender({ composer: true });
+    scheduleRender({ composer: true, slashPopup: true });
+  }
+
+  if (
+    document.getElementById("bot-slash-popup") &&
+    !rawTarget?.closest("#bot-slash-popup") &&
+    !rawTarget?.closest("#composer-input")
+  ) {
+    const conv = activeConversation();
+    if (conv) {
+      state.slashMenuDismissedDraft = state.draftByConv[conv.id] || "";
+      scheduleRender({ slashPopup: true });
+    }
   }
 
   if (
@@ -186,8 +203,16 @@ async function handleEscapeKey(): Promise<boolean> {
   }
   if (state.botMenuOpen) {
     state.botMenuOpen = false;
-    scheduleRender({ composer: true });
+    scheduleRender({ composer: true, slashPopup: true });
     return true;
+  }
+  {
+    const conv = activeConversation();
+    if (conv && getSlashAutocompleteMatches(conv).length > 0) {
+      state.slashMenuDismissedDraft = state.draftByConv[conv.id] || "";
+      scheduleRender({ slashPopup: true });
+      return true;
+    }
   }
   if (state.mediaDrawerOpen) {
     state.mediaDrawerOpen = false;
@@ -273,8 +298,19 @@ function handleInputEvent(el: HTMLInputElement | HTMLTextAreaElement) {
     case "composer-input":
       if (state.selectedConvId) {
         state.draftByConv[state.selectedConvId] = el.value;
+        if (el.value !== state.slashMenuDismissedDraft) {
+          state.slashMenuDismissedDraft = null;
+        }
+        state.slashMenuIndex = 0;
         syncComposerControls(el as HTMLTextAreaElement);
         notifyComposerTyping(el.value);
+        const conv = activeConversation();
+        if (
+          (conv?.platform === "telegram" && (conv.botInfo?.commands?.length || 0) > 0) ||
+          Boolean(document.getElementById("bot-slash-popup"))
+        ) {
+          scheduleRender({ slashPopup: true });
+        }
       }
       break;
     case "tag-input":
@@ -509,9 +545,63 @@ export function bindEvents() {
     if (ev.isComposing || ev.keyCode === 229) return;
 
     const el = ev.target as HTMLElement | null;
-    if (el?.id === "composer-input" && ev.key === "Enter" && !ev.shiftKey) {
-      ev.preventDefault();
-      await sendCurrentMessage();
+    if (el?.id === "composer-input") {
+      const conv = activeConversation();
+      const slashMatches = conv ? getSlashAutocompleteMatches(conv) : [];
+      if (slashMatches.length > 0) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          state.slashMenuIndex = (state.slashMenuIndex + 1) % slashMatches.length;
+          syncSlashSelectionInPlace(state.slashMenuIndex);
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          state.slashMenuIndex =
+            (state.slashMenuIndex - 1 + slashMatches.length) % slashMatches.length;
+          syncSlashSelectionInPlace(state.slashMenuIndex);
+          return;
+        }
+        if (ev.key === "Tab") {
+          ev.preventDefault();
+          const chosen = slashMatches[Math.min(state.slashMenuIndex, slashMatches.length - 1)];
+          if (chosen && conv) {
+            const cmdText = `/${chosen.command.replace(/^\/+/, "")} `;
+            state.draftByConv[conv.id] = cmdText;
+            state.slashMenuIndex = 0;
+            state.slashMenuDismissedDraft = null;
+            const ta = el as HTMLTextAreaElement;
+            ta.value = cmdText;
+            try {
+              ta.setSelectionRange(cmdText.length, cmdText.length);
+            } catch {}
+            syncComposerControls(ta);
+            scheduleRender({ slashPopup: true });
+          }
+          return;
+        }
+        if (ev.key === "Enter" && !ev.shiftKey) {
+          ev.preventDefault();
+          const chosen = slashMatches[Math.min(state.slashMenuIndex, slashMatches.length - 1)];
+          if (chosen && conv) {
+            const cmdText = `/${chosen.command.replace(/^\/+/, "")}`;
+            state.draftByConv[conv.id] = "";
+            state.slashMenuIndex = 0;
+            state.slashMenuDismissedDraft = null;
+            const ta = el as HTMLTextAreaElement;
+            ta.value = "";
+            syncComposerControls(ta);
+            scheduleRender({ slashPopup: true });
+            soundEngine.play("send");
+            await sendQuickText(cmdText);
+          }
+          return;
+        }
+      }
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        await sendCurrentMessage();
+      }
     } else if (el?.id === "new-chat-query-input" && ev.key === "Enter") {
       ev.preventDefault();
       await handleSubmitNewChat();

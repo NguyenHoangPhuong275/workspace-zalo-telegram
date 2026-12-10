@@ -284,7 +284,8 @@ export function renderMediaDrawerHtml(): string {
 
   const tgAccId = activeTelegramAccountId();
   const lib = getLibraryForAccount(tgAccId);
-  const tab = state.mediaDrawerTab;
+  const isTelegram = conv.platform === "telegram";
+  const tab = !isTelegram && state.mediaDrawerTab === "gif" ? "emoji" : state.mediaDrawerTab;
 
   const { subBar, bodyContent } =
     tab === "emoji"
@@ -301,10 +302,14 @@ export function renderMediaDrawerHtml(): string {
         <div class="media-mode-tabs">
           <button class="media-mode-tab ${tab === "emoji" ? "active" : ""}" data-action="switch-drawer-tab" data-tab="emoji">${ICONS.smile}<span>Emoji</span></button>
           <button class="media-mode-tab ${tab === "sticker" ? "active" : ""}" data-action="switch-drawer-tab" data-tab="sticker">${ICONS.sticker}<span>Sticker</span></button>
-          <button class="media-mode-tab ${tab === "gif" ? "active" : ""}" data-action="switch-drawer-tab" data-tab="gif">${ICONS.gif}<span>GIF</span></button>
+          ${
+            isTelegram
+              ? `<button class="media-mode-tab ${tab === "gif" ? "active" : ""}" data-action="switch-drawer-tab" data-tab="gif">${ICONS.gif}<span>GIF</span></button>`
+              : ""
+          }
         </div>
         ${
-          tgAccId && tab !== "emoji"
+          isTelegram && tgAccId && tab !== "emoji"
             ? `<button class="icon-btn" title="Đồng bộ lại thư viện Telegram" data-action="reload-library">${ICONS.refresh}</button>`
             : ""
         }

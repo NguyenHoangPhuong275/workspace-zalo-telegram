@@ -86,7 +86,7 @@ export function renderSpaceRailHtml(): string {
 
     <div class="space-rail-bottom">
       <div class="space-divider"></div>
-      <button class="space-util-btn" data-action="open-new-chat" title="Bắt đầu cuộc trò chuyện mới (SĐT Zalo / @username Telegram)" aria-label="Cuộc trò chuyện mới">
+      <button class="space-util-btn rail-compose-btn" data-action="open-new-chat" title="Bắt đầu cuộc trò chuyện mới (SĐT Zalo / @username Telegram)" aria-label="Cuộc trò chuyện mới">
         ${ICONS.compose}
       </button>
       <button

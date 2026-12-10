@@ -1,6 +1,10 @@
 import { bridgeCall, openExternalUrl, stageUploadFile, telegramApi } from "../api";
 import { canonicalReactionEmoji } from "../emoji";
-import { getActiveReplyKeyboard, syncComposerControls } from "../render/chat";
+import {
+  getActiveReplyKeyboard,
+  registerMessageIdRename,
+  syncComposerControls,
+} from "../render/chat";
 import { soundEngine } from "../sound";
 import {
   activeConversation,
@@ -14,7 +18,12 @@ import {
 } from "../state";
 import type { ChatMessage, Conversation, QuickReplyItem } from "../types";
 import { cleanErrorMessage, isBenignError, isTemporaryMessageId, parseTelegramDeepLink } from "../utils";
-import { focusComposerWithValue, focusElementNoScroll, jumpToMessage } from "./dom";
+import {
+  focusComposerWithValue,
+  focusElementNoScroll,
+  jumpToMessage,
+  toggleReplyKeyboardInPlace,
+} from "./dom";
 import { cancelMediaSearchTimers, ensureLibraryRequested } from "./media";
 import { markMessageEnter, triggerTransientClass } from "./motion";
 
@@ -26,12 +35,42 @@ let pendingQuickReplyOp = false;
 const pendingReactions = new Set<string>();
 const pendingMsgOps = new Set<string>();
 
-export function clearPendingInlineButton() {
+function clearInlineBtnDomShimmer() {
+  const loadingBtns = document.querySelectorAll<HTMLElement>(".tg-inline-btn.is-loading");
+  for (let i = 0; i < loadingBtns.length; i++) {
+    loadingBtns[i].classList.remove("is-loading");
+  }
+}
+
+function setPendingInlineButtonInPlace(
+  key: string,
+  msgId: string,
+  rowIdx: number,
+  colIdx: number,
+  btnEl?: HTMLElement | null
+) {
+  clearInlineBtnDomShimmer();
+  state.pendingInlineBtnKey = key;
+  const targetBtn =
+    btnEl?.closest<HTMLElement>(".tg-inline-btn") ||
+    document.querySelector<HTMLElement>(
+      `#msg-row-${CSS.escape(msgId)} .tg-inline-btn[data-row="${rowIdx}"][data-col="${colIdx}"]`
+    );
+  if (targetBtn) {
+    targetBtn.classList.add("is-loading");
+  }
+}
+
+export function clearPendingInlineButton(onlyMsgId?: string) {
+  if (onlyMsgId && state.pendingInlineBtnKey && !state.pendingInlineBtnKey.startsWith(`${onlyMsgId}:`)) {
+    return;
+  }
   if (inlineBtnTimer !== null) {
     window.clearTimeout(inlineBtnTimer);
     inlineBtnTimer = null;
   }
   state.pendingInlineBtnKey = null;
+  clearInlineBtnDomShimmer();
 }
 
 export function resetTypingThrottle() {
@@ -77,8 +116,10 @@ export async function sendQuickText(text: string) {
         replaceLocalId?: string;
       }>("send_message", { convId: conv.id, text: trimmed });
       if (res.message) {
-        appendMessageLocal(res.message, res.replaceLocalId);
-        markMessageEnter(res.message.id);
+        if (res.replaceLocalId) registerMessageIdRename(res.replaceLocalId, res.message.id);
+        const appRes = appendMessageLocal(res.message, res.replaceLocalId);
+        if (appRes.replacedId) registerMessageIdRename(appRes.replacedId, res.message.id);
+        if (appRes.isNew) markMessageEnter(res.message.id);
       }
       if (res.conversation) upsertConversationLocal(res.conversation);
       scheduleRender({ convList: true, chatMessages: true, scrollToBottom: true });
@@ -113,67 +154,87 @@ export function handleTelegramLinkOrUrl(url: string) {
   });
 }
 
-export async function handleClickInlineButton(msgId: string, rowIdx: number, colIdx: number) {
+export async function handleClickInlineButton(
+  msgId: string,
+  rowIdx: number,
+  colIdx: number,
+  btnEl?: HTMLElement | null
+) {
   const conv = activeConversation();
   if (!conv || conv.platform !== "telegram") return;
   const msgs = state.messagesByConv[conv.id] || [];
   const msg = msgs.find((m) => m.id === msgId);
-  const btn = msg?.inlineButtons?.[rowIdx]?.[colIdx];
+  const inlineRows = msg?.inlineButtons || msg?.inlineKeyboard;
+  const btn = inlineRows?.[rowIdx]?.[colIdx];
   if (!btn || btn.type === "disabled") return;
 
   if (btn.type === "url" || btn.type === "urlAuth") {
+    soundEngine.play("click");
     if (btn.url) handleTelegramLinkOrUrl(btn.url);
     return;
   }
 
-  if (btn.type === "copy") {
+  if (btn.type === "copy" || btn.type === "copyText") {
+    soundEngine.play("click");
     const val = btn.copyText || btn.text;
     navigator.clipboard?.writeText(val).then(
-      () => showToast(`Đã sao chép: ${val.slice(0, 60)}`),
+      () => showToast(`Đã sao chép: ${val.slice(0, 60)}`, { kind: "bot" }),
       () => showToast("Không thể sao chép.")
     );
     return;
   }
 
-  if (btn.type === "switchBotInline") {
+  if (btn.type === "switchBotInline" || btn.type === "switchInline" || btn.type === "switchInlineCurrent") {
+    soundEngine.play("click");
     const handle = conv.username ? `@${conv.username} ` : "";
     const prefill = `${handle}${btn.query || ""}`;
     state.draftByConv[conv.id] = prefill;
-    scheduleRender({ composer: true });
+    state.slashMenuDismissedDraft = null;
+    scheduleRender({ composer: true, slashPopup: true });
     focusComposerWithValue(prefill);
+    return;
+  }
+
+  if (btn.type === "userProfile") {
+    soundEngine.play("click");
+    if (btn.url) {
+      handleTelegramLinkOrUrl(btn.url);
+    } else if (btn.userId) {
+      showToast(`ID người dùng Telegram: ${btn.userId}`, { kind: "bot" });
+    }
     return;
   }
 
   if (
     btn.type === "callback" ||
     btn.type === "game" ||
+    btn.type === "buy" ||
     btn.type === "webView" ||
-    btn.type === "simpleWebView"
+    btn.type === "simpleWebView" ||
+    btn.type === "webApp"
   ) {
     const key = `${msgId}:${rowIdx}:${colIdx}`;
     if (state.pendingInlineBtnKey === key) return;
     soundEngine.play("click");
-    state.pendingInlineBtnKey = key;
-    scheduleRender({ chatMessages: true });
+    setPendingInlineButtonInPlace(key, msgId, rowIdx, colIdx, btnEl);
     if (inlineBtnTimer !== null) window.clearTimeout(inlineBtnTimer);
     inlineBtnTimer = window.setTimeout(() => {
       inlineBtnTimer = null;
       if (state.pendingInlineBtnKey === key) {
-        state.pendingInlineBtnKey = null;
-        scheduleRender({ chatMessages: true });
+        clearPendingInlineButton();
       }
     }, 6000);
     try {
+      const isWebView = btn.type === "webView" || btn.type === "simpleWebView" || btn.type === "webApp";
       await telegramApi.clickInlineButton({
         accountId: conv.accountId,
         peerId: conv.peerId,
         messageId: msgId,
-        buttonType: btn.type,
-        dataOrUrl: btn.type === "webView" || btn.type === "simpleWebView" ? btn.url || "" : btn.data || "",
+        buttonType: btn.type === "webApp" ? "webView" : btn.type,
+        dataOrUrl: isWebView ? btn.url || "" : btn.data || "",
       });
     } catch (err) {
       clearPendingInlineButton();
-      scheduleRender({ chatMessages: true });
       if (!isBenignError(err)) {
         showToast(`Thao tác nút thất bại: ${cleanErrorMessage(err)}`);
       }
@@ -189,11 +250,13 @@ export async function handleClickReplyKeyboard(rowIdx: number, colIdx: number) {
   const btn = kb?.rows?.[rowIdx]?.[colIdx];
   if (!btn) return;
   soundEngine.play("click");
-  if (kb.singleUse) {
+  if (kb.singleUse || kb.oneTime) {
     state.replyKeyboardCollapsedByConv[conv.id] = true;
-    scheduleRender({ composer: true });
+    if (!toggleReplyKeyboardInPlace(true)) {
+      scheduleRender({ composer: true });
+    }
   }
-  if (btn.type === "simpleWebView" && btn.url && conv.platform === "telegram") {
+  if ((btn.type === "simpleWebView" || btn.type === "webApp") && btn.url && conv.platform === "telegram") {
     try {
       await telegramApi.clickInlineButton({
         accountId: conv.accountId,
@@ -283,18 +346,26 @@ export async function sendCurrentMessage() {
   const hadDrawer = state.mediaDrawerOpen;
   state.sendingMessage = true;
   state.mediaDrawerOpen = false;
+  state.slashMenuIndex = 0;
+  state.slashMenuDismissedDraft = null;
   if (hadDrawer) cancelMediaSearchTimers();
   state.draftByConv[convId] = "";
   state.replyByConv[convId] = null;
   state.attachmentByConv[convId] = null;
+
+  const sendBtn = document.getElementById("btn-send-msg");
+  if (sendBtn) triggerTransientClass(sendBtn, "send-pulse", 220);
 
   const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
   if (ta) {
     ta.value = "";
     syncComposerControls(ta);
   }
-  if (hadChrome) scheduleRender({ composer: true });
-  if (hadDrawer) scheduleRender({ mediaDrawer: true });
+  scheduleRender({
+    composer: hadChrome,
+    slashPopup: true,
+    mediaDrawer: hadDrawer,
+  });
 
   let sentOk = false;
   try {
@@ -325,8 +396,10 @@ export async function sendCurrentMessage() {
       });
       sentOk = true;
       if (res.message) {
-        appendMessageLocal(res.message, res.replaceLocalId);
-        markMessageEnter(res.message.id);
+        if (res.replaceLocalId) registerMessageIdRename(res.replaceLocalId, res.message.id);
+        const appRes = appendMessageLocal(res.message, res.replaceLocalId);
+        if (appRes.replacedId) registerMessageIdRename(appRes.replacedId, res.message.id);
+        if (appRes.isNew) markMessageEnter(res.message.id);
       }
       if (res.conversation) upsertConversationLocal(res.conversation);
       soundEngine.play(attachment ? "media" : "send");
@@ -581,7 +654,7 @@ export async function handleMessageAction(
       const msgId = target.dataset.msgId || "";
       const rowIdx = Number(target.dataset.row || 0);
       const colIdx = Number(target.dataset.col || 0);
-      if (msgId) await handleClickInlineButton(msgId, rowIdx, colIdx);
+      if (msgId) await handleClickInlineButton(msgId, rowIdx, colIdx, target);
       return true;
     }
     case "click-reply-kb": {
@@ -592,9 +665,11 @@ export async function handleMessageAction(
     }
     case "toggle-reply-kb": {
       if (!state.selectedConvId) return true;
-      const curr = Boolean(state.replyKeyboardCollapsedByConv[state.selectedConvId]);
-      state.replyKeyboardCollapsedByConv[state.selectedConvId] = !curr;
-      scheduleRender({ composer: true });
+      const nextCollapsed = !Boolean(state.replyKeyboardCollapsedByConv[state.selectedConvId]);
+      state.replyKeyboardCollapsedByConv[state.selectedConvId] = nextCollapsed;
+      if (!toggleReplyKeyboardInPlace(nextCollapsed)) {
+        scheduleRender({ composer: true });
+      }
       return true;
     }
     case "toggle-bot-menu": {
@@ -613,14 +688,35 @@ export async function handleMessageAction(
       if (opening && conv?.platform === "telegram" && !conv.botInfo) {
         telegramApi.fetchBotInfo(conv.accountId, conv.peerId).catch(() => {});
       }
-      scheduleRender({ composer: true, mediaDrawer: opening && hadDrawer });
+      scheduleRender({ composer: true, slashPopup: true, mediaDrawer: opening && hadDrawer });
+      return true;
+    }
+    case "select-slash-cmd": {
+      ev.preventDefault();
+      const cmd = target.dataset.cmd || "";
+      const convId = state.selectedConvId;
+      state.slashMenuIndex = 0;
+      state.slashMenuDismissedDraft = null;
+      if (convId) {
+        state.draftByConv[convId] = "";
+        const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+        if (ta) {
+          ta.value = "";
+          syncComposerControls(ta);
+        }
+      }
+      scheduleRender({ slashPopup: true });
+      if (cmd) {
+        soundEngine.play("send");
+        await sendQuickText(cmd);
+      }
       return true;
     }
     case "run-bot-command": {
       ev.preventDefault();
       const cmd = target.dataset.cmd || "";
       state.botMenuOpen = false;
-      scheduleRender({ composer: true });
+      scheduleRender({ composer: true, slashPopup: true });
       if (cmd) await sendQuickText(cmd);
       return true;
     }

@@ -8,6 +8,7 @@ export type ConvSubFilter = "all" | "unread" | "user" | "group";
 export type MediaDrawerTab = "emoji" | "sticker" | "gif";
 export type InfoDrawerTab = "members" | "media" | "files" | "links" | "pinned";
 export type AppTheme = "obsidian" | "midnight" | "daylight";
+export type ToastKind = "default" | "bot";
 
 export interface RenderFlags {
   header?: boolean;
@@ -16,6 +17,7 @@ export interface RenderFlags {
   chatHeader?: boolean;
   chatMessages?: boolean;
   composer?: boolean;
+  slashPopup?: boolean;
   mediaDrawer?: boolean;
   infoDrawer?: boolean;
   contextMenu?: boolean;
@@ -50,11 +52,13 @@ export interface InlineButtonItem {
   text: string;
   type: string;
   style?: "primary" | "destructive" | "success" | string;
+  color?: string;
   data?: string;
   url?: string;
   copyText?: string;
   query?: string;
   isSamePeer?: boolean;
+  buttonId?: string;
   userId?: string;
 }
 
@@ -62,6 +66,7 @@ export interface KeyboardButtonItem {
   text: string;
   type: string;
   style?: "primary" | "destructive" | "success" | string;
+  color?: string;
   url?: string;
 }
 
@@ -258,6 +263,8 @@ export interface ActiveReplyKeyboard {
   rows: KeyboardButtonItem[][];
   placeholder: string;
   singleUse: boolean;
+  oneTime?: boolean;
+  selective?: boolean;
   sourceMsgId: string;
 }
 
@@ -313,15 +320,19 @@ export interface ChatMessage {
   senderAvatar?: string;
   isSelf: boolean;
   isEdited?: boolean;
+  edited?: boolean;
+  recalled?: boolean;
   text: string;
   entities?: MessageEntity[];
   mediaType: string | null;
   mediaUrl: string | null;
   fullMediaUrl?: string | null;
   inlineButtons?: InlineButtonItem[][];
+  inlineKeyboard?: InlineButtonItem[][];
   keyboardButtons?: KeyboardButtonItem[][];
   keyboardPlaceholder?: string;
   isKeyboardSingleUse?: boolean;
+  isKeyboardSelective?: boolean;
   shouldHideKeyboardButtons?: boolean;
   timestamp: number;
   replyToId: string | null;

@@ -133,6 +133,16 @@ async fn eval_in_telegram_webview(
     eval_in_telegram_webview_opts(app, host, account_id, js, require_webview, true).await
 }
 
+fn is_telegram_webview_committed(wv: &tauri::Webview) -> bool {
+    wv.url()
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.eq_ignore_ascii_case("web.telegram.org"))
+        })
+        .unwrap_or(false)
+}
+
 async fn eval_in_telegram_webview_opts(
     app: AppHandle,
     host: Arc<WebviewHostState>,
@@ -141,19 +151,57 @@ async fn eval_in_telegram_webview_opts(
     require_webview: bool,
     spawn_if_missing: bool,
 ) -> Result<(), String> {
-    run_on_main_async(app, move |app| {
+    let acc_first = account_id.clone();
+    let js_first = js.clone();
+    let dispatched = run_on_main_async(app.clone(), move |app| {
         if spawn_if_missing {
-            ensure_telegram_webview(app, &host, &account_id)?;
-        } else if !is_valid_webview_account_id(&account_id) {
-            return Ok(());
+            ensure_telegram_webview(app, &host, &acc_first)?;
+        } else if !is_valid_webview_account_id(&acc_first) {
+            return Ok(true);
         }
-        match app.get_webview(&account_id) {
-            Some(wv) => wv.eval(&js).map_err(|e| e.to_string()),
+        match app.get_webview(&acc_first) {
+            Some(wv) if !require_webview || is_telegram_webview_committed(&wv) => {
+                wv.eval(&js_first).map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            Some(_) => Ok(false),
             None if require_webview => Err("Phiên Telegram chưa khởi tạo.".into()),
-            None => Ok(()),
+            None => Ok(true),
         }
     })
-    .await
+    .await?;
+
+    if dispatched {
+        return Ok(());
+    }
+
+    // Cold-start race guard: wait briefly for a freshly spawned hidden WebView to
+    // commit https://web.telegram.org so initialization_script exposes __ZT_TG_BRIDGE__.
+    for attempt in 0..25 {
+        tauri::async_runtime::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(60));
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let acc_retry = account_id.clone();
+        let js_retry = js.clone();
+        let force_eval = attempt == 24;
+        let done = run_on_main_async(app.clone(), move |app| match app.get_webview(&acc_retry) {
+            Some(wv) if force_eval || is_telegram_webview_committed(&wv) => {
+                wv.eval(&js_retry).map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+            None => Err("Phiên Telegram đã đóng.".into()),
+        })
+        .await?;
+        if done {
+            return Ok(());
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]

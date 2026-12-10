@@ -2,6 +2,7 @@ import { ICONS } from "../icons";
 import { state } from "../state";
 import type { ChatMessage, Conversation } from "../types";
 import { escapeHtml } from "../utils";
+import { isRecalledMessage } from "./chat";
 
 const MENU_ESTIMATED_WIDTH = 236;
 const MENU_ESTIMATED_HEIGHT = 310;
@@ -50,8 +51,18 @@ function renderMessageMenuItems(conv: Conversation, msg: ChatMessage): string {
   const replySnippet = escapeHtml((msg.text || (msg.mediaType ? `[${msg.mediaType}]` : "")).slice(0, 120));
 
   const isPinned = (state.pinnedByConv[conv.id] || []).some((p) => p.id === msg.id);
-  const canEdit = conv.platform === "telegram" && msg.isSelf && Boolean(msg.text) && !msg.id.includes(".");
+  const recalled = isRecalledMessage(msg);
+  const canEdit = !recalled && conv.platform === "telegram" && msg.isSelf && Boolean(msg.text) && !msg.id.includes(".");
   const canDelete = !msg.id.includes(".") && !msg.id.startsWith("local_");
+
+  if (recalled) {
+    if (!canDelete) return "";
+    return `
+      <button class="ctx-item danger" data-action="delete-msg" data-msg-id="${msgId}" data-cli-msg-id="${cliMsgId}" data-sender-id="${senderId}" data-for-all="0">
+        ${ICONS.trash}<span>Xóa phía tôi</span>
+      </button>
+    `;
+  }
 
   const deleteSection = canDelete
     ? `
@@ -98,6 +109,7 @@ export function renderContextMenuHtml(): string {
     const msg = (state.messagesByConv[conv.id] || []).find((m) => m.id === cm.msgId);
     if (!msg) return "";
     itemsHtml = renderMessageMenuItems(conv, msg);
+    if (!itemsHtml) return "";
   }
 
   return `<div class="ctx-menu" id="ctx-menu" style="--ctx-x:${left}px;--ctx-y:${top}px;--ctx-origin:${origin};">${itemsHtml}</div>`;

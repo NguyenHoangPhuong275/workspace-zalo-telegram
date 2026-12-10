@@ -8,11 +8,85 @@ import {
   syncRegionHtmlCache,
 } from "../state";
 import type { TypingEventPayload } from "../types";
-import { escapeHtml, formatMembers } from "../utils";
+import { escapeHtml, formatBadge, formatMembers } from "../utils";
 import { triggerTransientClass } from "./motion";
 
 let pendingPrependAnchorHeight: number | null = null;
+let lastObservedScrollTop = 0;
+let smoothScrollBottomUntil = 0;
+let lastUserWheelUpAt = 0;
 const typingTimers = new Map<string, number>();
+
+export function pinMessagesToBottomNow(scroller?: HTMLElement | null) {
+  const el = scroller || document.getElementById("messages-scroll");
+  if (!el) return;
+  el.scrollTop = el.scrollHeight;
+  lastObservedScrollTop = el.scrollTop;
+  state.stickToBottom = true;
+  state.showScrollFab = false;
+  state.scrollFabUnreadCount = 0;
+  syncScrollFabInPlace(false);
+}
+
+export function resetScrollStickiness(stick = true) {
+  state.stickToBottom = stick;
+  smoothScrollBottomUntil = 0;
+  lastUserWheelUpAt = 0;
+  const el = document.getElementById("messages-scroll");
+  lastObservedScrollTop = el ? el.scrollTop : 0;
+}
+
+export function noteUserScrollUpIntent() {
+  smoothScrollBottomUntil = 0;
+  lastUserWheelUpAt = Date.now();
+  const el = document.getElementById("messages-scroll");
+  if (!el) return;
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  if (dist > 40) {
+    state.stickToBottom = false;
+  }
+}
+
+export function syncObservedScrollTop(scroller: HTMLElement) {
+  const now = Date.now();
+  const top = scroller.scrollTop;
+  const dist = scroller.scrollHeight - top - scroller.clientHeight;
+  const movedUp = top < lastObservedScrollTop - 4;
+  lastObservedScrollTop = top;
+
+  if (now < smoothScrollBottomUntil) {
+    if (dist <= 24) {
+      smoothScrollBottomUntil = 0;
+      state.stickToBottom = true;
+      state.showScrollFab = false;
+      state.scrollFabUnreadCount = 0;
+      syncScrollFabInPlace(false);
+    }
+    return;
+  }
+
+  if (dist <= 96) {
+    state.stickToBottom = true;
+    if (state.scrollFabUnreadCount > 0 || state.showScrollFab) {
+      state.scrollFabUnreadCount = 0;
+      state.showScrollFab = false;
+      syncScrollFabInPlace(false);
+    }
+    return;
+  }
+
+  if ((movedUp || now - lastUserWheelUpAt < 350) && dist > 110) {
+    state.stickToBottom = false;
+  }
+
+  if (!state.stickToBottom) {
+    const shouldShow = dist > 220;
+    if (shouldShow !== state.showScrollFab) {
+      state.showScrollFab = shouldShow;
+      syncScrollFabInPlace(false);
+    }
+  }
+}
 
 export function getPrependAnchorHeight(): number | null {
   return pendingPrependAnchorHeight;
@@ -22,17 +96,54 @@ export function setPrependAnchorHeight(height: number | null) {
   pendingPrependAnchorHeight = height;
 }
 
+export function syncScrollFabInPlace(pulseBadge = false) {
+  const fab = document.getElementById("scroll-bottom-fab");
+  if (!fab) return;
+  const visible = state.showScrollFab || state.scrollFabUnreadCount > 0;
+  fab.classList.toggle("visible", visible);
+  fab.classList.toggle("has-unread", state.scrollFabUnreadCount > 0);
+  const badge = document.getElementById("scroll-fab-badge");
+  if (badge) {
+    const count = state.scrollFabUnreadCount;
+    const nextText = count > 0 ? formatBadge(count) : "";
+    const changed = badge.textContent !== nextText;
+    if (changed) badge.textContent = nextText;
+    badge.classList.toggle("is-empty", count <= 0);
+    if (pulseBadge && count > 0 && changed) {
+      triggerTransientClass(badge, "badge-pulse", 360);
+    }
+  }
+}
+
+export function toggleReplyKeyboardInPlace(collapsed: boolean): boolean {
+  const shell = document.getElementById("reply-kb-shell");
+  if (!shell) return false;
+  const open = !collapsed;
+  shell.classList.toggle("is-open", open);
+  const btn = document.getElementById("btn-toggle-reply-kb");
+  if (btn) {
+    btn.classList.toggle("active", open);
+    btn.title = open ? "Ẩn bàn phím bot" : "Hiện bàn phím bot";
+  }
+  return true;
+}
+
 export function scrollMessagesToBottom(smooth = false) {
+  state.stickToBottom = true;
+  state.showScrollFab = false;
+  state.scrollFabUnreadCount = 0;
+  syncScrollFabInPlace(false);
   requestAnimationFrame(() => {
     const scroller = document.getElementById("messages-scroll");
     if (!scroller) return;
     if (smooth) {
+      smoothScrollBottomUntil = Date.now() + 550;
       scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
     } else {
+      smoothScrollBottomUntil = 0;
       scroller.scrollTop = scroller.scrollHeight;
+      lastObservedScrollTop = scroller.scrollTop;
     }
-    state.showScrollFab = false;
-    document.getElementById("scroll-bottom-fab")?.classList.remove("visible");
   });
 }
 
@@ -45,6 +156,8 @@ export function jumpToMessage(msgId: string, silent = false): boolean {
     }
     return false;
   }
+  smoothScrollBottomUntil = 0;
+  state.stickToBottom = false;
   row.scrollIntoView({ behavior: "smooth", block: "center" });
   triggerTransientClass(row, "msg-highlight", 1250);
   return true;

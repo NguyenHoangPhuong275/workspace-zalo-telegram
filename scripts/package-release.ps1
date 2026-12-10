@@ -6,6 +6,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path "$PSScriptRoot\..").Path
+$AppVersion = (Get-Content (Join-Path $Root "package.json") -Raw | ConvertFrom-Json).version
 $TauriDir = Join-Path $Root "src-tauri"
 $ResourceRuntimeDir = Join-Path $TauriDir "resources\runtime"
 $ReleaseDir = Join-Path $Root "release"
@@ -42,7 +43,7 @@ function Clear-PeRichHeader {
     return $true
 }
 
-Write-Host "=== ZTChat Protected Packaging Pipeline ===" -ForegroundColor Cyan
+Write-Host "=== ZTChat v$AppVersion Protected Packaging Pipeline ===" -ForegroundColor Cyan
 Write-Host "Workspace : $Root"
 Write-Host "Node      : $NodeExe ($([math]::Round((Get-Item $NodeExe).Length / 1MB, 2)) MB)"
 
@@ -99,7 +100,7 @@ try {
     if (-not $SkipNsis -and (Test-Path $NsisDir)) {
         $setupSrc = Get-ChildItem $NsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($setupSrc) {
-            $FinalSetupExe = Join-Path $ReleaseDir "ZTChat-1.0.0-x64-Setup.exe"
+            $FinalSetupExe = Join-Path $ReleaseDir "ZTChat-$AppVersion-x64-Setup.exe"
             Copy-Item -Path $setupSrc.FullName -Destination $FinalSetupExe -Force
         }
     }

@@ -27,19 +27,31 @@ import {
   jumpToMessage,
   patchActiveConversationSelection,
   pruneExpiredTyping,
+  resetScrollStickiness,
   scrollMessagesToBottom,
   setPrependAnchorHeight,
+  syncScrollFabInPlace,
   syncSearchBarChrome,
 } from "./dom";
 import { cancelMediaSearchTimers } from "./media";
 import { clearPendingInlineButton, resetTypingThrottle } from "./messages";
-import { markConversationColumnEnter, markConversationListSwitch, markInfoDrawerEnter, markStageSwitch } from "./motion";
+import { markConversationListSwitch, markStageSwitch, triggerTransientClass } from "./motion";
 
 let selectConvSeq = 0;
 let chatSearchTimer: number | null = null;
 let remoteSearchGuardTimer: number | null = null;
 let inChatSearchTimer: number | null = null;
 const pendingConvOps = new Set<string>();
+const lastHistoryFetchAt = new Map<string, number>();
+
+export function recordHistoryFetched(convId: string) {
+  if (convId) lastHistoryFetchAt.set(convId, Date.now());
+}
+
+export function wasRecentlyHistoryFetched(convId: string, windowMs = 5000): boolean {
+  const ts = lastHistoryFetchAt.get(convId);
+  return ts !== undefined && Date.now() - ts < windowMs;
+}
 
 export function clearRemoteSearchGuard() {
   if (remoteSearchGuardTimer !== null) {
@@ -124,10 +136,16 @@ export async function selectConversation(convId: string) {
   pruneExpiredTyping(convId);
 
   const hadNone = !(state.messagesByConv[convId]?.length);
+  const initialConv = conversationById(convId);
+  if (initialConv?.platform === "zalo" && state.mediaDrawerTab === "gif") {
+    state.mediaDrawerTab = "emoji";
+  }
   state.selectedConvId = convId;
   state.editingTags = false;
   state.mediaDrawerOpen = false;
   state.botMenuOpen = false;
+  state.slashMenuIndex = 0;
+  state.slashMenuDismissedDraft = null;
   state.quickReplyOpen = false;
   state.quickReplyAdding = false;
   state.contextMenu = null;
@@ -138,10 +156,12 @@ export async function selectConversation(convId: string) {
   state.inChatSearchLoading = false;
   state.expandedReactionMsgId = null;
   state.showScrollFab = false;
+  state.scrollFabUnreadCount = 0;
+  resetScrollStickiness(true);
+  syncScrollFabInPlace(false);
   state.loadingMessages = true;
 
   // Optimistically clear unread badge immediately on click for crisp feedback
-  const initialConv = conversationById(convId);
   const initialUnread = initialConv?.unreadCount || 0;
   if (initialConv && initialUnread > 0) {
     upsertConversationLocal({ ...initialConv, unreadCount: 0 });
@@ -159,6 +179,7 @@ export async function selectConversation(convId: string) {
     chatHeader: true,
     chatMessages: true,
     composer: true,
+    slashPopup: true,
     mediaDrawer: true,
     infoDrawer: true,
     contextMenu: true,
@@ -179,6 +200,7 @@ export async function selectConversation(convId: string) {
 
     const conv = conversationById(convId);
     if (conv?.platform === "telegram") {
+      recordHistoryFetched(conv.id);
       telegramApi.fetchHistory(conv.accountId, conv.peerId, 50).catch(() => {});
       if (conv.isBot && !conv.botInfo) {
         telegramApi.fetchBotInfo(conv.accountId, conv.peerId).catch(() => {});
@@ -230,6 +252,7 @@ export function loadOlderHistory() {
   }
   if (!Number.isFinite(oldestNum)) return;
   const scroller = document.getElementById("messages-scroll");
+  state.stickToBottom = false;
   setPrependAnchorHeight(scroller ? scroller.scrollHeight : null);
   state.loadingOlderByConv[targetConvId] = true;
   scheduleRender({ chatMessages: true });
@@ -290,7 +313,6 @@ export function handleGlobalSearchInput(value: string) {
   const q = value.trim();
   syncSearchBarChrome(value.length > 0);
   if (state.sidebarCollapsed && value.length > 0) {
-    markConversationColumnEnter();
     state.sidebarCollapsed = false;
     scheduleRender({ header: true });
   }
@@ -578,7 +600,6 @@ export async function handleConversationAction(action: string, target: HTMLEleme
     case "toggle-info-drawer": {
       const opening = !state.infoDrawerOpen;
       state.infoDrawerOpen = opening;
-      if (opening) markInfoDrawerEnter();
       const conv = activeConversation();
       if (opening && conv) {
         if (conv.threadType === "group" || conv.threadType === "channel") {
@@ -596,7 +617,6 @@ export async function handleConversationAction(action: string, target: HTMLEleme
       scheduleRender({ infoDrawer: true });
       return true;
     case "open-pinned-tab": {
-      if (!state.infoDrawerOpen) markInfoDrawerEnter();
       state.infoDrawerOpen = true;
       state.infoDrawerTab = "pinned";
       const conv = activeConversation();
@@ -614,6 +634,9 @@ export async function handleConversationAction(action: string, target: HTMLEleme
       if (pinned.length > 1) {
         state.pinnedIndexByConv[conv.id] = (curIdx + 1) % pinned.length;
         scheduleRender({ chatHeader: true });
+        requestAnimationFrame(() => {
+          triggerTransientClass(document.getElementById("pinned-bar-text"), "pinned-text-swap", 240);
+        });
       }
       return true;
     }
@@ -735,7 +758,6 @@ export async function handleConversationAction(action: string, target: HTMLEleme
       state.contextMenu = null;
       const cid = target.dataset.convId || "";
       if (cid && cid !== state.selectedConvId) await selectConversation(cid);
-      if (!state.infoDrawerOpen) markInfoDrawerEnter();
       state.infoDrawerOpen = true;
       const conv = activeConversation();
       if (conv) {

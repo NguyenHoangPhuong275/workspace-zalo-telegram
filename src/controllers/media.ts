@@ -135,26 +135,28 @@ export function scheduleZaloStickerSearch(query: string) {
 }
 
 export function openMediaDrawer(tab: MediaDrawerTab) {
-  if (state.mediaDrawerOpen && state.mediaDrawerTab === tab) {
+  const activeConv = activeConversation();
+  const effectiveTab: MediaDrawerTab =
+    activeConv?.platform === "zalo" && tab === "gif" ? "emoji" : tab;
+  if (state.mediaDrawerOpen && state.mediaDrawerTab === effectiveTab) {
     state.mediaDrawerOpen = false;
     cancelMediaSearchTimers();
-    scheduleRender({ mediaDrawer: true, composer: true });
+    scheduleRender({ mediaDrawer: true, composer: true, slashPopup: true });
     return;
   }
   state.mediaDrawerOpen = true;
-  state.mediaDrawerTab = tab;
+  state.mediaDrawerTab = effectiveTab;
   state.botMenuOpen = false;
   state.quickReplyOpen = false;
   state.quickReplyAdding = false;
-  const activeConv = activeConversation();
-  if (tab === "sticker" && activeConv?.platform === "zalo" && state.zaloStickers.length === 0) {
+  if (effectiveTab === "sticker" && activeConv?.platform === "zalo" && state.zaloStickers.length === 0) {
     triggerZaloStickerSearch(state.zaloStickerQuery || "vui", false);
   }
   const tgAccId = activeTelegramAccountId();
   if (tgAccId) {
     ensureLibraryRequested(tgAccId, false);
     const lib = getLibraryForAccount(tgAccId);
-    if (tab === "sticker" && lib && state.activeStickerTab === "favorites" && lib.favoriteStickers.length === 0) {
+    if (effectiveTab === "sticker" && lib && state.activeStickerTab === "favorites" && lib.favoriteStickers.length === 0) {
       if (lib.recentStickers.length > 0) {
         state.activeStickerTab = "recent";
       } else if (lib.stickerSets.length > 0) {
@@ -167,7 +169,7 @@ export function openMediaDrawer(tab: MediaDrawerTab) {
       }
     }
     if (
-      tab === "gif" &&
+      effectiveTab === "gif" &&
       (!lib || lib.savedGifs.length === 0) &&
       state.gifSearchResults.length === 0 &&
       !state.gifSearchLoading
@@ -175,7 +177,7 @@ export function openMediaDrawer(tab: MediaDrawerTab) {
       triggerGifSearch(state.gifSearchQuery || "funny");
     }
   }
-  scheduleRender({ mediaDrawer: true, composer: true });
+  scheduleRender({ mediaDrawer: true, composer: true, slashPopup: true });
 }
 
 export function insertEmojiIntoDraft(emoji: string) {
