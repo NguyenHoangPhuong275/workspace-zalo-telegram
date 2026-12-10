@@ -17,7 +17,7 @@ import {
   isVideoUrl,
   renderFormattedMessageText,
 } from "../utils";
-import { renderAvatar } from "./avatar";
+import { renderAvatarHtml } from "./avatar";
 
 const MSG_TIME_FMT = new Intl.DateTimeFormat("vi-VN", {
   hour: "2-digit",
@@ -196,7 +196,7 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
   return `
     <div class="chat-header-main">
       <div class="chat-header-left">
-        ${renderAvatar(conv.title, conv.avatar, conv.platform, { size: "md", seed: conv.peerId, isOnline: Boolean(conv.isOnline) })}
+        ${renderAvatarHtml(conv.title, conv.avatar, conv.platform, { size: "md", seed: conv.peerId, isOnline: Boolean(conv.isOnline) })}
         <div class="chat-header-meta">
           <div class="chat-header-title-row">
             <span class="chat-header-title">${escapeHtml(conv.title)}</span>
@@ -278,7 +278,7 @@ function renderMessageRow(
     !m.isSelf && isGroupLike
       ? `<div class="msg-avatar-slot">${
           isGroupEnd
-            ? renderAvatar(m.senderName || conv.title, m.senderAvatar || "", null, {
+            ? renderAvatarHtml(m.senderName || conv.title, m.senderAvatar || "", null, {
                 size: "sm",
                 seed: m.senderId || m.senderName,
                 showBadge: false,

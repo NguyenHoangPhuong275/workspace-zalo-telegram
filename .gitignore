@@ -1,9 +1,12 @@
 # Dependencies
 node_modules/
 
-# Build outputs
+# Build & packaging outputs
 dist/
+release/
 src-tauri/target/
+src-tauri/gen/protected/
+src-tauri/resources/
 
 # Local runtime & session storage (never commit user sessions/cookies/keys)
 unified-store.json

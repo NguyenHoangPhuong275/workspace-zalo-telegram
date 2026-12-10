@@ -1,5 +1,5 @@
 import { EMOJI_CATEGORIES } from "./emoji";
-import { isTempLocalId } from "./utils";
+import { isTemporaryMessageId } from "./utils";
 import type {
   AddModalState,
   AppTheme,
@@ -28,12 +28,13 @@ import type {
   ZaloStickerItem,
 } from "./types";
 
-const THEME_STORAGE_KEY = "zt_hub_theme";
+const THEME_STORAGE_KEY = "ztchat_theme";
+const LEGACY_THEME_STORAGE_KEY = "zt_hub_theme";
 let themeAnimTimer: number | null = null;
 
 function loadSavedTheme(): AppTheme {
   try {
-    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    const raw = localStorage.getItem(THEME_STORAGE_KEY) || localStorage.getItem(LEGACY_THEME_STORAGE_KEY);
     if (raw === "obsidian" || raw === "midnight" || raw === "daylight") return raw;
   } catch {}
   return "obsidian";
@@ -655,14 +656,14 @@ export function appendMessageLocal(msg: ChatMessage, replaceLocalId?: string | n
     if (rIdx !== -1) list.splice(rIdx, 1);
   }
 
-  if (msg.isSelf && !isTempLocalId(msg.id)) {
+  if (msg.isSelf && !isTemporaryMessageId(msg.id)) {
     const msgTextTrim = String(msg.text || "").trim();
     const dupIdx = list.findIndex(
       (m) =>
         m.isSelf &&
         String(m.id) !== msgIdStr &&
         ((msg.cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(msg.cliMsgId)) ||
-          (isTempLocalId(m.id) &&
+          (isTemporaryMessageId(m.id) &&
             String(m.text || "").trim() === msgTextTrim &&
             Math.abs((m.timestamp || 0) - (msg.timestamp || 0)) < 25000))
     );

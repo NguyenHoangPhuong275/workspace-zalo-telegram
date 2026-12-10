@@ -13,7 +13,7 @@ export function canonicalEmoji(raw) {
   return String(raw || "").replace(/\uFE0F/g, "").trim();
 }
 
-export function isTempLocalId(id) {
+export function isTemporaryMessageId(id) {
   const s = String(id || "");
   return s.includes(".") || s.startsWith("local_");
 }
@@ -388,7 +388,7 @@ export class UnifiedStore {
     const idStr = String(msg.id);
     idx.byId.set(idStr, msg);
     if (msg.cliMsgId) idx.byCliMsgId.set(String(msg.cliMsgId), msg);
-    if (msg.isSelf && isTempLocalId(idStr)) idx.tempSelfIds.add(idStr);
+    if (msg.isSelf && isTemporaryMessageId(idStr)) idx.tempSelfIds.add(idStr);
 
     if (msg.isSelf && msg.status !== "seen") {
       let unseen = this._unseenSelfByConv.get(convId);
@@ -1468,7 +1468,7 @@ export class UnifiedStore {
   }
 
   _dedupPendingSelf(convId, list, convIndex, msg, incomingId, incomingTs) {
-    if (!msg.isSelf || isTempLocalId(incomingId) || !convIndex) return null;
+    if (!msg.isSelf || isTemporaryMessageId(incomingId) || !convIndex) return null;
 
     let dup = null;
     if (msg.cliMsgId) {

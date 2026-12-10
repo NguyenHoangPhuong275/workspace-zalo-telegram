@@ -14,11 +14,11 @@ import { triggerTransientClass } from "./motion";
 let pendingPrependAnchorHeight: number | null = null;
 const typingTimers = new Map<string, number>();
 
-export function getPendingPrependAnchorHeight(): number | null {
+export function getPrependAnchorHeight(): number | null {
   return pendingPrependAnchorHeight;
 }
 
-export function setPendingPrependAnchorHeight(height: number | null) {
+export function setPrependAnchorHeight(height: number | null) {
   pendingPrependAnchorHeight = height;
 }
 
@@ -236,7 +236,7 @@ export function applyTypingEvent(p: TypingEventPayload) {
   patchTypingInPlace(p.convId);
 }
 
-export function clearTypingForConv(convId: string) {
+export function clearTypingForConversation(convId: string) {
   const prefix = `${convId}::`;
   for (const [key, timerId] of typingTimers) {
     if (key.startsWith(prefix)) {
@@ -250,7 +250,7 @@ export function clearTypingForConv(convId: string) {
   }
 }
 
-export function pruneExpiredTypingForConv(convId: string) {
+export function pruneExpiredTyping(convId: string) {
   const list = state.typingByConv[convId];
   if (!list || list.length === 0) return;
   const now = Date.now();
@@ -271,7 +271,7 @@ export function pruneExpiredTypingForConv(convId: string) {
   patchTypingInPlace(convId);
 }
 
-export function clearTypingForMissingConvs(validConvIds: Set<string>) {
+export function pruneMissingConversationTyping(validConvIds: Set<string>) {
   for (const [key, timerId] of typingTimers) {
     const sep = key.indexOf("::");
     const cid = sep === -1 ? key : key.slice(0, sep);
@@ -291,7 +291,7 @@ export function clearTypingForMissingConvs(validConvIds: Set<string>) {
  * Toggles `.active` directly on existing `.conv-item` rows so CSS selection transitions
  * and `.conv-active-bar` glide smoothly without rebuilding `#conv-list`.
  */
-export function patchActiveConvSelectionInPlace(convId: string): boolean {
+export function patchActiveConversationSelection(convId: string): boolean {
   const listEl = document.getElementById("conv-list");
   if (!listEl) return false;
   const target = listEl.querySelector<HTMLElement>(

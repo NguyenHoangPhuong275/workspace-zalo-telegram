@@ -3,21 +3,21 @@ import { syncComposerControls } from "../render/chat";
 import { soundEngine } from "../sound";
 import { activeConversation, dismissToast, scheduleRender, state } from "../state";
 import {
-  closeAddModal,
+  closeAddAccountModal,
   handleAccountAction,
   setSidebarCollapsed,
   submitZaloCredentials,
-} from "./account-flows";
+} from "./accounts";
 import {
   cancelInChatSearchTimer,
   clearGlobalSearch,
-  handleConvAction,
+  handleConversationAction,
   handleGlobalSearchInput,
   handleSubmitNewChat,
   saveActiveTags,
   scheduleInChatSearch,
-} from "./conv-actions";
-import { focusElementNoScroll, jumpToMessage } from "./dom-helpers";
+} from "./conversations";
+import { focusElementNoScroll, jumpToMessage } from "./dom";
 import {
   bindLightboxInteractions,
   closeLightbox,
@@ -37,8 +37,8 @@ import {
   handleMessageAction,
   notifyComposerTyping,
   sendCurrentMessage,
-  stageFileForActiveConv,
-} from "./message-actions";
+  stageAttachment,
+} from "./messages";
 
 const lastOnlinePingByAccount = new Map<string, number>();
 
@@ -115,7 +115,7 @@ function dismissPopoversOnOutsideClick(rawTarget: HTMLElement | null) {
 async function handleScrimClick(rawTarget: HTMLElement | null) {
   switch (rawTarget?.id) {
     case "modal-scrim":
-      await closeAddModal();
+      await closeAddAccountModal();
       break;
     case "forward-scrim":
       state.forwardModal.open = false;
@@ -175,7 +175,7 @@ async function handleEscapeKey(): Promise<boolean> {
     return true;
   }
   if (state.modal.open) {
-    await closeAddModal();
+    await closeAddAccountModal();
     return true;
   }
   if (state.quickReplyOpen) {
@@ -390,7 +390,7 @@ export function bindEvents() {
         return;
       }
       if (await handleAccountAction(action, target, ev)) return;
-      if (await handleConvAction(action, target)) return;
+      if (await handleConversationAction(action, target)) return;
       if (await handleMessageAction(action, target, ev)) return;
       if (await handleMediaAction(action, target)) return;
       await handleLightboxAction(action, target);
@@ -402,7 +402,7 @@ export function bindEvents() {
   document.addEventListener("change", async (ev) => {
     const input = ev.target as HTMLInputElement | null;
     if (input?.id === "composer-file-input" && input.files?.[0]) {
-      await stageFileForActiveConv(input.files[0]);
+      await stageAttachment(input.files[0]);
     } else if (input?.id === "sound-volume-slider") {
       scheduleRender({ header: true });
     }
@@ -418,7 +418,7 @@ export function bindEvents() {
         const file = items[i].getAsFile();
         if (file) {
           ev.preventDefault();
-          await stageFileForActiveConv(file);
+          await stageAttachment(file);
           break;
         }
       }

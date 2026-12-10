@@ -14,11 +14,11 @@ import {
   extractZaloMessagePayload,
   imageMetadataGetter,
   zaloIconToEmoji,
-} from "./image-meta.mjs";
+} from "./zalo-codec.mjs";
 import {
   errorMessage,
   formatMessagePreview,
-  isTempLocalId,
+  isTemporaryMessageId,
   normalizeEpochMs,
   setBoundedMapEntry,
   toArray,
@@ -850,7 +850,7 @@ export class ZaloAdapter {
 
   async addReaction(accountId, peerId, threadType, msgId, cliMsgId, emoji, remove = false) {
     const entry = this._requireClient(accountId);
-    if (isTempLocalId(msgId)) {
+    if (isTemporaryMessageId(msgId)) {
       throw new Error("Tin nhắn đang được gửi, vui lòng thử lại sau giây lát.");
     }
     const zType = toZaloThreadType(threadType);
@@ -870,7 +870,7 @@ export class ZaloAdapter {
     const convId = this.store.makeConvId(accountId, peerId);
     const sid = String(msgId || "");
     const cid = String(cliMsgId || sid);
-    if (sid && !isTempLocalId(sid)) {
+    if (sid && !isTemporaryMessageId(sid)) {
       const entry = this._requireClient(accountId);
       const zType = toZaloThreadType(threadType);
       try {

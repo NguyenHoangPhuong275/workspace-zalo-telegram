@@ -13,8 +13,8 @@ import {
   upsertConversationLocal,
 } from "../state";
 import type { ChatMessage, Conversation, QuickReplyItem } from "../types";
-import { cleanErrorMessage, isBenignError, isTempLocalId, parseTelegramDeepLink } from "../utils";
-import { focusComposerWithValue, focusElementNoScroll, jumpToMessage } from "./dom-helpers";
+import { cleanErrorMessage, isBenignError, isTemporaryMessageId, parseTelegramDeepLink } from "../utils";
+import { focusComposerWithValue, focusElementNoScroll, jumpToMessage } from "./dom";
 import { cancelMediaSearchTimers, ensureLibraryRequested } from "./media";
 import { markMessageEnter, triggerTransientClass } from "./motion";
 
@@ -54,7 +54,7 @@ export function notifyComposerTyping(rawValue: string) {
   }
 }
 
-export async function sendQuickTextToActiveConv(text: string) {
+export async function sendQuickText(text: string) {
   const conv = activeConversation();
   const trimmed = text.trim();
   if (!conv || !trimmed || sendingQuickText) return;
@@ -209,10 +209,10 @@ export async function handleClickReplyKeyboard(rowIdx: number, colIdx: number) {
     }
     return;
   }
-  await sendQuickTextToActiveConv(btn.text);
+  await sendQuickText(btn.text);
 }
 
-export async function stageFileForActiveConv(file: File) {
+export async function stageAttachment(file: File) {
   const convId = state.selectedConvId;
   if (!convId || !file || state.uploadingFile) return;
   if (file.size > 16 * 1024 * 1024) {
@@ -366,7 +366,7 @@ export async function handleToggleReaction(
 ) {
   const conv = activeConversation();
   if (!conv || !msgId || !emoji) return;
-  if (isTempLocalId(msgId)) return;
+  if (isTemporaryMessageId(msgId)) return;
 
   const canon = canonicalReactionEmoji(emoji);
   const lockKey = `${conv.id}:${msgId}:${canon}`;
@@ -621,7 +621,7 @@ export async function handleMessageAction(
       const cmd = target.dataset.cmd || "";
       state.botMenuOpen = false;
       scheduleRender({ composer: true });
-      if (cmd) await sendQuickTextToActiveConv(cmd);
+      if (cmd) await sendQuickText(cmd);
       return true;
     }
     case "open-bot-webapp": {

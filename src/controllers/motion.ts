@@ -91,21 +91,21 @@ export function consumeInfoDrawerEnter(): boolean {
   return true;
 }
 
-export function markConvColumnEnter() {
+export function markConversationColumnEnter() {
   pendingConvColumnEnter = true;
 }
 
-export function consumeConvColumnEnter(): boolean {
+export function consumeConversationColumnEnter(): boolean {
   if (!pendingConvColumnEnter) return false;
   pendingConvColumnEnter = false;
   return true;
 }
 
-export function markConvListFilterSwitch() {
+export function markConversationListSwitch() {
   pendingConvListSwitch = true;
 }
 
-export function consumeConvListFilterSwitch(): boolean {
+export function consumeConversationListSwitch(): boolean {
   if (!pendingConvListSwitch) return false;
   pendingConvListSwitch = false;
   return true;

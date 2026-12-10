@@ -1,14 +1,14 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
-use zalo_telegram_hub_lib::commands::telegram_action_policy;
-use zalo_telegram_hub_lib::config::{
+use ztchat_lib::commands::telegram_action_policy;
+use ztchat_lib::config::{
     browser_args_for_ui, is_allowed_telegram_url, is_safe_external_url, is_safe_media_key,
     mime_from_media_key, parse_unread_from_title, profile_id_for_account, resolve_base_data_dir,
     shared_webview_data_dir, sidecar_data_dir, SHELL_PROFILE_ID,
 };
-use zalo_telegram_hub_lib::sidecar::{resolve_default_paths, SidecarManager};
-use zalo_telegram_hub_lib::{parse_byte_range, serve_media_file};
+use ztchat_lib::sidecar::{resolve_launch_config, SidecarLaunchMode, SidecarManager};
+use ztchat_lib::{parse_byte_range, serve_media_file};
 
 #[test]
 fn capability_grants_ipc_strictly_to_shell_webview() {
@@ -129,12 +129,19 @@ fn ztmedia_range_206_and_error_cache_contracts_hold() {
 
 #[test]
 fn sidecar_bridge_rpc_roundtrip_works() {
-    let (node, script) = resolve_default_paths().expect("sidecar paths must resolve");
+    let (node, mode) = resolve_launch_config().expect("sidecar launch config must resolve");
     let tmp = std::env::temp_dir().join(format!("zalo_tg_int_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
 
-    let manager = SidecarManager::spawn(&node, &script, &tmp, true, None)
-        .expect("sidecar should spawn");
+    let manager = match mode {
+        SidecarLaunchMode::ScriptFile(script) => {
+            SidecarManager::spawn(&node, &script, &tmp, true, None)
+        }
+        SidecarLaunchMode::EmbeddedEncrypted => {
+            SidecarManager::spawn_embedded(&node, &tmp, true, None)
+        }
+    }
+    .expect("sidecar should spawn");
 
     let pong = manager
         .call("ping", json!({}), Duration::from_secs(5))

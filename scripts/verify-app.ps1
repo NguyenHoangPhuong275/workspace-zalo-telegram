@@ -1,5 +1,5 @@
 param(
-  [string]$ExePath = "$PSScriptRoot\..\src-tauri\target\release\zalo-telegram-hub.exe",
+  [string]$ExePath = "$PSScriptRoot\..\src-tauri\target\release\ZTChat.exe",
   [string]$ScreenshotDir = "D:\Browser Preview"
 )
 

@@ -233,7 +233,7 @@ export function renderFormattedMessageText(
   return html;
 }
 
-export function initials(name: string): string {
+export function getInitials(name: string): string {
   const parts = String(name || "")
     .trim()
     .split(/\s+/)
@@ -271,7 +271,7 @@ export function formatDateHeading(ts: number): string {
   return FULL_DATE_FMT_VI.format(ts);
 }
 
-export function statusLabel(status: string): string {
+export function formatAccountStatus(status: string): string {
   switch (status) {
     case "online":
       return "Trực tuyến";
@@ -301,7 +301,7 @@ export function isImageMedia(msg: ChatMessage): boolean {
   return IMAGE_URL_RE.test(msg.mediaUrl);
 }
 
-export function isTempLocalId(id: string): boolean {
+export function isTemporaryMessageId(id: string): boolean {
   const s = String(id || "");
   return s.includes(".") || s.startsWith("local_");
 }

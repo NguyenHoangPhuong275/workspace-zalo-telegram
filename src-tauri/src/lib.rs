@@ -1,14 +1,16 @@
 pub mod commands;
 pub mod config;
+pub mod crypto;
 pub mod sidecar;
 pub mod webview_host;
 
 use crate::config::{
     is_debug_enabled, is_safe_media_key, is_valid_webview_account_id, media_cache_dir,
-    media_url_for_key, mime_from_media_key, resolve_base_data_dir, sidecar_data_dir,
-    write_cached_media, DATA_DIR_ENV_VAR, MAX_MEDIA_BYTES, NO_AUTO_RECONNECT_ENV_VAR,
+    media_url_for_key, mime_from_media_key, read_env_var, resolve_base_data_dir, sidecar_data_dir,
+    write_cached_media, DATA_DIR_ENV_VAR, LEGACY_DATA_DIR_ENV_VAR,
+    LEGACY_NO_AUTO_RECONNECT_ENV_VAR, MAX_MEDIA_BYTES, NO_AUTO_RECONNECT_ENV_VAR,
 };
-use crate::sidecar::{resolve_default_paths, SidecarState};
+use crate::sidecar::{resolve_launch_config, SidecarState};
 use crate::webview_host::{setup_main_window, WebviewHostState};
 use serde_json::{json, Value};
 use std::fs::File;
@@ -308,7 +310,7 @@ pub fn run() {
         .register_uri_scheme_protocol("ztsync", handle_ztsync_request)
         .setup(|app| {
             let app_local = app.path().app_local_data_dir()?;
-            let env_dir = std::env::var(DATA_DIR_ENV_VAR).ok();
+            let env_dir = read_env_var(DATA_DIR_ENV_VAR, LEGACY_DATA_DIR_ENV_VAR);
             let base_dir = resolve_base_data_dir(env_dir.as_deref(), app_local);
             let bridge_dir = sidecar_data_dir(&base_dir);
             let media_dir = media_cache_dir(&base_dir);
@@ -321,16 +323,16 @@ pub fn run() {
                 .spawn(move || prune_media_cache(&media_dir))
                 .ok();
 
-            let (node_bin, script_path) = resolve_default_paths()
+            let (node_bin, launch_mode) = resolve_launch_config()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
-            let no_auto = std::env::var(NO_AUTO_RECONNECT_ENV_VAR)
+            let no_auto = read_env_var(NO_AUTO_RECONNECT_ENV_VAR, LEGACY_NO_AUTO_RECONNECT_ENV_VAR)
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
             // Spawn Node.js sidecar on a background OS thread in parallel with WebView2 setup
             let sidecar_state = SidecarState::spawn_in_background(
                 node_bin,
-                script_path,
+                launch_mode,
                 bridge_dir,
                 no_auto,
                 Some(app.handle().clone()),

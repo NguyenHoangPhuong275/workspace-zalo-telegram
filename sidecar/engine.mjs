@@ -23,8 +23,8 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { UnifiedStore, errorMessage, sanitizeConversationPatch } from "./store.mjs";
-import { TelegramSyncController } from "./telegram-sync.mjs";
-import { ZaloAdapter } from "./zalo-adapter.mjs";
+import { TelegramSyncController } from "./telegram.mjs";
+import { ZaloAdapter } from "./zalo.mjs";
 
 function parseArg(flag, fallback) {
   const idx = process.argv.indexOf(flag);
@@ -32,10 +32,10 @@ function parseArg(flag, fallback) {
   return fallback;
 }
 
-const dataDir = parseArg("--data-dir", path.join(os.tmpdir(), "zalo-telegram-hub-data"));
+const dataDir = parseArg("--data-dir", path.join(os.tmpdir(), "ztchat-data"));
 const noAutoReconnect = process.argv.includes("--no-auto-reconnect");
 
-function sendJson(obj) {
+function writeStdoutJson(obj) {
   try {
     process.stdout.write(`${JSON.stringify(obj)}\n`);
   } catch (err) {
@@ -43,16 +43,16 @@ function sendJson(obj) {
   }
 }
 
-function emitEvent(event, payload) {
-  sendJson({ event, payload });
+function emitBridgeEvent(event, payload) {
+  writeStdoutJson({ event, payload });
 }
 
 const store = new UnifiedStore(dataDir);
-const zalo = new ZaloAdapter(store, emitEvent);
-const telegram = new TelegramSyncController(store, emitEvent);
+const zalo = new ZaloAdapter(store, emitBridgeEvent);
+const telegram = new TelegramSyncController(store, emitBridgeEvent);
 
 let shutdownPromise = null;
-function shutdownOnce() {
+function shutdownEngineOnce() {
   if (!shutdownPromise) {
     shutdownPromise = (async () => {
       try {
@@ -66,13 +66,13 @@ function shutdownOnce() {
   return shutdownPromise;
 }
 
-function requireConv(convId, errMsg = "Không tìm thấy cuộc trò chuyện.") {
+function requireConversation(convId, errMsg = "Không tìm thấy cuộc trò chuyện.") {
   const conv = store.getConversation(String(convId || ""));
   if (!conv) throw new Error(errMsg);
   return conv;
 }
 
-function requireZaloConv(convId, errMsg = "Không tìm thấy hội thoại Zalo.") {
+function requireZaloConversation(convId, errMsg = "Không tìm thấy hội thoại Zalo.") {
   const conv = store.getConversation(String(convId || ""));
   if (!conv || conv.platform !== "zalo") throw new Error(errMsg);
   return conv;
@@ -84,7 +84,7 @@ function requireAccount(accountId) {
   return acc;
 }
 
-async function dispatch(method, params = {}) {
+async function dispatchRpcMethod(method, params = {}) {
   switch (method) {
     case "ping":
       return { pong: true, pid: process.pid, dataDir };
@@ -114,7 +114,7 @@ async function dispatch(method, params = {}) {
       if (!text && !filePath) {
         throw new Error("Nội dung tin nhắn không được để trống.");
       }
-      const conv = requireConv(params.convId);
+      const conv = requireConversation(params.convId);
       if (conv.platform === "zalo") {
         return await zalo.sendMessage(conv.accountId, conv.peerId, conv.threadType, text, {
           replyToId,
@@ -132,7 +132,7 @@ async function dispatch(method, params = {}) {
       const cliMsgId = String(params.cliMsgId || "");
       const emoji = String(params.emoji || "");
       const remove = Boolean(params.remove);
-      const conv = requireConv(convId);
+      const conv = requireConversation(convId);
       if (conv.platform === "zalo") {
         return await zalo.addReaction(
           conv.accountId,
@@ -151,7 +151,7 @@ async function dispatch(method, params = {}) {
       const conv = store.markConversationRead(String(params.convId || ""));
       if (conv) {
         const acc = store.getAccount(conv.accountId);
-        if (acc) emitEvent("account_updated", store.toPublicAccount(acc));
+        if (acc) emitBridgeEvent("account_updated", store.toPublicAccount(acc));
       }
       return { conversation: conv };
     }
@@ -167,7 +167,7 @@ async function dispatch(method, params = {}) {
           defaultCanSend: true,
         })
       );
-      emitEvent("conversations_updated", { conversations: store.listConversations() });
+      emitBridgeEvent("conversations_updated", { conversations: store.listConversations() });
       return { conversation: conv };
     }
 
@@ -187,18 +187,18 @@ async function dispatch(method, params = {}) {
         text: params.text,
         source: params.source || "local",
       });
-      emitEvent("quick_replies_updated", { quickReplies });
+      emitBridgeEvent("quick_replies_updated", { quickReplies });
       return { quickReplies };
     }
 
     case "quick_replies_delete": {
       const quickReplies = store.deleteQuickReply(params.id);
-      emitEvent("quick_replies_updated", { quickReplies });
+      emitBridgeEvent("quick_replies_updated", { quickReplies });
       return { quickReplies };
     }
 
     case "zalo_undo_or_delete": {
-      const conv = requireZaloConv(params.convId);
+      const conv = requireZaloConversation(params.convId);
       return await zalo.undoOrDeleteMessage(
         conv.accountId,
         conv.peerId,
@@ -211,12 +211,12 @@ async function dispatch(method, params = {}) {
     }
 
     case "zalo_forward_message": {
-      const conv = requireZaloConv(params.targetConvId, "Không tìm thấy hội thoại đích Zalo.");
+      const conv = requireZaloConversation(params.targetConvId, "Không tìm thấy hội thoại đích Zalo.");
       return await zalo.forwardMessage(conv.accountId, [conv.peerId], conv.threadType, params.text);
     }
 
     case "zalo_toggle_pin": {
-      const conv = requireZaloConv(params.convId);
+      const conv = requireZaloConversation(params.convId);
       return await zalo.togglePinConversation(
         conv.accountId,
         conv.peerId,
@@ -226,7 +226,7 @@ async function dispatch(method, params = {}) {
     }
 
     case "zalo_set_mute": {
-      const conv = requireZaloConv(params.convId);
+      const conv = requireZaloConversation(params.convId);
       return await zalo.setMuteConversation(
         conv.accountId,
         conv.peerId,
@@ -236,7 +236,7 @@ async function dispatch(method, params = {}) {
     }
 
     case "zalo_mark_unread": {
-      const conv = requireZaloConv(params.convId);
+      const conv = requireZaloConversation(params.convId);
       return await zalo.markUnread(
         conv.accountId,
         conv.peerId,
@@ -252,7 +252,7 @@ async function dispatch(method, params = {}) {
     }
 
     case "zalo_fetch_chat_info": {
-      const conv = requireZaloConv(params.convId);
+      const conv = requireZaloConversation(params.convId);
       return await zalo.fetchChatInfo(conv.accountId, conv.peerId, conv.threadType);
     }
 
@@ -266,7 +266,7 @@ async function dispatch(method, params = {}) {
       );
 
     case "zalo_send_sticker": {
-      const conv = requireZaloConv(params.convId);
+      const conv = requireZaloConversation(params.convId);
       return await zalo.sendSticker(
         conv.accountId,
         conv.peerId,
@@ -278,7 +278,7 @@ async function dispatch(method, params = {}) {
     case "conv_set_pinned_messages": {
       const convId = String(params.convId || "");
       const pinned = store.setPinnedMessages(convId, params.messages || []);
-      emitEvent("pinned_messages_updated", { convId, pinned });
+      emitBridgeEvent("pinned_messages_updated", { convId, pinned });
       return { pinned };
     }
 
@@ -344,7 +344,7 @@ async function dispatch(method, params = {}) {
       }
       telegram.cleanupAccount(accountId);
       const removed = store.removeAccount(accountId);
-      emitEvent("account_removed", {
+      emitBridgeEvent("account_removed", {
         accountId,
         accounts: store.listPublicAccounts(),
         conversations: store.listConversations(),
@@ -353,7 +353,7 @@ async function dispatch(method, params = {}) {
     }
 
     case "shutdown":
-      await shutdownOnce();
+      await shutdownEngineOnce();
       setTimeout(() => process.exit(0), 30);
       return { ok: true };
 
@@ -371,12 +371,12 @@ rl.on("line", async (line) => {
   try {
     req = JSON.parse(trimmed);
   } catch (err) {
-    sendJson({ id: null, ok: false, error: `Invalid JSON: ${errorMessage(err)}` });
+    writeStdoutJson({ id: null, ok: false, error: `Invalid JSON: ${errorMessage(err)}` });
     return;
   }
 
   if (!req || typeof req !== "object" || Array.isArray(req)) {
-    sendJson({ id: null, ok: false, error: "Invalid RPC request object" });
+    writeStdoutJson({ id: null, ok: false, error: "Invalid RPC request object" });
     return;
   }
 
@@ -384,15 +384,15 @@ rl.on("line", async (line) => {
   const params =
     req.params && typeof req.params === "object" && !Array.isArray(req.params) ? req.params : {};
   try {
-    const result = await dispatch(req.method, params);
-    sendJson({ id, ok: true, result });
+    const result = await dispatchRpcMethod(req.method, params);
+    writeStdoutJson({ id, ok: true, result });
   } catch (err) {
-    sendJson({ id, ok: false, error: errorMessage(err) });
+    writeStdoutJson({ id, ok: false, error: errorMessage(err) });
   }
 });
 
 rl.on("close", async () => {
-  await shutdownOnce();
+  await shutdownEngineOnce();
   process.exit(0);
 });
 
@@ -403,7 +403,7 @@ process.on("unhandledRejection", (err) => {
   process.stderr.write(`[sidecar] unhandledRejection: ${err?.stack || err}\n`);
 });
 
-emitEvent("ready", { pid: process.pid, dataDir });
+emitBridgeEvent("ready", { pid: process.pid, dataDir });
 if (!noAutoReconnect) {
   zalo.reconnectSavedAccounts();
 }

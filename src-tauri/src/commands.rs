@@ -1,6 +1,7 @@
 use crate::config::{
     is_safe_external_url, is_safe_media_key, is_valid_webview_account_id, media_url_for_key,
-    profile_id_for_account, write_cached_media, E2E_ACTION_ENV_VAR, MAX_MEDIA_BYTES,
+    profile_id_for_account, read_env_var, write_cached_media, E2E_ACTION_ENV_VAR,
+    LEGACY_E2E_ACTION_ENV_VAR, MAX_MEDIA_BYTES,
 };
 use crate::sidecar::SidecarState;
 use crate::webview_host::{ensure_telegram_webview, remove_telegram_webview, WebviewHostState};
@@ -525,8 +526,7 @@ pub async fn telegram_action(
 
 #[tauri::command]
 pub fn get_e2e_action() -> Option<String> {
-    std::env::var(E2E_ACTION_ENV_VAR)
-        .ok()
+    read_env_var(E2E_ACTION_ENV_VAR, LEGACY_E2E_ACTION_ENV_VAR)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }

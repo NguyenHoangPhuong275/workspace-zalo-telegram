@@ -1,8 +1,9 @@
 (function () {
   if (location.hostname !== 'web.telegram.org') return;
 
-  const ACCOUNT_ID = '__ACCOUNT_ID__';
-  const DEBUG_ENABLED = __DEBUG_ENABLED__;
+  const __CFG = window.__ZT_BRIDGE_CFG__ || null;
+  const ACCOUNT_ID = (__CFG && __CFG.accountId) || '__ACCOUNT_ID__';
+  const DEBUG_ENABLED = __CFG ? Boolean(__CFG.debug) : Boolean(__DEBUG_ENABLED__);
   const origPost = Worker.prototype.postMessage;
 
   const LIMITS = {

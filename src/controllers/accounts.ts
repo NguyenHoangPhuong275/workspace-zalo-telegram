@@ -10,7 +10,7 @@ import {
 } from "../state";
 import type { AppTheme, Platform, PublicAccount, RailView } from "../types";
 import { cleanErrorMessage, isBenignError } from "../utils";
-import { markConvColumnEnter, markConvListFilterSwitch } from "./motion";
+import { markConversationColumnEnter, markConversationListSwitch } from "./motion";
 
 const busyAccountActions = new Set<string>();
 
@@ -27,7 +27,7 @@ function resetInvalidFolderForCurrentView() {
   }
 }
 
-export function openAddModal(platform: Platform = "zalo") {
+export function openAddAccountModal(platform: Platform = "zalo") {
   const hadCtx = Boolean(state.contextMenu);
   state.accountMenuOpen = false;
   state.soundMenuOpen = false;
@@ -41,7 +41,7 @@ export function openAddModal(platform: Platform = "zalo") {
   scheduleRender({ header: true, modal: true, contextMenu: hadCtx });
 }
 
-export async function cancelActiveModalFlow() {
+export async function cancelAccountModalFlow() {
   if (state.modal.flow?.flowId && state.modal.flow.state !== "success") {
     const flowId = state.modal.flow.flowId;
     try {
@@ -55,8 +55,8 @@ export async function cancelActiveModalFlow() {
   }
 }
 
-export async function closeAddModal() {
-  await cancelActiveModalFlow();
+export async function closeAddAccountModal() {
+  await cancelAccountModalFlow();
   state.modal.open = false;
   state.modal.flow = null;
   state.modal.busy = false;
@@ -66,7 +66,7 @@ export async function closeAddModal() {
 
 export async function startTelegramQr() {
   if (state.modal.busy) return;
-  await cancelActiveModalFlow();
+  await cancelAccountModalFlow();
   if (!state.modal.open) return;
   state.modal.busy = true;
   state.modal.error = null;
@@ -100,7 +100,7 @@ export async function startTelegramQr() {
 
 export async function startZaloQr() {
   if (state.modal.busy) return;
-  await cancelActiveModalFlow();
+  await cancelAccountModalFlow();
   if (!state.modal.open) return;
   state.modal.busy = true;
   state.modal.error = null;
@@ -165,7 +165,7 @@ export async function submitZaloCredentials() {
 
 export function setSidebarCollapsed(collapsed: boolean) {
   if (state.sidebarCollapsed === collapsed) return;
-  if (!collapsed) markConvColumnEnter();
+  if (!collapsed) markConversationColumnEnter();
   state.sidebarCollapsed = collapsed;
   scheduleRender({ header: true });
 }
@@ -177,13 +177,13 @@ export async function handleAccountAction(
 ): Promise<boolean> {
   switch (action) {
     case "open-add":
-      openAddModal((target.dataset.platform as Platform) || "zalo");
+      openAddAccountModal((target.dataset.platform as Platform) || "zalo");
       return true;
     case "close-modal":
-      await closeAddModal();
+      await closeAddAccountModal();
       return true;
     case "set-modal-platform":
-      await cancelActiveModalFlow();
+      await cancelAccountModalFlow();
       state.modal.platform = target.dataset.platform as Platform;
       state.modal.flow = null;
       state.modal.error = null;
@@ -278,7 +278,7 @@ export async function handleAccountAction(
       state.accountMenuOpen = false;
       state.convRenderLimit = 120;
       resetInvalidFolderForCurrentView();
-      markConvListFilterSwitch();
+      markConversationListSwitch();
       scheduleRender({ header: true, convHeader: true, convList: true });
       return true;
     case "set-rail-view": {
@@ -293,7 +293,7 @@ export async function handleAccountAction(
         state.remoteSearchLoading = false;
       }
       resetInvalidFolderForCurrentView();
-      if (changed) markConvListFilterSwitch();
+      if (changed) markConversationListSwitch();
       scheduleRender({ header: true, convHeader: true, convList: true });
       return true;
     }
@@ -303,7 +303,7 @@ export async function handleAccountAction(
       state.accountMenuOpen = false;
       state.convRenderLimit = 120;
       resetInvalidFolderForCurrentView();
-      markConvListFilterSwitch();
+      markConversationListSwitch();
       scheduleRender({ header: true, convHeader: true, convList: true });
       return true;
     }

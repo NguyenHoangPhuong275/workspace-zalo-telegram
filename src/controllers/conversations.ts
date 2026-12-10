@@ -25,15 +25,15 @@ import { cleanErrorMessage, isBenignError, parseTelegramDeepLink } from "../util
 import {
   focusElementNoScroll,
   jumpToMessage,
-  patchActiveConvSelectionInPlace,
-  pruneExpiredTypingForConv,
+  patchActiveConversationSelection,
+  pruneExpiredTyping,
   scrollMessagesToBottom,
-  setPendingPrependAnchorHeight,
+  setPrependAnchorHeight,
   syncSearchBarChrome,
-} from "./dom-helpers";
+} from "./dom";
 import { cancelMediaSearchTimers } from "./media";
-import { clearPendingInlineButton, resetTypingThrottle } from "./message-actions";
-import { markConvColumnEnter, markConvListFilterSwitch, markInfoDrawerEnter, markStageSwitch } from "./motion";
+import { clearPendingInlineButton, resetTypingThrottle } from "./messages";
+import { markConversationColumnEnter, markConversationListSwitch, markInfoDrawerEnter, markStageSwitch } from "./motion";
 
 let selectConvSeq = 0;
 let chatSearchTimer: number | null = null;
@@ -91,7 +91,7 @@ export async function loadInitialState() {
   }
 }
 
-export function fetchChatInfoForConv(conv: Conversation) {
+export function fetchChatInfo(conv: Conversation) {
   const targetConvId = conv.id;
   state.loadingChatInfo = true;
   scheduleRender({ infoDrawer: true });
@@ -114,14 +114,14 @@ export async function selectConversation(convId: string) {
   const reqSeq = ++selectConvSeq;
   if (isSwitch) {
     markStageSwitch();
-    setPendingPrependAnchorHeight(null);
+    setPrependAnchorHeight(null);
     resetTypingThrottle();
   }
 
   cancelInChatSearchTimer();
   clearPendingInlineButton();
   if (state.mediaDrawerOpen) cancelMediaSearchTimers();
-  pruneExpiredTypingForConv(convId);
+  pruneExpiredTyping(convId);
 
   const hadNone = !(state.messagesByConv[convId]?.length);
   state.selectedConvId = convId;
@@ -151,7 +151,7 @@ export async function selectConversation(convId: string) {
     }
   }
 
-  const patchedInPlace = initialUnread === 0 && patchActiveConvSelectionInPlace(convId);
+  const patchedInPlace = initialUnread === 0 && patchActiveConversationSelection(convId);
 
   scheduleRender({
     header: initialUnread > 0,
@@ -185,7 +185,7 @@ export async function selectConversation(convId: string) {
       }
     }
     if (conv && state.infoDrawerOpen) {
-      fetchChatInfoForConv(conv);
+      fetchChatInfo(conv);
     }
     if (conv && (initialUnread > 0 || conv.unreadCount > 0)) {
       bridgeCall<{ conversation: Conversation | null }>("mark_read", { convId })
@@ -216,7 +216,7 @@ export async function selectConversation(convId: string) {
   }
 }
 
-export function loadOlderHistoryForActiveConv() {
+export function loadOlderHistory() {
   const conv = activeConversation();
   if (!conv || conv.platform !== "telegram") return;
   const targetConvId = conv.id;
@@ -230,13 +230,13 @@ export function loadOlderHistoryForActiveConv() {
   }
   if (!Number.isFinite(oldestNum)) return;
   const scroller = document.getElementById("messages-scroll");
-  setPendingPrependAnchorHeight(scroller ? scroller.scrollHeight : null);
+  setPrependAnchorHeight(scroller ? scroller.scrollHeight : null);
   state.loadingOlderByConv[targetConvId] = true;
   scheduleRender({ chatMessages: true });
   telegramApi.fetchOlderHistory(conv.accountId, conv.peerId, String(oldestNum), 40).catch(() => {
     state.loadingOlderByConv[targetConvId] = false;
     if (state.selectedConvId === targetConvId) {
-      setPendingPrependAnchorHeight(null);
+      setPrependAnchorHeight(null);
       scheduleRender({ chatMessages: true });
     }
   });
@@ -290,7 +290,7 @@ export function handleGlobalSearchInput(value: string) {
   const q = value.trim();
   syncSearchBarChrome(value.length > 0);
   if (state.sidebarCollapsed && value.length > 0) {
-    markConvColumnEnter();
+    markConversationColumnEnter();
     state.sidebarCollapsed = false;
     scheduleRender({ header: true });
   }
@@ -429,14 +429,14 @@ export async function handleSubmitNewChat() {
   }
 }
 
-export async function handleConvAction(action: string, target: HTMLElement): Promise<boolean> {
+export async function handleConversationAction(action: string, target: HTMLElement): Promise<boolean> {
   switch (action) {
     case "clear-search":
       clearGlobalSearch(false);
       return true;
     case "set-subfilter": {
       const nextFilter = (target.dataset.filter as ConvSubFilter) || "all";
-      if (state.subFilter !== nextFilter) markConvListFilterSwitch();
+      if (state.subFilter !== nextFilter) markConversationListSwitch();
       state.subFilter = nextFilter;
       state.convRenderLimit = 120;
       scheduleRender({ convHeader: true, convList: true });
@@ -505,7 +505,7 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       return true;
     case "select-folder": {
       const nextKey = target.dataset.folderKey || "all";
-      if (state.selectedFolderKey !== nextKey) markConvListFilterSwitch();
+      if (state.selectedFolderKey !== nextKey) markConversationListSwitch();
       state.selectedFolderKey = nextKey;
       state.convRenderLimit = 120;
       scheduleRender({ convHeader: true, convList: true });
@@ -586,7 +586,7 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
         } else if (state.infoDrawerTab === "members") {
           state.infoDrawerTab = "media";
         }
-        fetchChatInfoForConv(conv);
+        fetchChatInfo(conv);
       }
       scheduleRender({ chatHeader: true, infoDrawer: true });
       return true;
@@ -600,7 +600,7 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       state.infoDrawerOpen = true;
       state.infoDrawerTab = "pinned";
       const conv = activeConversation();
-      if (conv && !state.chatInfoByConv[conv.id]) fetchChatInfoForConv(conv);
+      if (conv && !state.chatInfoByConv[conv.id]) fetchChatInfo(conv);
       scheduleRender({ chatHeader: true, infoDrawer: true });
       return true;
     }
@@ -618,7 +618,7 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       return true;
     }
     case "load-older-history":
-      loadOlderHistoryForActiveConv();
+      loadOlderHistory();
       return true;
     case "conv-toggle-pin": {
       state.contextMenu = null;
@@ -740,7 +740,7 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       const conv = activeConversation();
       if (conv) {
         state.infoDrawerTab = conv.threadType === "user" ? "media" : "members";
-        fetchChatInfoForConv(conv);
+        fetchChatInfo(conv);
       }
       scheduleRender({ contextMenu: true, chatHeader: true, infoDrawer: true });
       return true;

@@ -58,7 +58,7 @@ function schedulePanTransform() {
   });
 }
 
-export function syncLightboxImageDims() {
+export function syncLightboxImageDimensions() {
   const img = document.getElementById("lightbox-img") as HTMLImageElement | null;
   if (!img) return;
   const updateDims = () => {
@@ -78,7 +78,7 @@ export function syncLightboxImageDims() {
   else img.addEventListener("load", updateDims, { once: true });
 }
 
-export function requestHdForCurrentLightboxItem() {
+export function requestLightboxFullMedia() {
   clearHdLoadTimer();
   const lb = state.lightbox;
   if (!lb.open || lb.items.length === 0) return;
@@ -114,7 +114,7 @@ export function requestHdForCurrentLightboxItem() {
  * Patches newly arrived HD media URL into the open lightbox in place without
  * destroying the scrim or losing the user's current zoom/pan/rotation.
  */
-export function handleLightboxFullMediaReady(convId: string, msgId: string, fullMediaUrl: string) {
+export function onLightboxFullMediaReady(convId: string, msgId: string, fullMediaUrl: string) {
   const lb = state.lightbox;
   if (!lb.open) return;
 
@@ -242,7 +242,7 @@ export function openLightbox(url: string, convId?: string, msgId?: string) {
     naturalWidth: 0,
     naturalHeight: 0,
   };
-  requestHdForCurrentLightboxItem();
+  requestLightboxFullMedia();
   scheduleRender({ lightbox: true, header: hadHeaderMenus, contextMenu: hadCtx });
 }
 
@@ -273,7 +273,7 @@ export function navigateLightbox(delta: number) {
   lb.panY = 0;
   lb.naturalWidth = 0;
   lb.naturalHeight = 0;
-  requestHdForCurrentLightboxItem();
+  requestLightboxFullMedia();
   scheduleRender({ lightbox: true });
 }
 
@@ -298,7 +298,7 @@ export function rotateLightbox() {
   applyLightboxTransformInPlace();
 }
 
-export async function downloadCurrentLightboxImage() {
+export async function downloadLightboxMedia() {
   const lb = state.lightbox;
   const cur = lb.items[lb.index];
   const src = cur ? cur.fullUrl || cur.url : "";
@@ -436,7 +436,7 @@ export async function handleLightboxAction(action: string, target: HTMLElement):
       rotateLightbox();
       return true;
     case "lb-download":
-      await downloadCurrentLightboxImage();
+      await downloadLightboxMedia();
       return true;
     default:
       return false;

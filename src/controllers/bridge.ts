@@ -28,21 +28,21 @@ import type {
   TelegramSearchResult,
   TypingEventPayload,
 } from "../types";
-import { cleanErrorMessage, isBenignError, isTempLocalId } from "../utils";
-import { clearRemoteSearchGuard, selectConversation } from "./conv-actions";
+import { cleanErrorMessage, isBenignError, isTemporaryMessageId } from "../utils";
+import { clearRemoteSearchGuard, selectConversation } from "./conversations";
 import {
   applyTypingEvent,
-  clearTypingForConv,
-  clearTypingForMissingConvs,
+  clearTypingForConversation,
+  pruneMissingConversationTyping,
   jumpToMessage,
-} from "./dom-helpers";
-import { closeLightbox, handleLightboxFullMediaReady } from "./lightbox";
+} from "./dom";
+import { closeLightbox, onLightboxFullMediaReady } from "./lightbox";
 import {
   clearAccountMediaTracking,
   clearGifSearchGuard,
   getLastRequestedGifQuery,
 } from "./media";
-import { clearPendingInlineButton, handleTelegramLinkOrUrl } from "./message-actions";
+import { clearPendingInlineButton, handleTelegramLinkOrUrl } from "./messages";
 import { markMessageEnter } from "./motion";
 
 let convListThrottleTimer: number | null = null;
@@ -81,7 +81,7 @@ function scheduleThrottledConvListRender() {
 }
 
 function pruneOrphanedConvCaches(validConvIds: Set<string>) {
-  clearTypingForMissingConvs(validConvIds);
+  pruneMissingConversationTyping(validConvIds);
   const maps: Record<string, unknown>[] = [
     state.messagesByConv,
     state.chatInfoByConv,
@@ -103,7 +103,7 @@ function pruneOrphanedConvCaches(validConvIds: Set<string>) {
   }
 }
 
-export function handleBridgePush(push: BridgePushEvent) {
+export function handleBridgeEvent(push: BridgePushEvent) {
   switch (push.event) {
     case "auth_flow": {
       const payload = push.payload as AuthFlowPayload;
@@ -298,7 +298,7 @@ export function handleBridgePush(push: BridgePushEvent) {
         const target = list.find((m) => m.id === p.msgId);
         if (target) target.fullMediaUrl = p.fullMediaUrl;
       }
-      handleLightboxFullMediaReady(p.convId, p.msgId, p.fullMediaUrl);
+      onLightboxFullMediaReady(p.convId, p.msgId, p.fullMediaUrl);
       break;
     }
     case "action_feedback": {
@@ -448,7 +448,7 @@ export function handleBridgePush(push: BridgePushEvent) {
       if (p.message) {
         appendMessageLocal(p.message, p.replaceLocalId);
         if (!p.message.isSelf && state.typingByConv[p.message.convId]) {
-          clearTypingForConv(p.message.convId);
+          clearTypingForConversation(p.message.convId);
         }
       }
       if (p.conversation) {
@@ -475,7 +475,7 @@ export function handleBridgePush(push: BridgePushEvent) {
           !p.message.isSelf &&
           !existedBefore &&
           !p.message.isEdited &&
-          !isTempLocalId(p.message.id) &&
+          !isTemporaryMessageId(p.message.id) &&
           Date.now() - p.message.timestamp < 90_000
       );
       if (isActiveConv && p.message && !existedBefore && !p.message.isEdited) {

@@ -27,18 +27,18 @@ import {
 } from "../state";
 import type { RenderFlags } from "../types";
 import { escapeHtml } from "../utils";
-import { loadOlderHistoryForActiveConv } from "./conv-actions";
+import { loadOlderHistory } from "./conversations";
 import {
-  getPendingPrependAnchorHeight,
+  getPrependAnchorHeight,
   renderRegionPreservingFocus,
   scrollMessagesToBottom,
-  setPendingPrependAnchorHeight,
-} from "./dom-helpers";
-import { syncLightboxImageDims } from "./lightbox";
-import { stageFileForActiveConv } from "./message-actions";
+  setPrependAnchorHeight,
+} from "./dom";
+import { syncLightboxImageDimensions } from "./lightbox";
+import { stageAttachment } from "./messages";
 import {
-  consumeConvColumnEnter,
-  consumeConvListFilterSwitch,
+  consumeConversationColumnEnter,
+  consumeConversationListSwitch,
   consumeInfoDrawerEnter,
   consumeMessageEnters,
   consumeStageSwitch,
@@ -201,7 +201,7 @@ export function mountAppShell() {
           document.getElementById("scroll-bottom-fab")?.classList.toggle("visible", shouldShow);
         }
         if (scroller.scrollTop < 48 && state.selectedConvId) {
-          loadOlderHistoryForActiveConv();
+          loadOlderHistory();
         }
       });
     },
@@ -232,7 +232,7 @@ export function mountAppShell() {
     ev.preventDefault();
     resetDropOverlay();
     const file = ev.dataTransfer?.files?.[0];
-    if (file) await stageFileForActiveConv(file);
+    if (file) await stageAttachment(file);
   });
   window.addEventListener("dragend", resetDropOverlay);
   window.addEventListener("blur", resetDropOverlay);
@@ -248,7 +248,7 @@ export function flushRender(flags: RenderFlags) {
     if (syncSpaceRailInPlace(railEl)) {
       pulseChangedSpaceBadges(railEl);
     }
-    consumeConvColumnEnter();
+    consumeConversationColumnEnter();
     document.getElementById("hub-body")?.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
   }
 
@@ -258,7 +258,7 @@ export function flushRender(flags: RenderFlags) {
 
   if (flags.convList) {
     const convListEl = document.getElementById("conv-list");
-    const filterSwitched = consumeConvListFilterSwitch();
+    const filterSwitched = consumeConversationListSwitch();
     if (convListEl) {
       const prevTop = filterSwitched ? 0 : convListEl.scrollTop;
       const filtered = filteredConversations();
@@ -300,11 +300,11 @@ export function flushRender(flags: RenderFlags) {
       const enterMsgIds = consumeMessageEnters();
 
       if (changed) {
-        const prependHeight = getPendingPrependAnchorHeight();
+        const prependHeight = getPrependAnchorHeight();
         if (prependHeight !== null) {
           const delta = msgEl.scrollHeight - prependHeight;
           msgEl.scrollTop = Math.max(0, prevScrollTop + delta);
-          setPendingPrependAnchorHeight(null);
+          setPrependAnchorHeight(null);
         } else if (flags.scrollToBottom || wasNearBottom) {
           msgEl.scrollTop = msgEl.scrollHeight;
           state.showScrollFab = false;
@@ -415,7 +415,7 @@ export function flushRender(flags: RenderFlags) {
   if (flags.lightbox) {
     const lbEl = document.getElementById("region-lightbox");
     if (setRegionHtml("lightbox", lbEl, renderLightboxHtml())) {
-      syncLightboxImageDims();
+      syncLightboxImageDimensions();
     }
   }
 

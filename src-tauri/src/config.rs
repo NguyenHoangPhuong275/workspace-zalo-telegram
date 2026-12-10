@@ -29,15 +29,36 @@ const TELEGRAM_ALLOWED_DOMAINS: &[&str] = &[
 
 pub const SHELL_PROFILE_ID: [u8; 16] = *b"zthub_shell_ui01";
 
-pub const DATA_DIR_ENV_VAR: &str = "ZALO_TG_DATA_DIR";
-pub const SIDECAR_PATH_ENV_VAR: &str = "ZALO_TG_SIDECAR_PATH";
-pub const NODE_BIN_ENV_VAR: &str = "ZALO_TG_NODE_BIN";
-pub const NO_AUTO_RECONNECT_ENV_VAR: &str = "ZALO_TG_NO_AUTO_RECONNECT";
-pub const DEBUG_ENV_VAR: &str = "ZALO_TG_DEBUG";
-pub const E2E_ACTION_ENV_VAR: &str = "ZALO_TG_E2E_ACTION";
+pub const APP_NAME: &str = "ZTChat";
+pub const LEGACY_APP_IDENTIFIER: &str = "com.workspace.zalotelegram";
+
+pub const DATA_DIR_ENV_VAR: &str = "ZTCHAT_DATA_DIR";
+pub const LEGACY_DATA_DIR_ENV_VAR: &str = "ZALO_TG_DATA_DIR";
+pub const SIDECAR_PATH_ENV_VAR: &str = "ZTCHAT_SIDECAR_PATH";
+pub const LEGACY_SIDECAR_PATH_ENV_VAR: &str = "ZALO_TG_SIDECAR_PATH";
+pub const NODE_BIN_ENV_VAR: &str = "ZTCHAT_NODE_BIN";
+pub const LEGACY_NODE_BIN_ENV_VAR: &str = "ZALO_TG_NODE_BIN";
+pub const NO_AUTO_RECONNECT_ENV_VAR: &str = "ZTCHAT_NO_AUTO_RECONNECT";
+pub const LEGACY_NO_AUTO_RECONNECT_ENV_VAR: &str = "ZALO_TG_NO_AUTO_RECONNECT";
+pub const DEBUG_ENV_VAR: &str = "ZTCHAT_DEBUG";
+pub const LEGACY_DEBUG_ENV_VAR: &str = "ZALO_TG_DEBUG";
+pub const E2E_ACTION_ENV_VAR: &str = "ZTCHAT_E2E_ACTION";
+pub const LEGACY_E2E_ACTION_ENV_VAR: &str = "ZALO_TG_E2E_ACTION";
+
+pub fn read_env_var(primary: &str, legacy: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var(legacy)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+}
 
 pub fn is_debug_enabled() -> bool {
     std::env::var_os(DEBUG_ENV_VAR).as_deref() == Some(OsStr::new("1"))
+        || std::env::var_os(LEGACY_DEBUG_ENV_VAR).as_deref() == Some(OsStr::new("1"))
 }
 
 pub fn media_url_for_key(key: &str) -> String {
@@ -81,7 +102,39 @@ pub fn resolve_base_data_dir(env_override: Option<&str>, app_local_data_dir: Pat
             return PathBuf::from(trimmed);
         }
     }
-    app_local_data_dir
+    migrate_legacy_data_dir_if_needed(app_local_data_dir)
+}
+
+/// Preserves existing Zalo & Telegram sessions when upgrading from the legacy
+/// `com.workspace.zalotelegram` identifier to `com.ztchat.desktop`.
+pub fn migrate_legacy_data_dir_if_needed(target_dir: PathBuf) -> PathBuf {
+    if sidecar_data_dir(&target_dir).join("unified-store.json").is_file() {
+        return target_dir;
+    }
+    let Some(parent) = target_dir.parent() else {
+        return target_dir;
+    };
+    let legacy_dir = parent.join(LEGACY_APP_IDENTIFIER);
+    if legacy_dir == target_dir
+        || !sidecar_data_dir(&legacy_dir).join("unified-store.json").is_file()
+    {
+        return target_dir;
+    }
+
+    if !target_dir.exists() {
+        if std::fs::rename(&legacy_dir, &target_dir).is_ok() {
+            return target_dir;
+        }
+    } else if std::fs::read_dir(&target_dir)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_dir(&target_dir);
+        if std::fs::rename(&legacy_dir, &target_dir).is_ok() {
+            return target_dir;
+        }
+    }
+    legacy_dir
 }
 
 pub fn shared_webview_data_dir(base_data_dir: &Path) -> PathBuf {
@@ -256,7 +309,7 @@ pub fn resolve_sidecar_script(
         }
     }
 
-    let rel = Path::new("sidecar").join("server.mjs");
+    let rel = Path::new("sidecar").join("engine.mjs");
     let mut candidates: Vec<PathBuf> = Vec::with_capacity(8);
     if let Some(exe) = current_exe {
         if let Some(exe_dir) = exe.parent() {
@@ -277,7 +330,7 @@ pub fn resolve_sidecar_script(
     }
 
     Err(format!(
-        "Không tìm thấy tệp sidecar/server.mjs. Đã kiểm tra: {}",
+        "Không tìm thấy tệp sidecar/engine.mjs. Đã kiểm tra: {}",
         candidates
             .iter()
             .map(|p| p.display().to_string())
@@ -286,7 +339,7 @@ pub fn resolve_sidecar_script(
     ))
 }
 
-pub fn resolve_node_binary(env_override: Option<&str>) -> PathBuf {
+pub fn resolve_node_binary(env_override: Option<&str>, current_exe: Option<&Path>) -> PathBuf {
     if let Some(raw) = env_override {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -295,6 +348,17 @@ pub fn resolve_node_binary(env_override: Option<&str>) -> PathBuf {
     }
     #[cfg(windows)]
     {
+        if let Some(exe_dir) = current_exe.and_then(|p| p.parent()) {
+            for rel in [
+                Path::new("runtime").join("node.exe"),
+                Path::new("resources").join("runtime").join("node.exe"),
+            ] {
+                let bundled = exe_dir.join(rel);
+                if bundled.is_file() {
+                    return bundled;
+                }
+            }
+        }
         let default_win = PathBuf::from(r"C:\Program Files\nodejs\node.exe");
         if default_win.is_file() {
             return default_win;
@@ -303,6 +367,7 @@ pub fn resolve_node_binary(env_override: Option<&str>) -> PathBuf {
     }
     #[cfg(not(windows))]
     {
+        let _ = current_exe;
         PathBuf::from("node")
     }
 }
@@ -382,7 +447,25 @@ mod tests {
     #[test]
     fn sidecar_script_resolves_from_manifest_parent() {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let found = resolve_sidecar_script(None, None, &manifest).expect("sidecar/server.mjs must exist");
-        assert!(found.ends_with(Path::new("sidecar").join("server.mjs")));
+        let found = resolve_sidecar_script(None, None, &manifest).expect("sidecar/engine.mjs must exist");
+        assert!(found.ends_with(Path::new("sidecar").join("engine.mjs")));
+    }
+
+    #[test]
+    fn legacy_data_dir_migrates_seamlessly_when_target_is_empty() {
+        let root = std::env::temp_dir().join(format!("ztchat_migrate_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy = root.join(LEGACY_APP_IDENTIFIER);
+        let target = root.join("com.ztchat.desktop");
+        let legacy_store = sidecar_data_dir(&legacy).join("unified-store.json");
+        std::fs::create_dir_all(legacy_store.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_store, r#"{"version":1}"#).unwrap();
+
+        let resolved = migrate_legacy_data_dir_if_needed(target.clone());
+        assert_eq!(resolved, target);
+        assert!(sidecar_data_dir(&target).join("unified-store.json").is_file());
+        assert!(!legacy.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

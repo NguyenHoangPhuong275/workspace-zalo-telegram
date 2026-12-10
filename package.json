@@ -1,14 +1,17 @@
 {
-  "name": "zalo-telegram-hub",
+  "name": "ztchat",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:protected": "node scripts/build-protected.mjs",
+    "package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1",
     "tauri": "tauri",
-    "test:sidecar": "node --test sidecar/sidecar.test.mjs",
-    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"
+    "test:sidecar": "node --test sidecar/engine.test.mjs",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test": "pnpm test:sidecar && pnpm test:rust"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.10.0",
@@ -17,6 +20,8 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2.10.0",
     "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "javascript-obfuscator": "^5.12.0",
     "typescript": "^5.7.2",
     "vite": "^6.2.0"
   },

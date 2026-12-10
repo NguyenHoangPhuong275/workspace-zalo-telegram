@@ -2,7 +2,7 @@ import { EMOJI_CATEGORIES } from "../emoji";
 import { ICONS } from "../icons";
 import { activeConversation, activeTelegramAccountId, getLibraryForAccount, state } from "../state";
 import type { TelegramGifItem, TelegramLibraryState, TelegramStickerItem } from "../types";
-import { escapeHtml, initials, isVideoUrl } from "../utils";
+import { escapeHtml, getInitials, isVideoUrl } from "../utils";
 
 function renderStickerTileInner(st: TelegramStickerItem): string {
   if (st.mediaUrl) {
@@ -166,7 +166,7 @@ function renderTelegramStickerTab(
                   ? `<img class="pack-tab-img" src="${escapeHtml(s.thumbUrl)}" alt="" />`
                   : s.thumbDataUri
                     ? `<img class="pack-tab-img is-preview" src="${escapeHtml(s.thumbDataUri)}" alt="" />`
-                    : `<span class="pack-tab-fallback">${escapeHtml(initials(s.title))}</span>`
+                    : `<span class="pack-tab-fallback">${escapeHtml(getInitials(s.title))}</span>`
               }
             </button>
           `

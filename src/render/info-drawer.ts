@@ -2,7 +2,7 @@ import { ICONS } from "../icons";
 import { accountById, state } from "../state";
 import type { ChatInfoData, ChatMessage, Conversation, InfoDrawerTab, PinnedMessageItem } from "../types";
 import { escapeHtml, formatMembers, formatShortTime, isImageMedia, isVideoUrl } from "../utils";
-import { renderAvatar } from "./avatar";
+import { renderAvatarHtml } from "./avatar";
 
 function extractUrlsFromText(text: string): string[] {
   const matches = String(text || "").match(/https?:\/\/[^\s<>"']+/gi);
@@ -34,7 +34,7 @@ function renderMembersTab(conv: Conversation, members: ChatInfoData["members"], 
     .map(
       (m) => `
         <button class="info-member-row" data-action="${m.username ? "open-tg-username" : "copy-code"}" data-username="${escapeHtml(m.username)}" data-copy="${escapeHtml(m.name)}">
-          ${renderAvatar(m.name, m.avatar, conv.platform, { size: "sm", seed: m.id, showBadge: false })}
+          ${renderAvatarHtml(m.name, m.avatar, conv.platform, { size: "sm", seed: m.id, showBadge: false })}
           <div class="info-member-meta">
             <div class="info-member-name">${escapeHtml(m.name)}${m.isBot ? ` <span class="bot-badge">BOT</span>` : ""}</div>
             <div class="info-member-sub">${m.username ? `@${escapeHtml(m.username)}` : `ID: ${escapeHtml(m.id)}`}</div>
@@ -174,7 +174,7 @@ export function renderInfoDrawerHtml(conv: Conversation | undefined): string {
     </div>
     <div class="info-drawer-scroll">
       <div class="info-profile-card">
-        ${renderAvatar(conv.title, conv.avatar, conv.platform, { size: "lg", seed: conv.peerId, isOnline: Boolean(conv.isOnline) })}
+        ${renderAvatarHtml(conv.title, conv.avatar, conv.platform, { size: "lg", seed: conv.peerId, isOnline: Boolean(conv.isOnline) })}
         <div class="info-profile-name">
           <span>${escapeHtml(conv.title)}</span>
           ${conv.isVerified ? `<span class="verified-icon">${ICONS.verified}</span>` : ""}

@@ -3,10 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Zalo &amp; Telegram Chat Hub</title>
+    <title>ZTChat</title>
+    <link rel="icon" type="image/png" href="/src/assets/app-icon.png" />
     <script>
       try {
-        var t = localStorage.getItem("zt_hub_theme");
+        var t = localStorage.getItem("ztchat_theme") || localStorage.getItem("zt_hub_theme");
         if (t === "obsidian" || t === "midnight" || t === "daylight") {
           document.documentElement.setAttribute("data-theme", t);
         }
@@ -69,24 +70,8 @@
         width: 22px;
         height: 22px;
         border-radius: 6px;
-        background: #181b22;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        display: grid;
-        place-items: center;
-        font-family: "Cascadia Code", Consolas, monospace;
-        font-weight: 700;
-        font-size: 10px;
-        color: #eceff4;
-      }
-      html[data-theme="midnight"] .boot-mark {
-        background: #151e30;
-        border-color: rgba(148, 184, 255, 0.14);
-        color: #ebf1fc;
-      }
-      html[data-theme="daylight"] .boot-mark {
-        background: #ffffff;
-        border-color: rgba(15, 23, 42, 0.13);
-        color: #111827;
+        display: block;
+        object-fit: contain;
       }
       .boot-title {
         font-weight: 600;
@@ -196,8 +181,8 @@
       <div class="boot-shell">
         <div class="boot-header">
           <div class="boot-brand">
-            <div class="boot-mark">ZT</div>
-            <div class="boot-title">Chat Hub</div>
+            <img class="boot-mark" src="/src/assets/app-icon.png" alt="" width="22" height="22" />
+            <div class="boot-title">ZTChat</div>
           </div>
           <div class="boot-actions">
             <div class="boot-bar boot-bar-pill"></div>

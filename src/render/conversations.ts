@@ -2,7 +2,7 @@ import { ICONS } from "../icons";
 import { accountById, formatTypingText, state } from "../state";
 import type { Conversation, TelegramSearchResult } from "../types";
 import { escapeHtml, formatBadge, formatShortTime } from "../utils";
-import { renderAvatar } from "./avatar";
+import { renderAvatarHtml } from "./avatar";
 
 const SUB_FILTERS = ["all", "unread", "user", "group"] as const;
 
@@ -144,7 +144,7 @@ function renderConversationItem(c: Conversation, showAccountTag: boolean, hasQue
   return `
     <button class="conv-item ${isActive ? "active" : ""}" data-platform="${c.platform}" data-action="select-conv" data-conv-id="${convId}">
       <span class="conv-active-bar"></span>
-      ${renderAvatar(c.title, c.avatar, c.platform, { size: "lg", seed: c.peerId, isOnline: Boolean(c.isOnline) })}
+      ${renderAvatarHtml(c.title, c.avatar, c.platform, { size: "lg", seed: c.peerId, isOnline: Boolean(c.isOnline) })}
       <div class="conv-body">
         <div class="conv-top-row">
           <span class="conv-title-wrap">
@@ -172,7 +172,7 @@ function renderRemoteMatchItem(r: TelegramSearchResult): string {
       data-account-id="${escapeHtml(r.accountId)}"
       data-peer-id="${escapeHtml(r.peerId)}"
     >
-      ${renderAvatar(r.title, r.avatar, "telegram", { size: "lg", seed: r.peerId, isOnline: false })}
+      ${renderAvatarHtml(r.title, r.avatar, "telegram", { size: "lg", seed: r.peerId, isOnline: false })}
       <div class="conv-body">
         <div class="conv-top-row">
           <span class="conv-title-wrap">

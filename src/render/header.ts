@@ -1,9 +1,10 @@
+import appIconUrl from "../assets/app-icon.png";
 import { ICONS } from "../icons";
 import { soundEngine } from "../sound";
 import { accountById, state } from "../state";
 import type { AppTheme } from "../types";
-import { escapeHtml, formatBadge, statusLabel } from "../utils";
-import { renderAvatar } from "./avatar";
+import { escapeHtml, formatBadge, formatAccountStatus } from "../utils";
+import { renderAvatarHtml } from "./avatar";
 
 function computeUnreadCounts() {
   let zaloUnread = 0;
@@ -37,8 +38,8 @@ export function renderHeaderBrandHtml(): string {
 
   return `
     <div class="brand-cluster">
-      <span class="brand-mark" aria-hidden="true">ZT</span>
-      <span class="brand-title">Chat Hub</span>
+      <img class="brand-logo" src="${appIconUrl}" alt="" width="22" height="22" draggable="false" />
+      <span class="brand-title">ZTChat</span>
       <span class="brand-sep" aria-hidden="true">·</span>
       <span class="brand-status ${onlineCount > 0 ? "online" : ""}" title="${onlineCount}/${total} tài khoản trực tuyến">${statusText}</span>
     </div>
@@ -176,14 +177,14 @@ function renderAccountDropdownMenuHtml(onlineCount: number): string {
             const accId = escapeHtml(acc.id);
             return `
               <div class="account-dropdown-item ${isActive ? "active" : ""}" data-action="select-account" data-account-id="${accId}">
-                ${renderAvatar(acc.label, acc.avatar, acc.platform, { seed: acc.id, isOnline: acc.status === "online" })}
+                ${renderAvatarHtml(acc.label, acc.avatar, acc.platform, { seed: acc.id, isOnline: acc.status === "online" })}
                 <div class="account-meta">
                   <div class="account-name-row">
                     <span class="account-name" title="${escapeHtml(acc.displayName)}">${escapeHtml(acc.label)}</span>
                     ${isActive ? `<span class="account-active-check">${ICONS.check}</span>` : ""}
                   </div>
-                  <div class="account-sub" title="${escapeHtml(acc.error || statusLabel(acc.status))}">
-                    ${escapeHtml(acc.error ? "Lỗi phiên" : statusLabel(acc.status))} · ${acc.conversationCount} chat
+                  <div class="account-sub" title="${escapeHtml(acc.error || formatAccountStatus(acc.status))}">
+                    ${escapeHtml(acc.error ? "Lỗi phiên" : formatAccountStatus(acc.status))} · ${acc.conversationCount} chat
                   </div>
                 </div>
                 <div class="account-actions">
@@ -317,7 +318,7 @@ export function renderHeaderRightHtml(): string {
   let triggerVisual = "";
   let triggerLabel = "";
   if (selectedAcc) {
-    triggerVisual = renderAvatar(selectedAcc.label, selectedAcc.avatar, selectedAcc.platform, {
+    triggerVisual = renderAvatarHtml(selectedAcc.label, selectedAcc.avatar, selectedAcc.platform, {
       size: "xs",
       seed: selectedAcc.id,
       isOnline: selectedAcc.status === "online",
@@ -328,7 +329,7 @@ export function renderHeaderRightHtml(): string {
     const stack = state.accounts
       .slice(0, 3)
       .map((acc) =>
-        renderAvatar(acc.label, acc.avatar, acc.platform, {
+        renderAvatarHtml(acc.label, acc.avatar, acc.platform, {
           size: "xs",
           seed: acc.id,
           isOnline: false,

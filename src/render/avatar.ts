@@ -1,7 +1,7 @@
 import { peerPalette } from "../emoji";
 import { ICONS } from "../icons";
 import type { Platform } from "../types";
-import { escapeHtml, initials } from "../utils";
+import { escapeHtml, getInitials } from "../utils";
 
 export interface AvatarOptions {
   size?: "xs" | "sm" | "md" | "lg" | "default";
@@ -10,7 +10,7 @@ export interface AvatarOptions {
   showBadge?: boolean;
 }
 
-export function renderAvatar(
+export function renderAvatarHtml(
   title: string,
   avatarUrl: string,
   platform: Platform | null,
@@ -27,7 +27,7 @@ export function renderAvatar(
   return `
     <div class="avatar${sizeClass}">
       <div class="avatar-inner" style="--avatar-bg:${pal.bg}">
-        <span class="avatar-initials">${escapeHtml(initials(title))}</span>
+        <span class="avatar-getInitials">${escapeHtml(getInitials(title))}</span>
         ${imgTag}
       </div>
       ${isOnline ? `<span class="online-ring"></span>` : ""}

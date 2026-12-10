@@ -1,18 +1,22 @@
 [package]
-name = "zalo-telegram-hub"
-version = "0.1.0"
-description = "Unified Zalo and Telegram desktop hub using Tauri v2 and WebView2"
-authors = ["Workspace"]
+name = "ztchat"
+version = "1.0.0"
+description = "ZTChat - Unified Zalo & Telegram desktop client"
+authors = ["ZTChat"]
 edition = "2021"
-default-run = "zalo-telegram-hub"
+default-run = "ZTChat"
 
 [lib]
-name = "zalo_telegram_hub_lib"
+name = "ztchat_lib"
 crate-type = ["rlib"]
 
 [[bin]]
-name = "zalo-telegram-hub"
+name = "ZTChat"
 path = "src/main.rs"
+
+[features]
+default = []
+protected = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -22,6 +26,7 @@ tauri = { version = "2", features = ["unstable"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
+aes-gcm = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -31,6 +36,8 @@ windows-sys = { version = "0.59", features = [
 
 [profile.release]
 debug = false
-lto = "thin"
+opt-level = "s"
+lto = true
 codegen-units = 1
+panic = "abort"
 strip = true

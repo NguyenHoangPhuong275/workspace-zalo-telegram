@@ -1,10 +1,11 @@
 use crate::commands::open_url_with_os;
 use crate::config::{
     browser_args_for_ui, is_allowed_telegram_url, is_debug_enabled, is_valid_webview_account_id,
-    media_cache_dir, profile_id_for_account, shared_webview_data_dir, DEFAULT_WINDOW_HEIGHT,
-    DEFAULT_WINDOW_WIDTH, MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, SHELL_PROFILE_ID,
-    SHELL_WEBVIEW_LABEL, TELEGRAM_WEB_URL,
+    media_cache_dir, profile_id_for_account, shared_webview_data_dir, APP_NAME,
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAIN_WINDOW_LABEL, MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH, SHELL_PROFILE_ID, SHELL_WEBVIEW_LABEL, TELEGRAM_WEB_URL,
 };
+use crate::crypto::load_telegram_bridge_script;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -15,9 +16,6 @@ use tauri::{
     Window, WindowEvent,
 };
 use url::Url;
-
-/// Headless background protocol bridge for Telegram WebA (extracted from Rust source).
-const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = include_str!("telegram_bridge.js");
 
 /// Theme background matching `#0e1621` in `index.html` and `src/styles.css`.
 const APP_BG_COLOR: Color = Color(14, 22, 33, 255);
@@ -67,7 +65,7 @@ pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), St
     app.manage(host_state);
 
     let window = WindowBuilder::new(app, MAIN_WINDOW_LABEL)
-        .title("Zalo & Telegram Chat Hub")
+        .title(APP_NAME)
         .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
         .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         .center()
@@ -173,9 +171,13 @@ pub fn ensure_telegram_webview(
     let tg_url = Url::parse(TELEGRAM_WEB_URL).map_err(|e| e.to_string())?;
     let acc_for_nav = account_id.to_string();
     let debug_flag = if is_debug_enabled() { "true" } else { "false" };
-    let init_script = TELEGRAM_BRIDGE_INIT_SCRIPT
+    let bridge_src = load_telegram_bridge_script()?
         .replace("__ACCOUNT_ID__", account_id)
         .replace("__DEBUG_ENABLED__", debug_flag);
+    let account_json = serde_json::to_string(account_id).map_err(|e| e.to_string())?;
+    let init_script = format!(
+        "window.__ZT_BRIDGE_CFG__={{accountId:{account_json},debug:{debug_flag}}};\n{bridge_src}"
+    );
 
     let mut builder = WebviewBuilder::new(account_id, WebviewUrl::External(tg_url))
         .background_color(APP_BG_COLOR)

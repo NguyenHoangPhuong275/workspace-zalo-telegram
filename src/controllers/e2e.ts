@@ -2,9 +2,9 @@ import { getE2eAction } from "../api";
 import { ALL_REGIONS, applyAppTheme, scheduleRender, showToast, state } from "../state";
 import type { AppTheme } from "../types";
 import { isImageMedia } from "../utils";
-import { openAddModal, startTelegramQr } from "./account-flows";
-import { fetchChatInfoForConv, selectConversation } from "./conv-actions";
-import { patchTypingInPlace } from "./dom-helpers";
+import { openAddAccountModal, startTelegramQr } from "./accounts";
+import { fetchChatInfo, selectConversation } from "./conversations";
+import { patchTypingInPlace } from "./dom";
 import { openLightbox } from "./lightbox";
 import { openMediaDrawer, triggerGifSearch } from "./media";
 
@@ -17,9 +17,9 @@ export async function runE2eActionIfRequested() {
       state.accountMenuOpen = true;
       scheduleRender({ header: true });
     } else if (e2e === "open_tg_modal") {
-      openAddModal("telegram");
+      openAddAccountModal("telegram");
     } else if (e2e === "open_tg_direct_qr") {
-      openAddModal("telegram");
+      openAddAccountModal("telegram");
       await startTelegramQr();
     } else if (
       e2e === "select_first_tg_conv" ||
@@ -83,7 +83,7 @@ export async function runE2eActionIfRequested() {
         window.setTimeout(() => {
           state.infoDrawerOpen = true;
           state.infoDrawerTab = "members";
-          fetchChatInfoForConv(target);
+          fetchChatInfo(target);
           scheduleRender({ chatHeader: true, infoDrawer: true });
         }, 4500);
       }
@@ -160,7 +160,7 @@ export async function runE2eActionIfRequested() {
           window.setTimeout(() => {
             state.infoDrawerOpen = true;
             state.infoDrawerTab = "members";
-            fetchChatInfoForConv(target);
+            fetchChatInfo(target);
             state.typingByConv[target.id] = [
               { senderId: "demo_1", senderName: "Gau Sama", actionType: "typing", expiresAt: Date.now() + 25000 },
             ];

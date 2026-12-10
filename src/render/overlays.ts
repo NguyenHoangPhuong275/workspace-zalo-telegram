@@ -1,7 +1,7 @@
 import { ICONS } from "../icons";
 import { accountById, state } from "../state";
 import { escapeHtml } from "../utils";
-import { renderAvatar } from "./avatar";
+import { renderAvatarHtml } from "./avatar";
 
 const LIGHTBOX_TIME_FMT = new Intl.DateTimeFormat("vi-VN", {
   hour: "2-digit",
@@ -64,7 +64,7 @@ function renderForwardModal(): string {
                 const checked = selSet.has(c.id);
                 return `
                   <button class="forward-item ${checked ? "selected" : ""}" data-action="toggle-forward-target" data-conv-id="${escapeHtml(c.id)}">
-                    ${renderAvatar(c.title, c.avatar, c.platform, { size: "sm", seed: c.peerId })}
+                    ${renderAvatarHtml(c.title, c.avatar, c.platform, { size: "sm", seed: c.peerId })}
                     <div class="forward-item-meta">
                       <div class="forward-item-title">${escapeHtml(c.title)}</div>
                       <div class="forward-item-sub">${c.platform === "zalo" ? "Zalo" : "Telegram"}${acc ? ` · ${escapeHtml(acc.label)}` : ""}</div>

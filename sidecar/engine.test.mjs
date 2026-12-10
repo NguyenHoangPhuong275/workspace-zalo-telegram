@@ -17,14 +17,14 @@ import {
   setBoundedMapEntry,
   toNonNegNumber,
 } from "./store.mjs";
-import { imageMetadataGetter, parseImageDimensions } from "./image-meta.mjs";
-import { TelegramSyncController } from "./telegram-sync.mjs";
+import { imageMetadataGetter, parseImageDimensions } from "./zalo-codec.mjs";
+import { TelegramSyncController } from "./telegram.mjs";
 import {
   ZaloAdapter,
   extractZaloMessagePayload,
   zaloIconToEmoji,
   emojiToZaloIcon,
-} from "./zalo-adapter.mjs";
+} from "./zalo.mjs";
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "zalo-tg-sidecar-test-"));
@@ -358,7 +358,7 @@ test("UnifiedStore persists Telegram bot inline keyboards, reply keyboards, enti
 
 test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo QR generation + cancel", async () => {
   const dir = makeTempDir();
-  const child = spawn(process.execPath, [path.resolve("sidecar/server.mjs"), "--data-dir", dir, "--no-auto-reconnect"], {
+  const child = spawn(process.execPath, [path.resolve("sidecar/engine.mjs"), "--data-dir", dir, "--no-auto-reconnect"], {
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -699,7 +699,7 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
   }
 });
 
-test("image-meta parses PNG/GIF/JPEG/WebP dimensions, streams large JPEG headers, and guards icon maps", async () => {
+test("zalo-codec parses PNG/GIF/JPEG/WebP dimensions, streams large JPEG headers, and guards icon maps", async () => {
   // Prototype keys must never collide with icon lookup maps
   assert.equal(zaloIconToEmoji("toString"), "toString");
   assert.equal(zaloIconToEmoji("constructor"), "constructor");

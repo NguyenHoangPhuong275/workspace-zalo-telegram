@@ -19,7 +19,8 @@ export interface SoundSettings {
   playInteractions: boolean;
 }
 
-const STORAGE_KEY = "zt_sound_settings_v1";
+const STORAGE_KEY = "ztchat_sound_v1";
+const LEGACY_STORAGE_KEY = "zt_sound_settings_v1";
 
 const DEFAULT_SETTINGS: SoundSettings = {
   enabled: true,
@@ -31,7 +32,7 @@ const DEFAULT_SETTINGS: SoundSettings = {
 
 function loadSettings(): SoundSettings {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
     const p = JSON.parse(raw);
     return {
