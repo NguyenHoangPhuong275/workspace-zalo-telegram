@@ -147,6 +147,63 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     assert.equal(tgMeta.account.status, "online");
     assert.equal(tgMeta.account.unreadTotal, 3);
 
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "sync_snapshot",
+        selfUser: { id: "9001", displayName: "Tele User", phone: "+84909999999" },
+        conversations: [
+          {
+            peerId: "777000",
+            threadType: "user",
+            title: "Telegram",
+            lastMessageText: "Login code",
+            lastMessageAt: 1700000005000,
+            lastMessageSender: "Telegram",
+            unreadCount: 2,
+            pinned: true,
+          },
+        ],
+        messages: [
+          {
+            id: "101",
+            peerId: "777000",
+            senderId: "777000",
+            senderName: "Telegram",
+            isSelf: false,
+            text: "Login code",
+            timestamp: 1700000005000,
+          },
+        ],
+      },
+    });
+
+    const syncedState = await rpc("get_state");
+    assert.equal(syncedState.conversations.length, 1);
+    assert.equal(syncedState.conversations[0].platform, "telegram");
+    assert.equal(syncedState.conversations[0].unreadCount, 2);
+    const tgAccAfter = syncedState.accounts.find((a) => a.id === tgWeb.account.id);
+    assert.equal(tgAccAfter.conversationCount, 1);
+    assert.equal(tgAccAfter.unreadTotal, 2);
+
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: {
+        kind: "new_message",
+        message: {
+          id: "102",
+          peerId: "777000",
+          senderId: "777000",
+          senderName: "Telegram",
+          isSelf: false,
+          text: "New alert",
+          timestamp: 1700000009000,
+        },
+      },
+    });
+    const msgsAfter = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
+    assert.equal(msgsAfter.messages.length, 2);
+
     const qrStart = await rpc("zalo_start_qr", { label: "Zalo Test" });
     assert.ok(qrStart.flowId.startsWith("zalo_qr_"));
 

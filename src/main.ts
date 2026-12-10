@@ -217,13 +217,16 @@ async function loadInitialState() {
     const res = await bridgeCall<BridgeStateResponse>("get_state");
     state.accounts = res.accounts || [];
     state.conversations = res.conversations || [];
-    // Pre-initialize saved embedded Telegram WebView sessions in the background
-    for (const acc of state.accounts) {
-      if (acc.mode === "webview") {
-        invoke("ensure_account_webview", { accountId: acc.id }).catch(() => {});
-      }
-    }
     render();
+    // Defer background Telegram sync session startup so the main UI renders instantaneously
+    const webAccounts = state.accounts.filter((a) => a.mode === "webview").map((a) => a.id);
+    if (webAccounts.length > 0) {
+      window.setTimeout(() => {
+        for (const id of webAccounts) {
+          invoke("ensure_account_webview", { accountId: id }).catch(() => {});
+        }
+      }, 750);
+    }
   } catch (err) {
     showToast(`Lỗi tải dữ liệu bridge: ${String(err)}`);
   }
@@ -263,9 +266,22 @@ async function selectConversation(convId: string) {
     });
     state.messagesByConv[convId] = res.messages || [];
     const conv = state.conversations.find((c) => c.id === convId);
+    if (conv?.platform === "telegram") {
+      invoke("telegram_fetch_history", {
+        accountId: conv.accountId,
+        peerId: conv.peerId,
+        limit: 50,
+      }).catch(() => {});
+    }
     if (conv && conv.unreadCount > 0) {
       const readRes = await bridgeCall<{ conversation: Conversation | null }>("mark_read", { convId });
       if (readRes.conversation) upsertConversationLocal(readRes.conversation);
+      if (conv.platform === "telegram") {
+        invoke("telegram_mark_read", {
+          accountId: conv.accountId,
+          peerId: conv.peerId,
+        }).catch(() => {});
+      }
     }
   } catch (err) {
     showToast(`Không tải được lịch sử tin nhắn: ${String(err)}`);
@@ -289,16 +305,26 @@ async function sendCurrentMessage() {
   const text = (state.draftByConv[convId] || "").trim();
   if (!text) return;
 
+  const conv = state.conversations.find((c) => c.id === convId);
   state.sendingMessage = true;
   render();
   try {
-    const res = await bridgeCall<{ message: ChatMessage; conversation: Conversation }>("send_message", {
-      convId,
-      text,
-    });
-    state.draftByConv[convId] = "";
-    if (res.message) appendMessageLocal(res.message);
-    if (res.conversation) upsertConversationLocal(res.conversation);
+    if (conv?.platform === "telegram") {
+      await invoke("telegram_send_message", {
+        accountId: conv.accountId,
+        peerId: conv.peerId,
+        text,
+      });
+      state.draftByConv[convId] = "";
+    } else {
+      const res = await bridgeCall<{ message: ChatMessage; conversation: Conversation }>("send_message", {
+        convId,
+        text,
+      });
+      state.draftByConv[convId] = "";
+      if (res.message) appendMessageLocal(res.message);
+      if (res.conversation) upsertConversationLocal(res.conversation);
+    }
   } catch (err) {
     showToast(`Gửi tin thất bại: ${String(err)}`);
   } finally {
@@ -455,12 +481,39 @@ function handleBridgePush(push: BridgePushEvent) {
       }
       break;
     }
+    case "messages_updated": {
+      const p = push.payload as { convId: string; messages: ChatMessage[] };
+      if (p?.convId && Array.isArray(p.messages)) {
+        state.messagesByConv[p.convId] = p.messages;
+        state.loadingMessages = false;
+        render();
+        if (state.selectedConvId === p.convId) {
+          scrollMessagesToBottom();
+        }
+      }
+      break;
+    }
+    case "telegram_qr_authenticated": {
+      const p = push.payload as { accountId: string };
+      if (p?.accountId && state.activeWebviewAccountId === p.accountId) {
+        state.selectedAccountId = null;
+        setActiveEmbeddedAccount(null).catch(() => {});
+        showToast("Đã đăng nhập Telegram! Đang gộp hội thoại vào Hộp thư chung...");
+      }
+      break;
+    }
     case "message_new": {
       const p = push.payload as { message: ChatMessage; conversation: Conversation };
       if (p.message) appendMessageLocal(p.message);
       if (p.conversation) {
         if (state.selectedConvId === p.conversation.id && p.conversation.unreadCount > 0) {
           bridgeCall("mark_read", { convId: p.conversation.id }).catch(() => {});
+          if (p.conversation.platform === "telegram") {
+            invoke("telegram_mark_read", {
+              accountId: p.conversation.accountId,
+              peerId: p.conversation.peerId,
+            }).catch(() => {});
+          }
           p.conversation.unreadCount = 0;
         }
         upsertConversationLocal(p.conversation);
@@ -499,17 +552,17 @@ function renderAvatar(title: string, avatarUrl: string, platform: Platform): str
 
 function renderRail(): string {
   const convUnread = state.conversations.reduce((s, c) => s + (c.unreadCount || 0), 0);
-  const webviewUnread = state.accounts
-    .filter((a) => a.mode === "webview")
+  const webviewOnlyUnread = state.accounts
+    .filter((a) => a.mode === "webview" && (a.conversationCount || 0) === 0)
     .reduce((s, a) => s + (a.unreadTotal || 0), 0);
-  const totalUnread = convUnread + webviewUnread;
+  const totalUnread = convUnread + webviewOnlyUnread;
   const zaloUnread = state.conversations
     .filter((c) => c.platform === "zalo")
     .reduce((s, c) => s + (c.unreadCount || 0), 0);
   const tgUnread =
     state.conversations
       .filter((c) => c.platform === "telegram")
-      .reduce((s, c) => s + (c.unreadCount || 0), 0) + webviewUnread;
+      .reduce((s, c) => s + (c.unreadCount || 0), 0) + webviewOnlyUnread;
   const onlineCount = state.accounts.filter((a) => a.status === "online").length;
 
   const accountCards =
@@ -526,6 +579,12 @@ function renderRail(): string {
       : state.accounts
           .map((acc) => {
             const isActive = state.selectedAccountId === acc.id;
+            const subText =
+              acc.conversationCount > 0
+                ? `${acc.conversationCount} chat`
+                : acc.mode === "webview"
+                  ? "Quét QR / Đồng bộ"
+                  : "0 chat";
             return `
               <div class="account-card ${isActive ? "active" : ""}" data-action="select-account" data-account-id="${escapeHtml(acc.id)}">
                 ${renderAvatar(acc.label, acc.avatar, acc.platform)}
@@ -535,11 +594,12 @@ function renderRail(): string {
                     <span class="account-name" title="${escapeHtml(acc.displayName)}">${escapeHtml(acc.label)}</span>
                   </div>
                   <div class="account-sub" title="${escapeHtml(acc.error || statusLabel(acc.status))}">
-                    ${escapeHtml(acc.error ? "Lỗi phiên" : statusLabel(acc.status))} · ${acc.mode === "webview" ? "QR trực tiếp" : `${acc.conversationCount} chat`}
+                    ${escapeHtml(acc.error ? "Lỗi phiên" : statusLabel(acc.status))} · ${escapeHtml(subText)}
                   </div>
                 </div>
                 <div class="account-actions">
                   ${acc.unreadTotal > 0 ? `<span class="count-badge unread">${acc.unreadTotal}</span>` : ""}
+                  ${acc.mode === "webview" ? `<button class="icon-btn" title="Mở khung Telegram gốc / Quét QR" data-action="open-tg-webview" data-account-id="${escapeHtml(acc.id)}">⊞</button>` : ""}
                   <button class="icon-btn" title="${acc.status === "online" ? "Đồng bộ lại" : "Kết nối lại"}" data-action="sync-or-reconnect" data-account-id="${escapeHtml(acc.id)}">↻</button>
                   <button class="icon-btn danger" title="Gỡ tài khoản" data-action="remove-account" data-account-id="${escapeHtml(acc.id)}">×</button>
                 </div>
@@ -790,6 +850,7 @@ function renderChatPane(): string {
         </div>
         <div class="chat-header-actions">
           ${tagEditorHtml}
+          ${conv.platform === "telegram" ? `<button class="btn-secondary" data-action="open-tg-webview" data-account-id="${escapeHtml(conv.accountId)}" title="Mở giao diện Telegram đầy đủ">Mở khung Telegram</button>` : ""}
           <button class="btn-secondary" data-action="refresh-messages" title="Tải lại tin nhắn">↻</button>
         </div>
       </header>
@@ -1039,9 +1100,9 @@ function bindEvents() {
         state.selectedAccountId = null;
         state.railView = view;
         if (view === "telegram") {
-          const hasProtoTg = state.conversations.some((c) => c.platform === "telegram");
+          const hasSyncedTg = state.conversations.some((c) => c.platform === "telegram");
           const firstWebTg = state.accounts.find((a) => a.platform === "telegram" && a.mode === "webview");
-          if (!hasProtoTg && firstWebTg) {
+          if (!hasSyncedTg && firstWebTg) {
             state.selectedAccountId = firstWebTg.id;
             await setActiveEmbeddedAccount(firstWebTg.id);
             break;
@@ -1053,7 +1114,7 @@ function bindEvents() {
       case "select-account": {
         const id = target.dataset.accountId || null;
         const acc = id ? accountById(id) : undefined;
-        if (acc?.mode === "webview") {
+        if (acc?.mode === "webview" && (acc.conversationCount || 0) === 0) {
           if (state.activeWebviewAccountId === acc.id) {
             state.selectedAccountId = null;
             await setActiveEmbeddedAccount(null);
@@ -1064,6 +1125,19 @@ function bindEvents() {
         } else {
           state.selectedAccountId = state.selectedAccountId === id ? null : id;
           await setActiveEmbeddedAccount(null);
+        }
+        break;
+      }
+      case "open-tg-webview": {
+        ev.stopPropagation();
+        const accountId = target.dataset.accountId;
+        if (!accountId) break;
+        if (state.activeWebviewAccountId === accountId) {
+          state.selectedAccountId = null;
+          await setActiveEmbeddedAccount(null);
+        } else {
+          state.selectedAccountId = accountId;
+          await setActiveEmbeddedAccount(accountId);
         }
         break;
       }
@@ -1085,8 +1159,8 @@ function bindEvents() {
         if (!accountId) break;
         const acc = accountById(accountId);
         if (acc?.mode === "webview") {
-          invoke("reload_account_webview", { accountId }).catch(() => {});
-          showToast(`Đang tải lại ${acc.label}...`);
+          invoke("telegram_sync_account", { accountId }).catch(() => {});
+          showToast(`Đang đồng bộ hội thoại ${acc.label}...`);
           break;
         }
         try {

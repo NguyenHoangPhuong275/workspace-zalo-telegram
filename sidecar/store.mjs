@@ -104,10 +104,13 @@ export class UnifiedStore {
     const convUnread = Object.values(this.state.conversations)
       .filter((c) => c.accountId === acc.id)
       .reduce((sum, c) => sum + (c.unreadCount || 0), 0);
-    const unreadTotal = mode === "webview" ? Number(acc.unreadOverride || 0) : convUnread;
     const conversationCount = Object.values(this.state.conversations).filter(
       (c) => c.accountId === acc.id
     ).length;
+    const unreadTotal =
+      mode === "webview" && conversationCount === 0
+        ? Number(acc.unreadOverride || 0)
+        : convUnread;
 
     return {
       id: acc.id,
@@ -257,6 +260,47 @@ export class UnifiedStore {
 
     this.scheduleSave();
     return { message: normalized, conversation: conv, isNew };
+  }
+
+  mergeHistoryMessage(msg) {
+    const convId = msg.convId || this.makeConvId(msg.accountId, msg.peerId);
+    const list = this.state.messages[convId] || [];
+    const idx = list.findIndex((m) => String(m.id) === String(msg.id));
+    const normalized = {
+      id: String(msg.id),
+      convId,
+      accountId: msg.accountId,
+      platform: msg.platform,
+      peerId: String(msg.peerId),
+      senderId: String(msg.senderId || ""),
+      senderName: msg.senderName || "",
+      isSelf: Boolean(msg.isSelf),
+      text: msg.text || "",
+      mediaType: msg.mediaType || null,
+      mediaUrl: msg.mediaUrl || null,
+      timestamp: Number(msg.timestamp || Date.now()),
+      replyToId: msg.replyToId ? String(msg.replyToId) : null,
+      status: msg.status || "delivered",
+    };
+    if (idx === -1) {
+      list.push(normalized);
+      list.sort((a, b) => a.timestamp - b.timestamp);
+      if (list.length > MAX_MESSAGES_PER_CONV) {
+        list.splice(0, list.length - MAX_MESSAGES_PER_CONV);
+      }
+      this.state.messages[convId] = list;
+    } else {
+      list[idx] = { ...list[idx], ...normalized };
+    }
+    const existingConv = this.state.conversations[convId];
+    if (existingConv && normalized.timestamp >= (existingConv.lastMessageAt || 0)) {
+      const previewText = normalized.text || (normalized.mediaType ? `[${normalized.mediaType}]` : "");
+      if (previewText) existingConv.lastMessageText = previewText;
+      existingConv.lastMessageAt = normalized.timestamp;
+      existingConv.lastMessageSender = normalized.isSelf ? "Bạn" : normalized.senderName;
+    }
+    this.scheduleSave();
+    return normalized;
   }
 
   getMessages(convId) {

@@ -5,8 +5,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 #[cfg(windows)]
@@ -240,6 +240,80 @@ impl SidecarManager {
 impl Drop for SidecarManager {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+pub struct SidecarState {
+    slot: Mutex<Option<Result<Arc<SidecarManager>, String>>>,
+    cvar: Condvar,
+}
+
+impl SidecarState {
+    pub fn spawn_in_background(
+        node_bin: PathBuf,
+        script_path: PathBuf,
+        data_dir: PathBuf,
+        no_auto_reconnect: bool,
+        app_handle: Option<AppHandle>,
+    ) -> Arc<Self> {
+        let state = Arc::new(Self {
+            slot: Mutex::new(None),
+            cvar: Condvar::new(),
+        });
+        let state_bg = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("sidecar-boot".into())
+            .spawn(move || {
+                let res = SidecarManager::spawn(
+                    &node_bin,
+                    &script_path,
+                    &data_dir,
+                    no_auto_reconnect,
+                    app_handle,
+                )
+                .map(Arc::new);
+                if let Ok(mut guard) = state_bg.slot.lock() {
+                    *guard = Some(res);
+                    state_bg.cvar.notify_all();
+                }
+            })
+            .ok();
+        state
+    }
+
+    pub fn get(&self, timeout: Duration) -> Result<Arc<SidecarManager>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .slot
+            .lock()
+            .map_err(|_| "Sidecar state lock poisoned".to_string())?;
+        while guard.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("Hết thời gian chờ khởi tạo tiến trình sidecar.".into());
+            }
+            let (next_guard, wait_res) = self
+                .cvar
+                .wait_timeout(guard, deadline - now)
+                .map_err(|_| "Sidecar condvar poisoned".to_string())?;
+            guard = next_guard;
+            if wait_res.timed_out() && guard.is_none() {
+                return Err("Hết thời gian chờ khởi tạo tiến trình sidecar.".into());
+            }
+        }
+        match guard.as_ref() {
+            Some(Ok(mgr)) => Ok(Arc::clone(mgr)),
+            Some(Err(err)) => Err(err.clone()),
+            None => Err("Sidecar chưa sẵn sàng.".into()),
+        }
+    }
+
+    pub fn shutdown_if_ready(&self) {
+        if let Ok(guard) = self.slot.lock() {
+            if let Some(Ok(ref mgr)) = *guard {
+                mgr.shutdown();
+            }
+        }
     }
 }
 

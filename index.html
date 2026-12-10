@@ -4,9 +4,85 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Zalo &amp; Telegram Chat Hub</title>
+    <style>
+      html, body, #app {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0d1014;
+        color: #e6edf3;
+        font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        font-size: 13px;
+      }
+      .boot-shell {
+        display: grid;
+        grid-template-columns: 244px 324px 1fr;
+        width: 100%;
+        height: 100%;
+      }
+      .boot-col {
+        border-right: 1px solid rgba(255, 255, 255, 0.06);
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .boot-brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .boot-mark {
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        background: #1a212c;
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        display: grid;
+        place-items: center;
+        font-family: "Cascadia Code", Consolas, monospace;
+        font-weight: 700;
+        font-size: 11px;
+      }
+      .boot-bar {
+        height: 32px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.035);
+      }
+      .boot-center {
+        display: grid;
+        place-items: center;
+        color: #6f7c8c;
+        font-size: 12.5px;
+      }
+    </style>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div class="boot-shell">
+        <div class="boot-col">
+          <div class="boot-brand">
+            <div class="boot-mark">ZT</div>
+            <div>
+              <div style="font-weight:600;font-size:13.5px">Chat Hub</div>
+              <div style="font-size:11px;color:#6f7c8c">Đang tải phiên...</div>
+            </div>
+          </div>
+          <div class="boot-bar"></div>
+          <div class="boot-bar"></div>
+          <div class="boot-bar"></div>
+        </div>
+        <div class="boot-col">
+          <div style="font-weight:600;font-size:13.5px">Tất cả hội thoại</div>
+          <div class="boot-bar"></div>
+          <div class="boot-bar" style="height:54px"></div>
+          <div class="boot-bar" style="height:54px"></div>
+        </div>
+        <div class="boot-center">Đang khởi tạo không gian hội thoại Zalo &amp; Telegram...</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

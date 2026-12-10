@@ -114,6 +114,7 @@ async function dispatch(method, params = {}) {
         id,
         platform: "telegram",
         mode: "webview",
+        customLabel: Boolean(rawLabel),
         label,
         displayName: label,
         status: "connecting",
@@ -121,6 +122,146 @@ async function dispatch(method, params = {}) {
       });
       emitEvent("account_updated", account);
       return { account };
+    }
+
+    case "telegram_webview_sync": {
+      const accountId = String(params.accountId || "");
+      const data = params.data && typeof params.data === "object" ? params.data : {};
+      const acc = store.getAccount(accountId);
+      if (!acc || acc.platform !== "telegram") return { ok: false };
+
+      switch (data.kind) {
+        case "auth_state": {
+          if (data.state === "wait_qr") {
+            acc.status = "connecting";
+            store.scheduleSave();
+            emitEvent("account_updated", store.toPublicAccount(acc));
+          } else if (data.state === "ready") {
+            acc.status = "online";
+            acc.error = null;
+            acc.lastSyncAt = Date.now();
+            store.scheduleSave();
+            emitEvent("account_updated", store.toPublicAccount(acc));
+            emitEvent("telegram_qr_authenticated", { accountId });
+          }
+          return { ok: true };
+        }
+
+        case "sync_snapshot": {
+          if (data.selfUser && typeof data.selfUser === "object") {
+            if (data.selfUser.displayName) {
+              acc.displayName = String(data.selfUser.displayName);
+              if (!acc.customLabel && (acc.label === "Telegram" || /^Telegram #\d+$/.test(acc.label || ""))) {
+                acc.label = acc.displayName;
+              }
+            }
+            if (data.selfUser.id) acc.externalUserId = String(data.selfUser.id);
+            if (data.selfUser.phone) acc.phone = String(data.selfUser.phone);
+          }
+          acc.status = "online";
+          acc.error = null;
+          acc.lastSyncAt = Date.now();
+
+          if (Array.isArray(data.conversations)) {
+            for (const c of data.conversations) {
+              if (!c || !c.peerId) continue;
+              store.upsertConversation({
+                accountId,
+                platform: "telegram",
+                peerId: String(c.peerId),
+                threadType: c.threadType || "user",
+                title: c.title || String(c.peerId),
+                avatar: c.avatar || "",
+                lastMessageText: c.lastMessageText !== undefined ? String(c.lastMessageText) : undefined,
+                lastMessageAt: Number(c.lastMessageAt || 0),
+                lastMessageSender: c.lastMessageSender !== undefined ? String(c.lastMessageSender) : undefined,
+                unreadCount: c.unreadCount !== undefined ? Number(c.unreadCount) : undefined,
+                pinned: c.pinned !== undefined ? Boolean(c.pinned) : undefined,
+              });
+            }
+          }
+
+          if (Array.isArray(data.messages)) {
+            for (const m of data.messages) {
+              if (!m || !m.peerId || m.id === undefined) continue;
+              store.mergeHistoryMessage({
+                ...m,
+                accountId,
+                platform: "telegram",
+                peerId: String(m.peerId),
+              });
+            }
+          }
+
+          store.scheduleSave();
+          emitEvent("account_updated", store.toPublicAccount(acc));
+          emitEvent("conversations_updated", { conversations: store.listConversations() });
+          return { ok: true };
+        }
+
+        case "history_batch": {
+          const peerId = String(data.peerId || "");
+          if (!peerId) return { ok: false };
+          const convId = store.makeConvId(accountId, peerId);
+          if (Array.isArray(data.messages)) {
+            for (const m of data.messages) {
+              if (!m || m.id === undefined) continue;
+              store.mergeHistoryMessage({
+                ...m,
+                convId,
+                accountId,
+                platform: "telegram",
+                peerId,
+              });
+            }
+          }
+          store.scheduleSave();
+          emitEvent("messages_updated", { convId, messages: store.getMessages(convId) });
+          emitEvent("conversations_updated", { conversations: store.listConversations() });
+          return { ok: true };
+        }
+
+        case "new_message": {
+          if (data.conversation && data.conversation.peerId) {
+            store.upsertConversation({
+              ...data.conversation,
+              accountId,
+              platform: "telegram",
+              peerId: String(data.conversation.peerId),
+            });
+          }
+          if (data.message && data.message.peerId && data.message.id !== undefined) {
+            const { message, conversation } = store.appendMessage(
+              {
+                ...data.message,
+                accountId,
+                platform: "telegram",
+                peerId: String(data.message.peerId),
+              },
+              { incrementUnread: !data.message.isSelf }
+            );
+            emitEvent("message_new", { message, conversation });
+            emitEvent("account_updated", store.toPublicAccount(acc));
+          }
+          return { ok: true };
+        }
+
+        case "read_state": {
+          const peerId = String(data.peerId || "");
+          const convId = store.makeConvId(accountId, peerId);
+          const conv = store.getConversation(convId);
+          if (conv) {
+            conv.unreadCount = Math.max(0, Number(data.unreadCount || 0));
+            store.scheduleSave();
+            emitEvent("conversations_updated", { conversations: store.listConversations() });
+            emitEvent("account_updated", store.toPublicAccount(acc));
+          }
+          return { ok: true };
+        }
+
+        default:
+          return { ok: false };
+      }
     }
 
     case "account_update_webview_meta": {
