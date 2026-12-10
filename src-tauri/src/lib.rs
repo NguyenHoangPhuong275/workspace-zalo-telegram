@@ -1,6 +1,5 @@
 pub mod commands;
 pub mod config;
-pub mod metrics;
 pub mod sidecar;
 pub mod webview_host;
 
@@ -11,11 +10,16 @@ use crate::config::{
 use crate::sidecar::{resolve_default_paths, SidecarState};
 use crate::webview_host::{setup_main_window, WebviewHostState};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tauri::{http, Manager, RunEvent};
 
 const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+const MEDIA_CACHE_LIMIT_BYTES: u64 = 200 * 1024 * 1024;
+const MEDIA_CACHE_TARGET_BYTES: u64 = 160 * 1024 * 1024;
+const MEDIA_CACHE_LIMIT_FILES: usize = 1500;
+const MEDIA_CACHE_TARGET_FILES: usize = 1200;
 
 fn ztsync_response(status: u16, body: Vec<u8>, content_type: &'static str) -> http::Response<Vec<u8>> {
     http::Response::builder()
@@ -75,6 +79,47 @@ fn serve_media_bytes(
     ztmedia_response(200, bytes, content_type)
 }
 
+/// Evicts oldest non-avatar cache files (`m_*`, `lib_*`, `up_*`) when media cache
+/// exceeds size or file-count caps. Preserves `av_*` avatar files.
+pub fn prune_media_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut evictable: Vec<(std::path::PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+        total_bytes = total_bytes.saturating_add(size);
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("av_") {
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            evictable.push((entry.path(), size, modified));
+        }
+    }
+
+    if total_bytes <= MEDIA_CACHE_LIMIT_BYTES && evictable.len() <= MEDIA_CACHE_LIMIT_FILES {
+        return;
+    }
+
+    evictable.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut remaining_files = evictable.len();
+    for (path, size, _) in evictable {
+        if total_bytes <= MEDIA_CACHE_TARGET_BYTES && remaining_files <= MEDIA_CACHE_TARGET_FILES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(size);
+            remaining_files = remaining_files.saturating_sub(1);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -87,10 +132,7 @@ pub fn run() {
                 return ztmedia_response(503, b"not_ready".to_vec(), "text/plain");
             };
             let path = media_cache_dir(&host.base_data_dir).join(key);
-            let range_hdr = request
-                .headers()
-                .get("range")
-                .and_then(|v| v.to_str().ok());
+            let range_hdr = request.headers().get("range").and_then(|v| v.to_str().ok());
             match std::fs::read(&path) {
                 Ok(bytes) => serve_media_bytes(bytes, mime_from_media_key(key), range_hdr),
                 Err(_) => ztmedia_response(404, b"not_found".to_vec(), "text/plain"),
@@ -164,8 +206,15 @@ pub fn run() {
             let env_dir = std::env::var(DATA_DIR_ENV_VAR).ok();
             let base_dir = resolve_base_data_dir(env_dir.as_deref(), app_local);
             let bridge_dir = sidecar_data_dir(&base_dir);
+            let media_dir = media_cache_dir(&base_dir);
 
             std::fs::create_dir_all(&bridge_dir)?;
+
+            // Prune stale media cache in background without blocking startup
+            std::thread::Builder::new()
+                .name("media-cache-prune".into())
+                .spawn(move || prune_media_cache(&media_dir))
+                .ok();
 
             let (node_bin, script_path) = resolve_default_paths()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
@@ -205,9 +254,7 @@ pub fn run() {
             commands::telegram_send_gif,
             commands::stage_upload_file,
             commands::get_e2e_action,
-            commands::get_runtime_stats,
             commands::open_external_url,
-            commands::open_devtools,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

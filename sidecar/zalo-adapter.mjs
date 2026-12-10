@@ -2,145 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Zalo, ThreadType, LoginQRCallbackEventType, Reactions } from "zca-js";
+import {
+  emojiToZaloIcon,
+  extractZaloMessagePayload,
+  imageMetadataGetter,
+  zaloIconToEmoji,
+} from "./image-meta.mjs";
+
+export { emojiToZaloIcon, extractZaloMessagePayload, zaloIconToEmoji };
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-const ZALO_ICON_TO_EMOJI = {
-  [Reactions.HEART]: "❤️",
-  [Reactions.LIKE]: "👍",
-  [Reactions.HAHA]: "😂",
-  [Reactions.BIG_LAUGH]: "😂",
-  [Reactions.TEARS_OF_JOY]: "😂",
-  [Reactions.WOW]: "😮",
-  [Reactions.SURPRISE]: "😮",
-  [Reactions.CRY]: "😢",
-  [Reactions.SAD]: "😢",
-  [Reactions.VERY_SAD]: "😢",
-  [Reactions.ANGRY]: "😠",
-  [Reactions.ANGRY_FACE]: "😠",
-  [Reactions.SUN]: "🔥",
-  [Reactions.KISS]: "😘",
-  [Reactions.OK]: "👌",
-  [Reactions.LOVE_YOU]: "🥰",
-  [Reactions.NONE]: "",
-};
-
-const EMOJI_TO_ZALO_ICON = {
-  "❤": Reactions.HEART,
-  "❤️": Reactions.HEART,
-  "👍": Reactions.LIKE,
-  "😂": Reactions.HAHA,
-  "🤣": Reactions.HAHA,
-  "😁": Reactions.HAHA,
-  "😮": Reactions.WOW,
-  "😢": Reactions.CRY,
-  "😠": Reactions.ANGRY,
-  "🔥": Reactions.SUN,
-  "😘": Reactions.KISS,
-  "👌": Reactions.OK,
-  "🥰": Reactions.LOVE_YOU,
-};
-
-export function zaloIconToEmoji(icon) {
-  if (!icon) return "";
-  const raw = String(icon);
-  if (raw in ZALO_ICON_TO_EMOJI) return ZALO_ICON_TO_EMOJI[raw];
-  return raw.startsWith("/-") || raw.startsWith(":") ? "👍" : raw;
-}
-
-export function emojiToZaloIcon(emoji) {
-  if (!emoji) return Reactions.NONE;
-  const raw = String(emoji);
-  const stripped = raw.replace(/\uFE0F/g, "");
-  return EMOJI_TO_ZALO_ICON[raw] || EMOJI_TO_ZALO_ICON[stripped] || Reactions.HEART;
-}
-
-function parseImageDimensions(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 16) return { width: 800, height: 800 };
-  // PNG
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf.length >= 24) {
-    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
-  }
-  // GIF
-  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf.length >= 10) {
-    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
-  }
-  // JPEG
-  if (buf[0] === 0xff && buf[1] === 0xd8) {
-    let offset = 2;
-    while (offset + 8 < buf.length) {
-      if (buf[offset] !== 0xff) {
-        offset++;
-        continue;
-      }
-      const marker = buf[offset + 1];
-      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-        const height = buf.readUInt16BE(offset + 5);
-        const width = buf.readUInt16BE(offset + 7);
-        if (width > 0 && height > 0) return { width, height };
-        break;
-      }
-      const segLen = buf.readUInt16BE(offset + 2);
-      if (segLen < 2) break;
-      offset += 2 + segLen;
-    }
-  }
-  // WEBP
-  if (buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP") {
-    const chunk = buf.slice(12, 16).toString("ascii");
-    if (chunk === "VP8X" && buf.length >= 30) {
-      const width = 1 + buf.readUIntLE(24, 3);
-      const height = 1 + buf.readUIntLE(27, 3);
-      return { width, height };
-    }
-    if (chunk === "VP8 " && buf.length >= 30) {
-      const width = buf.readUInt16LE(26) & 0x3fff;
-      const height = buf.readUInt16LE(28) & 0x3fff;
-      if (width > 0 && height > 0) return { width, height };
-    }
-  }
-  return { width: 800, height: 800 };
-}
-
-async function imageMetadataGetter(filePath) {
-  const buf = fs.readFileSync(filePath);
-  const dims = parseImageDimensions(buf);
-  return {
-    width: dims.width,
-    height: dims.height,
-    size: buf.length,
-  };
-}
-
-export function extractZaloMessagePayload(data) {
-  const raw = data?.content;
-  if (typeof raw === "string") {
-    return { text: raw, mediaType: null, mediaUrl: null };
-  }
-  if (raw && typeof raw === "object") {
-    const title = typeof raw.title === "string" ? raw.title : "";
-    const desc = typeof raw.description === "string" ? raw.description : "";
-    const href = typeof raw.href === "string" ? raw.href : "";
-    const thumb = typeof raw.thumb === "string" ? raw.thumb : "";
-    const msgType = String(data?.msgType || raw.type || "");
-
-    let mediaType = "attachment";
-    if (msgType.includes("photo") || msgType.includes("image")) mediaType = "Ảnh";
-    else if (msgType.includes("video")) mediaType = "Video";
-    else if (msgType.includes("voice")) mediaType = "Tin nhắn thoại";
-    else if (msgType.includes("sticker")) mediaType = "Sticker";
-    else if (msgType.includes("share") || msgType.includes("file")) mediaType = "Tệp";
-
-    const text = [title, desc].filter(Boolean).join(" — ") || (href && mediaType === "attachment" ? href : `[${mediaType}]`);
-    return {
-      text,
-      mediaType,
-      mediaUrl: href || thumb || null,
-    };
-  }
-  return { text: "", mediaType: null, mediaUrl: null };
-}
 
 export class ZaloAdapter {
   constructor(store, emitEvent) {
@@ -206,7 +78,6 @@ export class ZaloAdapter {
 
     const zalo = this._createZaloInstance();
 
-    // Run QR login asynchronously so RPC returns flowId immediately
     zalo
       .loginQR({ userAgent: DEFAULT_UA, language: "vi" }, (event) => {
         if (flow.cancelled) {
@@ -246,7 +117,7 @@ export class ZaloAdapter {
             });
             break;
           }
-          case LoginQRCallbackEventType.QRCodeExpired: {
+          case LoginQRCallbackEventType.QRCodeExpired:
             this.emitEvent("auth_flow", {
               flowId,
               platform: "zalo",
@@ -254,8 +125,7 @@ export class ZaloAdapter {
               message: "Mã QR đã hết hạn. Bấm tạo lại mã QR.",
             });
             break;
-          }
-          case LoginQRCallbackEventType.QRCodeDeclined: {
+          case LoginQRCallbackEventType.QRCodeDeclined:
             this.emitEvent("auth_flow", {
               flowId,
               platform: "zalo",
@@ -263,8 +133,7 @@ export class ZaloAdapter {
               message: "Đăng nhập QR đã bị từ chối trên điện thoại.",
             });
             break;
-          }
-          case LoginQRCallbackEventType.GotLoginInfo: {
+          case LoginQRCallbackEventType.GotLoginInfo:
             capturedCredentials = {
               cookie: event.data.cookie,
               imei: event.data.imei,
@@ -278,7 +147,6 @@ export class ZaloAdapter {
               message: "Đang thiết lập phiên và đồng bộ hội thoại Zalo...",
             });
             break;
-          }
         }
       })
       .then(async (api) => {
@@ -359,16 +227,14 @@ export class ZaloAdapter {
     if (!creds.imei || !creds.cookie) {
       throw new Error("Thiếu cookie hoặc imei.");
     }
-    const zalo = this._createZaloInstance();
-    const api = await zalo.login(creds);
+    const api = await this._createZaloInstance().login(creds);
     return await this._finalizeApi(api, creds, label, null);
   }
 
   async connectWithCredentials(accountId, creds, label = "") {
     const pubConnecting = this.store.setAccountStatus(accountId, "connecting", null);
     if (pubConnecting) this.emitEvent("account_updated", pubConnecting);
-    const zalo = this._createZaloInstance();
-    const api = await zalo.login(creds);
+    const api = await this._createZaloInstance().login(creds);
     return await this._finalizeApi(api, creds, label, null, accountId);
   }
 
@@ -436,18 +302,25 @@ export class ZaloAdapter {
     });
 
     listener.on("disconnected", (code, reason) => {
-      const pub = this.store.setAccountStatus(accountId, "reconnecting", `Ngắt kết nối (${code}): ${reason || ""}`);
+      const pub = this.store.setAccountStatus(
+        accountId,
+        "reconnecting",
+        `Ngắt kết nối (${code}): ${reason || ""}`
+      );
       if (pub) this.emitEvent("account_updated", pub);
     });
 
     listener.on("closed", (code, reason) => {
-      const pub = this.store.setAccountStatus(accountId, "offline", `Đóng kết nối (${code}): ${reason || ""}`);
+      const pub = this.store.setAccountStatus(
+        accountId,
+        "offline",
+        `Đóng kết nối (${code}): ${reason || ""}`
+      );
       if (pub) this.emitEvent("account_updated", pub);
     });
 
     listener.on("error", (err) => {
-      const msg = err?.message || String(err);
-      process.stderr.write(`[zalo:${accountId}] listener error: ${msg}\n`);
+      process.stderr.write(`[zalo:${accountId}] listener error: ${err?.message || String(err)}\n`);
     });
 
     const ingestMessage = (message, incrementUnread) => {
@@ -508,7 +381,9 @@ export class ZaloAdapter {
     const ingestReaction = (reaction) => {
       try {
         if (!reaction || !reaction.data) return;
-        const peerId = String(reaction.threadId || reaction.data.idTo || reaction.data.uidFrom || "");
+        const peerId = String(
+          reaction.threadId || reaction.data.idTo || reaction.data.uidFrom || ""
+        );
         if (!peerId) return;
         const convId = this.store.makeConvId(accountId, peerId);
         const rMsgs = reaction.data.content?.rMsg;
@@ -518,21 +393,24 @@ export class ZaloAdapter {
         for (const item of rMsgs) {
           const gId = item?.gMsgID ? String(item.gMsgID) : "";
           const cId = item?.cMsgID ? String(item.cMsgID) : "";
-          const res = this.store.toggleReaction(convId, gId, emoji, Boolean(reaction.isSelf), cId, false);
+          const res = this.store.toggleReaction(
+            convId,
+            gId,
+            emoji,
+            Boolean(reaction.isSelf),
+            cId,
+            false
+          );
           if (res?.messages) updated = res.messages;
         }
-        if (updated) {
-          this.emitEvent("messages_updated", { convId, messages: updated });
-        }
+        if (updated) this.emitEvent("messages_updated", { convId, messages: updated });
       } catch {}
     };
 
     listener.on("message", (message) => ingestMessage(message, true));
     listener.on("old_messages", (messages) => {
       if (!Array.isArray(messages)) return;
-      for (const m of messages) {
-        ingestMessage(m, false);
-      }
+      for (const m of messages) ingestMessage(m, false);
       this.emitEvent("conversations_updated", {
         accountId,
         conversations: this.store.listConversations(),
@@ -569,9 +447,7 @@ export class ZaloAdapter {
           if (!peerId) continue;
           const convId = this.store.makeConvId(accountId, peerId);
           const updated = this.store.markOutgoingSeen(convId);
-          if (updated) {
-            this.emitEvent("messages_updated", { convId, messages: updated });
-          }
+          if (updated) this.emitEvent("messages_updated", { convId, messages: updated });
         }
       } catch {}
     });
@@ -587,8 +463,7 @@ export class ZaloAdapter {
           .filter(Boolean)
           .map(String);
         if (ids.length === 0) return;
-        const affected = this.store.deleteMessages(accountId, peerId, ids);
-        for (const cid of affected) {
+        for (const cid of this.store.deleteMessages(accountId, peerId, ids)) {
           this.emitEvent("messages_updated", { convId: cid, messages: this.store.getMessages(cid) });
         }
       } catch {}
@@ -599,12 +474,9 @@ export class ZaloAdapter {
 
   async syncAccount(accountId) {
     const entry = this.clients.get(accountId);
-    if (!entry) {
-      throw new Error("Tài khoản Zalo chưa kết nối.");
-    }
+    if (!entry) throw new Error("Tài khoản Zalo chưa kết nối.");
     const { api } = entry;
 
-    // 1. Friends
     try {
       const friends = await api.getAllFriends();
       if (Array.isArray(friends)) {
@@ -630,7 +502,6 @@ export class ZaloAdapter {
       process.stderr.write(`[zalo:${accountId}] getAllFriends failed: ${err.message}\n`);
     }
 
-    // 2. Groups
     try {
       const groupsRes = await api.getAllGroups();
       const groupIds = Object.keys(groupsRes?.gridVerMap || {});
@@ -668,7 +539,6 @@ export class ZaloAdapter {
       process.stderr.write(`[zalo:${accountId}] getAllGroups failed: ${err.message}\n`);
     }
 
-    // 3. Request recent messages & reactions via WebSocket listener
     try {
       api.listener?.requestOldMessages?.(ThreadType.User);
       api.listener?.requestOldMessages?.(ThreadType.Group);
@@ -687,16 +557,16 @@ export class ZaloAdapter {
 
   async sendMessage(accountId, peerId, threadType, text, options = {}) {
     const entry = this.clients.get(accountId);
-    if (!entry) {
-      throw new Error("Tài khoản Zalo đang ngoại tuyến. Hãy kết nối lại.");
-    }
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến. Hãy kết nối lại.");
     const { api, ownId } = entry;
     const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
     const convId = this.store.makeConvId(accountId, peerId);
 
     const { replyToId = null, filePath = null, filename = null, previewUrl = null } = options || {};
     const hasFile = Boolean(filePath && fs.existsSync(filePath));
-    const quote = replyToId ? this.rawMessages.get(`${convId}:${String(replyToId)}`) || undefined : undefined;
+    const quote = replyToId
+      ? this.rawMessages.get(`${convId}:${String(replyToId)}`) || undefined
+      : undefined;
 
     let payload;
     if (hasFile || quote) {
@@ -742,25 +612,17 @@ export class ZaloAdapter {
 
   async addReaction(accountId, peerId, threadType, msgId, cliMsgId, emoji, remove = false) {
     const entry = this.clients.get(accountId);
-    if (!entry) {
-      throw new Error("Tài khoản Zalo đang ngoại tuyến.");
-    }
-    const { api } = entry;
+    if (!entry) throw new Error("Tài khoản Zalo đang ngoại tuyến.");
     const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
     const icon = remove ? Reactions.NONE : emojiToZaloIcon(emoji);
-    await api.addReaction(icon, {
-      data: {
-        msgId: String(msgId),
-        cliMsgId: String(cliMsgId || msgId),
-      },
+    await entry.api.addReaction(icon, {
+      data: { msgId: String(msgId), cliMsgId: String(cliMsgId || msgId) },
       threadId: String(peerId),
       type: zType,
     });
     const convId = this.store.makeConvId(accountId, peerId);
     const res = this.store.toggleReaction(convId, msgId, remove ? "" : emoji, true, cliMsgId, false);
-    if (res?.messages) {
-      this.emitEvent("messages_updated", { convId, messages: res.messages });
-    }
+    if (res?.messages) this.emitEvent("messages_updated", { convId, messages: res.messages });
     return { ok: true };
   }
 
@@ -775,11 +637,7 @@ export class ZaloAdapter {
   }
 
   async shutdown() {
-    for (const flowId of [...this.pendingFlows.keys()]) {
-      this.cancelFlow(flowId);
-    }
-    for (const accountId of [...this.clients.keys()]) {
-      await this.disconnectAccount(accountId);
-    }
+    for (const flowId of [...this.pendingFlows.keys()]) this.cancelFlow(flowId);
+    for (const accountId of [...this.clients.keys()]) await this.disconnectAccount(accountId);
   }
 }

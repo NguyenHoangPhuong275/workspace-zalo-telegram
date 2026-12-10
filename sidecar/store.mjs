@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const MAX_MESSAGES_PER_CONV = 300;
+const MAX_MESSAGES_PER_CONV = 200;
+const SAVE_DEBOUNCE_MS = 1200;
 
 function canonicalEmoji(raw) {
   return String(raw || "").replace(/\uFE0F/g, "").trim();
@@ -55,11 +56,7 @@ function normalizeReplyTo(msg, existingList) {
     }
   }
 
-  return {
-    id: replyId,
-    senderName,
-    text,
-  };
+  return { id: replyId, senderName, text };
 }
 
 export class UnifiedStore {
@@ -74,6 +71,8 @@ export class UnifiedStore {
       libraries: {},
     };
     this._saveTimer = null;
+    this._writing = false;
+    this._pendingWrite = false;
     this._load();
   }
 
@@ -84,11 +83,16 @@ export class UnifiedStore {
       const raw = fs.readFileSync(this.filePath, "utf8").replace(/^\uFEFF/, "");
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
-        this.state.accounts = parsed.accounts && typeof parsed.accounts === "object" ? parsed.accounts : {};
+        this.state.accounts =
+          parsed.accounts && typeof parsed.accounts === "object" ? parsed.accounts : {};
         this.state.conversations =
-          parsed.conversations && typeof parsed.conversations === "object" ? parsed.conversations : {};
-        this.state.messages = parsed.messages && typeof parsed.messages === "object" ? parsed.messages : {};
-        this.state.libraries = parsed.libraries && typeof parsed.libraries === "object" ? parsed.libraries : {};
+          parsed.conversations && typeof parsed.conversations === "object"
+            ? parsed.conversations
+            : {};
+        this.state.messages =
+          parsed.messages && typeof parsed.messages === "object" ? parsed.messages : {};
+        this.state.libraries =
+          parsed.libraries && typeof parsed.libraries === "object" ? parsed.libraries : {};
         for (const acc of Object.values(this.state.accounts)) {
           acc.status = "offline";
           acc.error = null;
@@ -103,8 +107,31 @@ export class UnifiedStore {
     if (this._saveTimer) return;
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
-      this.saveNow();
-    }, 150);
+      this._flushAsync();
+    }, SAVE_DEBOUNCE_MS);
+  }
+
+  async _flushAsync() {
+    if (this._writing) {
+      this._pendingWrite = true;
+      return;
+    }
+    this._writing = true;
+    try {
+      await fs.promises.mkdir(this.dataDir, { recursive: true });
+      const tmp = `${this.filePath}.tmp`;
+      const payload = JSON.stringify(this.state);
+      await fs.promises.writeFile(tmp, payload, "utf8");
+      await fs.promises.rename(tmp, this.filePath);
+    } catch (err) {
+      process.stderr.write(`[store] async save failed ${this.filePath}: ${err.message}\n`);
+    } finally {
+      this._writing = false;
+      if (this._pendingWrite) {
+        this._pendingWrite = false;
+        this._flushAsync();
+      }
+    }
   }
 
   saveNow() {
@@ -112,10 +139,11 @@ export class UnifiedStore {
       clearTimeout(this._saveTimer);
       this._saveTimer = null;
     }
+    this._pendingWrite = false;
     try {
       fs.mkdirSync(this.dataDir, { recursive: true });
-      const tmp = `${this.filePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), "utf8");
+      const tmp = `${this.filePath}.sync.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.state), "utf8");
       fs.renameSync(tmp, this.filePath);
     } catch (err) {
       process.stderr.write(`[store] failed to save ${this.filePath}: ${err.message}\n`);
@@ -163,12 +191,13 @@ export class UnifiedStore {
 
   toPublicAccount(acc) {
     const mode = acc.mode || "protocol";
-    const accConvs = Object.values(this.state.conversations).filter((c) => c.accountId === acc.id);
-    // Exclude muted channels/groups from active unread badge count so muted channels never inflate totals
-    const convUnread = accConvs
-      .filter((c) => !c.isMuted)
-      .reduce((sum, c) => sum + (c.unreadCount || 0), 0);
-    const conversationCount = accConvs.length;
+    let convUnread = 0;
+    let conversationCount = 0;
+    for (const c of Object.values(this.state.conversations)) {
+      if (c.accountId !== acc.id) continue;
+      conversationCount++;
+      if (!c.isMuted) convUnread += c.unreadCount || 0;
+    }
     const unreadTotal =
       mode === "webview" && conversationCount === 0
         ? Number(acc.unreadOverride || 0)
@@ -221,12 +250,17 @@ export class UnifiedStore {
       threadType: conv.threadType ?? existing.threadType ?? "user",
       title: conv.title || existing.title || String(conv.peerId || "Unknown"),
       avatar: conv.avatar || existing.avatar || "",
-      lastMessageText: conv.lastMessageText !== undefined ? conv.lastMessageText : existing.lastMessageText || "",
+      lastMessageText:
+        conv.lastMessageText !== undefined ? conv.lastMessageText : existing.lastMessageText || "",
       lastMessageAt: Math.max(Number(conv.lastMessageAt || 0), Number(existing.lastMessageAt || 0)),
       lastMessageSender:
-        conv.lastMessageSender !== undefined ? conv.lastMessageSender : existing.lastMessageSender || "",
+        conv.lastMessageSender !== undefined
+          ? conv.lastMessageSender
+          : existing.lastMessageSender || "",
       unreadCount:
-        conv.unreadCount !== undefined ? Math.max(0, Number(conv.unreadCount)) : existing.unreadCount || 0,
+        conv.unreadCount !== undefined
+          ? Math.max(0, Number(conv.unreadCount))
+          : existing.unreadCount || 0,
       pinned: conv.pinned !== undefined ? Boolean(conv.pinned) : Boolean(existing.pinned),
       canSend:
         conv.canSend !== undefined
@@ -240,7 +274,8 @@ export class UnifiedStore {
         conv.membersCount !== undefined
           ? Math.max(0, Number(conv.membersCount))
           : Number(existing.membersCount || 0),
-      isVerified: conv.isVerified !== undefined ? Boolean(conv.isVerified) : Boolean(existing.isVerified),
+      isVerified:
+        conv.isVerified !== undefined ? Boolean(conv.isVerified) : Boolean(existing.isVerified),
       tags: Array.isArray(conv.tags) ? conv.tags : existing.tags || [],
     };
     this.state.conversations[convId] = merged;
@@ -262,8 +297,7 @@ export class UnifiedStore {
   setConversationTags(convId, tags) {
     const conv = this.state.conversations[convId];
     if (!conv) return null;
-    const normalized = [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))].slice(0, 8);
-    conv.tags = normalized;
+    conv.tags = [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))].slice(0, 8);
     this.saveNow();
     return conv;
   }
@@ -298,8 +332,9 @@ export class UnifiedStore {
       convUpdated = true;
     }
 
+    const prefix = `${accountId}:`;
     for (const [cid, list] of Object.entries(this.state.messages)) {
-      if (!cid.startsWith(`${accountId}:`) || !Array.isArray(list)) continue;
+      if (!cid.startsWith(prefix) || !Array.isArray(list)) continue;
       let touched = false;
       for (const m of list) {
         if (String(m.senderId) === pid && m.senderAvatar !== avatarUrl) {
@@ -318,8 +353,7 @@ export class UnifiedStore {
 
   setPeerOnline(accountId, peerId, isOnline) {
     const conv = this.state.conversations[this.makeConvId(accountId, peerId)];
-    if (!conv) return null;
-    if (Boolean(conv.isOnline) === Boolean(isOnline)) return null;
+    if (!conv || Boolean(conv.isOnline) === Boolean(isOnline)) return null;
     conv.isOnline = Boolean(isOnline);
     this.scheduleSave();
     return conv;
@@ -327,8 +361,7 @@ export class UnifiedStore {
 
   setPeerMuted(accountId, peerId, isMuted) {
     const conv = this.state.conversations[this.makeConvId(accountId, peerId)];
-    if (!conv) return null;
-    if (Boolean(conv.isMuted) === Boolean(isMuted)) return null;
+    if (!conv || Boolean(conv.isMuted) === Boolean(isMuted)) return null;
     conv.isMuted = Boolean(isMuted);
     this.scheduleSave();
     return conv;
@@ -339,8 +372,7 @@ export class UnifiedStore {
     const list = this.state.messages[convId];
     if (!Array.isArray(list)) return null;
     const target = list.find((m) => String(m.id) === String(msgId));
-    if (!target) return null;
-    if (target.mediaUrl === mediaUrl) return null;
+    if (!target || target.mediaUrl === mediaUrl) return null;
     target.mediaUrl = mediaUrl;
     this.scheduleSave();
     return list;
@@ -367,12 +399,14 @@ export class UnifiedStore {
         (cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(cliMsgId))
     );
     if (!target) return null;
-    const prevSnapshot = Array.isArray(target.reactions) ? target.reactions.map((r) => ({ ...r })) : [];
+
+    const prevSnapshot = Array.isArray(target.reactions)
+      ? target.reactions.map((r) => ({ ...r }))
+      : [];
     const reactions = prevSnapshot.map((r) => ({ ...r }));
     const canon = canonicalEmoji(emoji);
 
     if (!canon) {
-      // Remove self reaction
       for (let i = reactions.length - 1; i >= 0; i--) {
         if (reactions[i].isSelf) {
           reactions[i].count -= 1;
@@ -390,12 +424,9 @@ export class UnifiedStore {
       if (existing && existing.isSelf) {
         existing.count -= 1;
         existing.isSelf = false;
-        if (existing.count <= 0) {
-          reactions.splice(reactions.indexOf(existing), 1);
-        }
+        if (existing.count <= 0) reactions.splice(reactions.indexOf(existing), 1);
       } else {
         if (singleSelfMode) {
-          // Non-premium Telegram replaces the user's single active reaction on the message
           for (let i = reactions.length - 1; i >= 0; i--) {
             if (reactions[i].isSelf && canonicalEmoji(reactions[i].emoji) !== canon) {
               reactions[i].count -= 1;
@@ -411,12 +442,10 @@ export class UnifiedStore {
           reactions.push({ emoji: canon, count: 1, isSelf: true });
         }
       }
+    } else if (existing) {
+      existing.count += 1;
     } else {
-      if (existing) {
-        existing.count += 1;
-      } else {
-        reactions.push({ emoji: canon, count: 1, isSelf: false });
-      }
+      reactions.push({ emoji: canon, count: 1, isSelf: false });
     }
 
     target.reactions = reactions;
@@ -467,11 +496,10 @@ export class UnifiedStore {
     const senderAvatar = msg.senderAvatar || prev?.senderAvatar || "";
     const mediaUrl = msg.mediaUrl || prev?.mediaUrl || null;
     const reactions =
-      msg.reactions !== undefined
-        ? normalizeReactions(msg.reactions)
-        : prev?.reactions || [];
+      msg.reactions !== undefined ? normalizeReactions(msg.reactions) : prev?.reactions || [];
     const replyTo = normalizeReplyTo(msg, list) || prev?.replyTo || null;
-    const replyToId = replyTo?.id || (msg.replyToId ? String(msg.replyToId) : prev?.replyToId || null);
+    const replyToId =
+      replyTo?.id || (msg.replyToId ? String(msg.replyToId) : prev?.replyToId || null);
 
     return {
       id: String(msg.id),
@@ -495,6 +523,23 @@ export class UnifiedStore {
     };
   }
 
+  _dedupPendingSelf(list, msg, incomingId, incomingTs) {
+    if (!msg.isSelf || isTempLocalId(incomingId)) return null;
+    const dupIdx = list.findIndex(
+      (m) =>
+        m.isSelf &&
+        String(m.id) !== incomingId &&
+        ((msg.cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(msg.cliMsgId)) ||
+          (isTempLocalId(m.id) &&
+            String(m.text || "").trim() === String(msg.text || "").trim() &&
+            Math.abs((m.timestamp || 0) - incomingTs) < 25000))
+    );
+    if (dupIdx === -1) return null;
+    const removedId = String(list[dupIdx].id);
+    list.splice(dupIdx, 1);
+    return removedId;
+  }
+
   appendMessage(msg, { incrementUnread = false } = {}) {
     const convId = msg.convId || this.makeConvId(msg.accountId, msg.peerId);
     const list = this.state.messages[convId] || [];
@@ -508,24 +553,10 @@ export class UnifiedStore {
       }
     }
 
-    // Deduplicate pending optimistic self-message when confirmed server message arrives first
     const incomingId = String(msg.id);
     const incomingTs = Number(msg.timestamp || Date.now());
-    if (msg.isSelf && !isTempLocalId(incomingId)) {
-      const dupIdx = list.findIndex(
-        (m) =>
-          m.isSelf &&
-          String(m.id) !== incomingId &&
-          ((msg.cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(msg.cliMsgId)) ||
-            (isTempLocalId(m.id) &&
-              String(m.text || "").trim() === String(msg.text || "").trim() &&
-              Math.abs((m.timestamp || 0) - incomingTs) < 25000))
-      );
-      if (dupIdx !== -1) {
-        replacedLocalId = replacedLocalId || String(list[dupIdx].id);
-        list.splice(dupIdx, 1);
-      }
-    }
+    const dedupedId = this._dedupPendingSelf(list, msg, incomingId, incomingTs);
+    if (dedupedId) replacedLocalId = replacedLocalId || dedupedId;
 
     const idx = list.findIndex((m) => String(m.id) === incomingId);
     const prev = idx !== -1 ? list[idx] : null;
@@ -544,13 +575,15 @@ export class UnifiedStore {
     }
 
     const existingConv = this.state.conversations[convId];
-    const shouldUpdatePreview = !existingConv || normalized.timestamp >= (existingConv.lastMessageAt || 0);
+    const shouldUpdatePreview =
+      !existingConv || normalized.timestamp >= (existingConv.lastMessageAt || 0);
     const nextUnread =
       incrementUnread && isNew && !normalized.isSelf
         ? (existingConv?.unreadCount || 0) + 1
         : existingConv?.unreadCount || 0;
 
-    const previewText = normalized.text || (normalized.mediaType ? `[${normalized.mediaType}]` : "");
+    const previewText =
+      normalized.text || (normalized.mediaType ? `[${normalized.mediaType}]` : "");
     const conv = this.upsertConversation({
       id: convId,
       accountId: normalized.accountId,
@@ -577,16 +610,8 @@ export class UnifiedStore {
     const list = this.state.messages[convId] || [];
     const incomingId = String(msg.id);
     const incomingTs = Number(msg.timestamp || Date.now());
-    if (msg.isSelf && !isTempLocalId(incomingId)) {
-      const dupIdx = list.findIndex(
-        (m) =>
-          m.isSelf &&
-          isTempLocalId(m.id) &&
-          String(m.text || "").trim() === String(msg.text || "").trim() &&
-          Math.abs((m.timestamp || 0) - incomingTs) < 25000
-      );
-      if (dupIdx !== -1) list.splice(dupIdx, 1);
-    }
+    this._dedupPendingSelf(list, msg, incomingId, incomingTs);
+
     const idx = list.findIndex((m) => String(m.id) === incomingId);
     const prev = idx !== -1 ? list[idx] : null;
     const normalized = this._normalizeMessage(msg, convId, list, prev);
@@ -603,7 +628,8 @@ export class UnifiedStore {
     }
     const existingConv = this.state.conversations[convId];
     if (existingConv && normalized.timestamp >= (existingConv.lastMessageAt || 0)) {
-      const previewText = normalized.text || (normalized.mediaType ? `[${normalized.mediaType}]` : "");
+      const previewText =
+        normalized.text || (normalized.mediaType ? `[${normalized.mediaType}]` : "");
       if (previewText) existingConv.lastMessageText = previewText;
       existingConv.lastMessageAt = normalized.timestamp;
       existingConv.lastMessageSender = normalized.isSelf ? "Bạn" : normalized.senderName;
@@ -653,11 +679,10 @@ export class UnifiedStore {
     const lib = this._ensureLibrary(accountId);
     const cache = lib.mediaUrlByKey;
     const withCachedMedia = (items, kind) =>
-      (Array.isArray(items) ? items : []).map((it) => {
-        const key = `${kind}:${it.id}`;
-        const url = it.mediaUrl || cache[key] || "";
-        return { ...it, mediaUrl: url };
-      });
+      (Array.isArray(items) ? items : []).map((it) => ({
+        ...it,
+        mediaUrl: it.mediaUrl || cache[`${kind}:${it.id}`] || "",
+      }));
 
     if (Array.isArray(data.availableReactions) && data.availableReactions.length > 0) {
       lib.availableReactions = data.availableReactions;
@@ -695,30 +720,19 @@ export class UnifiedStore {
   setLibraryMediaUrl(accountId, targetKind, itemId, mediaUrl) {
     if (!targetKind || !itemId || !mediaUrl) return null;
     const lib = this._ensureLibrary(accountId);
-    const key = `${targetKind}:${String(itemId)}`;
-    lib.mediaUrlByKey[key] = mediaUrl;
+    lib.mediaUrlByKey[`${targetKind}:${String(itemId)}`] = mediaUrl;
     const pid = String(itemId);
 
     if (targetKind === "gif") {
-      for (const g of lib.savedGifs || []) {
-        if (String(g.id) === pid) g.mediaUrl = mediaUrl;
-      }
+      for (const g of lib.savedGifs || []) if (String(g.id) === pid) g.mediaUrl = mediaUrl;
     } else if (targetKind === "sticker") {
-      for (const st of lib.favoriteStickers || []) {
-        if (String(st.id) === pid) st.mediaUrl = mediaUrl;
-      }
-      for (const st of lib.recentStickers || []) {
-        if (String(st.id) === pid) st.mediaUrl = mediaUrl;
-      }
+      for (const st of lib.favoriteStickers || []) if (String(st.id) === pid) st.mediaUrl = mediaUrl;
+      for (const st of lib.recentStickers || []) if (String(st.id) === pid) st.mediaUrl = mediaUrl;
       for (const list of Object.values(lib.stickersBySet || {})) {
-        for (const st of list) {
-          if (String(st.id) === pid) st.mediaUrl = mediaUrl;
-        }
+        for (const st of list) if (String(st.id) === pid) st.mediaUrl = mediaUrl;
       }
     } else if (targetKind === "set") {
-      for (const s of lib.stickerSets || []) {
-        if (String(s.id) === pid) s.thumbUrl = mediaUrl;
-      }
+      for (const s of lib.stickerSets || []) if (String(s.id) === pid) s.thumbUrl = mediaUrl;
     }
     this.scheduleSave();
     return lib;

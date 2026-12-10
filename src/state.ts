@@ -1,0 +1,249 @@
+import { EMOJI_CATEGORIES } from "./emoji";
+import { isTempLocalId } from "./utils";
+import type {
+  AddModalState,
+  ChatMessage,
+  ConvSubFilter,
+  Conversation,
+  MediaDrawerTab,
+  PublicAccount,
+  RailView,
+  RenderFlags,
+  ReplyPreview,
+  StagedAttachment,
+  TelegramGifItem,
+  TelegramLibraryState,
+} from "./types";
+
+export const ALL_REGIONS: RenderFlags = {
+  rail: true,
+  convHeader: true,
+  convList: true,
+  chatHeader: true,
+  chatMessages: true,
+  composer: true,
+  mediaDrawer: true,
+  modal: true,
+  lightbox: true,
+  toast: true,
+};
+
+export interface AppState {
+  accounts: PublicAccount[];
+  conversations: Conversation[];
+  messagesByConv: Record<string, ChatMessage[]>;
+  librariesByAccount: Record<string, TelegramLibraryState>;
+  railView: RailView;
+  selectedAccountId: string | null;
+  subFilter: ConvSubFilter;
+  searchQuery: string;
+  selectedConvId: string | null;
+  loadingMessages: boolean;
+  sendingMessage: boolean;
+  uploadingFile: boolean;
+  draftByConv: Record<string, string>;
+  replyByConv: Record<string, ReplyPreview | null>;
+  attachmentByConv: Record<string, StagedAttachment | null>;
+  typingByConv: Record<string, { senderName: string; expiresAt: number }>;
+  mediaDrawerOpen: boolean;
+  mediaDrawerTab: MediaDrawerTab;
+  emojiCategory: string;
+  activeStickerTab: string;
+  gifSearchQuery: string;
+  gifSearchResults: TelegramGifItem[];
+  gifSearchLoading: boolean;
+  expandedReactionMsgId: string | null;
+  lightboxUrl: string | null;
+  showScrollFab: boolean;
+  editingTags: boolean;
+  tagDraft: string;
+  toast: string | null;
+  modal: AddModalState;
+}
+
+export const state: AppState = {
+  accounts: [],
+  conversations: [],
+  messagesByConv: {},
+  librariesByAccount: {},
+  railView: "all",
+  selectedAccountId: null,
+  subFilter: "all",
+  searchQuery: "",
+  selectedConvId: null,
+  loadingMessages: false,
+  sendingMessage: false,
+  uploadingFile: false,
+  draftByConv: {},
+  replyByConv: {},
+  attachmentByConv: {},
+  typingByConv: {},
+  mediaDrawerOpen: false,
+  mediaDrawerTab: "emoji",
+  emojiCategory: EMOJI_CATEGORIES[0].id,
+  activeStickerTab: "favorites",
+  gifSearchQuery: "",
+  gifSearchResults: [],
+  gifSearchLoading: false,
+  expandedReactionMsgId: null,
+  lightboxUrl: null,
+  showScrollFab: false,
+  editingTags: false,
+  tagDraft: "",
+  toast: null,
+  modal: {
+    open: false,
+    platform: "zalo",
+    zaloMethod: "qr",
+    label: "",
+    zaloCookie: "",
+    zaloImei: "",
+    flow: null,
+    busy: false,
+    error: null,
+  },
+};
+
+const pendingFlags: RenderFlags = {};
+let rafHandle: number | null = null;
+let flushCallback: ((flags: RenderFlags) => void) | null = null;
+let toastTimer: number | null = null;
+const lastRegionHtml: Record<string, string> = {};
+
+export function setRenderFlusher(fn: (flags: RenderFlags) => void) {
+  flushCallback = fn;
+}
+
+export function scheduleRender(flags: RenderFlags) {
+  for (const [key, val] of Object.entries(flags) as [keyof RenderFlags, boolean | undefined][]) {
+    if (val) pendingFlags[key] = true;
+  }
+  if (rafHandle !== null) return;
+  rafHandle = requestAnimationFrame(() => {
+    rafHandle = null;
+    const batch: RenderFlags = { ...pendingFlags };
+    for (const key of Object.keys(pendingFlags) as (keyof RenderFlags)[]) {
+      pendingFlags[key] = false;
+    }
+    flushCallback?.(batch);
+  });
+}
+
+export function setRegionHtml(key: string, el: HTMLElement | null, html: string): boolean {
+  if (!el) return false;
+  if (lastRegionHtml[key] === html) return false;
+  lastRegionHtml[key] = html;
+  el.innerHTML = html;
+  return true;
+}
+
+export function clearRegionHtml(key: string, el: HTMLElement | null) {
+  lastRegionHtml[key] = "";
+  if (el) el.innerHTML = "";
+}
+
+export function showToast(msg: string) {
+  state.toast = msg;
+  scheduleRender({ toast: true });
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    state.toast = null;
+    scheduleRender({ toast: true });
+  }, 3200);
+}
+
+export function accountById(id: string): PublicAccount | undefined {
+  return state.accounts.find((a) => a.id === id);
+}
+
+export function activeConversation(): Conversation | undefined {
+  return state.selectedConvId
+    ? state.conversations.find((c) => c.id === state.selectedConvId)
+    : undefined;
+}
+
+export function activeTelegramAccountId(): string | null {
+  const conv = activeConversation();
+  if (conv?.platform === "telegram") return conv.accountId;
+  return state.accounts.find((a) => a.platform === "telegram")?.id || null;
+}
+
+export function getLibraryForAccount(accountId: string | null): TelegramLibraryState | null {
+  return accountId ? state.librariesByAccount[accountId] || null : null;
+}
+
+export function filteredConversations(): Conversation[] {
+  const q = state.searchQuery.trim().toLowerCase();
+  return state.conversations.filter((c) => {
+    if (state.selectedAccountId && c.accountId !== state.selectedAccountId) return false;
+    if (state.railView === "zalo" && c.platform !== "zalo") return false;
+    if (state.railView === "telegram" && c.platform !== "telegram") return false;
+    if (state.railView === "unread" && c.unreadCount <= 0) return false;
+
+    if (state.subFilter === "unread" && c.unreadCount <= 0) return false;
+    if (state.subFilter === "user" && c.threadType !== "user") return false;
+    if (state.subFilter === "group" && c.threadType === "user") return false;
+
+    if (q) {
+      const acc = accountById(c.accountId);
+      const hay = [
+        c.title,
+        c.lastMessageText,
+        c.lastMessageSender,
+        acc?.label || "",
+        ...(c.tags || []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+export function upsertAccountLocal(acc: PublicAccount) {
+  const idx = state.accounts.findIndex((a) => a.id === acc.id);
+  if (idx === -1) state.accounts.push(acc);
+  else state.accounts[idx] = acc;
+}
+
+export function upsertConversationLocal(conv: Conversation) {
+  const idx = state.conversations.findIndex((c) => c.id === conv.id);
+  if (idx === -1) state.conversations.push(conv);
+  else state.conversations[idx] = conv;
+  state.conversations.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
+  });
+}
+
+export function appendMessageLocal(msg: ChatMessage, replaceLocalId?: string | null) {
+  const list = state.messagesByConv[msg.convId] || [];
+
+  if (replaceLocalId && String(replaceLocalId) !== String(msg.id)) {
+    const rIdx = list.findIndex((m) => String(m.id) === String(replaceLocalId));
+    if (rIdx !== -1) list.splice(rIdx, 1);
+  }
+
+  if (msg.isSelf && !isTempLocalId(msg.id)) {
+    const dupIdx = list.findIndex(
+      (m) =>
+        m.isSelf &&
+        String(m.id) !== String(msg.id) &&
+        ((msg.cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(msg.cliMsgId)) ||
+          (isTempLocalId(m.id) &&
+            String(m.text || "").trim() === String(msg.text || "").trim() &&
+            Math.abs((m.timestamp || 0) - (msg.timestamp || 0)) < 25000))
+    );
+    if (dupIdx !== -1) list.splice(dupIdx, 1);
+  }
+
+  const idx = list.findIndex((m) => String(m.id) === String(msg.id));
+  if (idx === -1) {
+    list.push(msg);
+    list.sort((a, b) => a.timestamp - b.timestamp);
+  } else {
+    list[idx] = msg;
+  }
+  state.messagesByConv[msg.convId] = list;
+}

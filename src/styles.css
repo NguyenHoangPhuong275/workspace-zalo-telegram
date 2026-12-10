@@ -7,7 +7,6 @@
   --bg-hover: #202b36;
   --bg-active-conv: #2b5278;
   --bg-input: #242f3d;
-  --bg-inset: #0b121b;
 
   --bubble-in: #182533;
   --bubble-out-telegram: #2b5278;
@@ -553,36 +552,6 @@ svg {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 6px;
-}
-
-.telemetry-footer {
-  padding: 9px 12px;
-  border-top: 1px solid var(--border-subtle);
-  background: var(--bg-inset);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.telemetry-metrics {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
-  color: var(--ink-secondary);
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.telemetry-main {
-  color: var(--ink-primary);
-  font-weight: 600;
-}
-
-.telemetry-sub {
-  color: var(--ink-tertiary);
-  font-size: 10px;
 }
 
 /* ==================== COLUMN 2: CONVERSATION LIST ==================== */

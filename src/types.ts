@@ -3,6 +3,36 @@ export type AccountStatus = "online" | "connecting" | "reconnecting" | "offline"
 export type ThreadType = "user" | "group" | "channel";
 export type AccountMode = "protocol" | "webview";
 
+export type RailView = "all" | "zalo" | "telegram" | "unread";
+export type ConvSubFilter = "all" | "unread" | "user" | "group";
+export type MediaDrawerTab = "emoji" | "sticker" | "gif";
+
+export interface RenderFlags {
+  rail?: boolean;
+  convHeader?: boolean;
+  convList?: boolean;
+  chatHeader?: boolean;
+  chatMessages?: boolean;
+  composer?: boolean;
+  mediaDrawer?: boolean;
+  modal?: boolean;
+  lightbox?: boolean;
+  toast?: boolean;
+  scrollToBottom?: boolean;
+}
+
+export interface AddModalState {
+  open: boolean;
+  platform: Platform;
+  zaloMethod: "qr" | "credentials";
+  label: string;
+  zaloCookie: string;
+  zaloImei: string;
+  flow: AuthFlowPayload | null;
+  busy: boolean;
+  error: string | null;
+}
+
 export interface MessageReaction {
   emoji: string;
   count: number;
@@ -167,21 +197,4 @@ export interface AuthFlowPayload {
 export interface BridgePushEvent {
   event: string;
   payload: unknown;
-}
-
-export interface RuntimeStats {
-  mainPid: number;
-  processCount: number;
-  totalPrivateBytes: number;
-  totalWorkingSetBytes: number;
-  totalPrivateMb: number;
-  totalWorkingSetMb: number;
-  processes: Array<{
-    pid: number;
-    parentPid: number;
-    name: string;
-    privateBytes: number;
-    workingSetBytes: number;
-  }>;
-  diagnostics: string[];
 }

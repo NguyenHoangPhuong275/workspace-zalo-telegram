@@ -1,0 +1,58 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export async function bridgeCall<T = unknown>(
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<T> {
+  return await invoke<T>("bridge_call", { method, params });
+}
+
+export const telegramApi = {
+  ensureWebview: (accountId: string) => invoke<void>("ensure_account_webview", { accountId }),
+  closeWebview: (accountId: string) => invoke<void>("close_account_webview", { accountId }),
+  syncAccount: (accountId: string) => invoke<void>("telegram_sync_account", { accountId }),
+  fetchHistory: (accountId: string, peerId: string, limit = 50) =>
+    invoke<void>("telegram_fetch_history", { accountId, peerId, limit }),
+  markRead: (accountId: string, peerId: string) =>
+    invoke<void>("telegram_mark_read", { accountId, peerId }),
+  sendMessage: (params: {
+    accountId: string;
+    peerId: string;
+    text: string;
+    replyToId: string | null;
+    mediaKey: string | null;
+    filename: string | null;
+    mimeType: string | null;
+  }) => invoke<void>("telegram_send_message", params),
+  sendReaction: (params: {
+    accountId: string;
+    peerId: string;
+    messageId: string;
+    emoji: string;
+    remove: boolean;
+  }) => invoke<void>("telegram_send_reaction", params),
+  loadLibrary: (accountId: string) => invoke<void>("telegram_load_library", { accountId }),
+  loadStickerSet: (accountId: string, setId: string, accessHash: string) =>
+    invoke<void>("telegram_load_sticker_set", { accountId, setId, accessHash }),
+  searchGifs: (accountId: string, query: string) =>
+    invoke<void>("telegram_search_gifs", { accountId, query }),
+  sendSticker: (accountId: string, peerId: string, stickerId: string, replyToId: string | null) =>
+    invoke<void>("telegram_send_sticker", { accountId, peerId, stickerId, replyToId }),
+  sendGif: (accountId: string, peerId: string, gifId: string, replyToId: string | null) =>
+    invoke<void>("telegram_send_gif", { accountId, peerId, gifId, replyToId }),
+};
+
+export async function stageUploadFile(filename: string, bytes: number[]) {
+  return await invoke<{ mediaKey: string; filePath: string; previewUrl: string }>(
+    "stage_upload_file",
+    { filename, bytes }
+  );
+}
+
+export function openExternalUrl(url: string) {
+  return invoke<void>("open_external_url", { url });
+}
+
+export function getE2eAction() {
+  return invoke<string | null>("get_e2e_action");
+}

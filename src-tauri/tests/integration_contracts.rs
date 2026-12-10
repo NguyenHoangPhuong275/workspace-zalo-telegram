@@ -2,11 +2,10 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 use zalo_telegram_desktop_lib::config::{
-    browser_args_for_ui, is_allowed_telegram_url, is_safe_external_url, parse_unread_from_title,
-    profile_id_for_account, resolve_base_data_dir, shared_webview_data_dir, sidecar_data_dir,
-    SHELL_PROFILE_ID,
+    browser_args_for_ui, is_allowed_telegram_url, is_safe_external_url, is_safe_media_key,
+    mime_from_media_key, parse_unread_from_title, profile_id_for_account, resolve_base_data_dir,
+    shared_webview_data_dir, sidecar_data_dir, SHELL_PROFILE_ID,
 };
-use zalo_telegram_desktop_lib::metrics::collect_process_tree_memory;
 use zalo_telegram_desktop_lib::sidecar::{resolve_default_paths, SidecarManager};
 
 #[test]
@@ -29,11 +28,17 @@ fn browser_args_preserve_wry_defaults_and_disable_throttling() {
 }
 
 #[test]
-fn telegram_webview_security_and_unread_parsing_work() {
+fn telegram_webview_security_and_media_contracts_work() {
     assert!(is_allowed_telegram_url(&url::Url::parse("https://web.telegram.org/a/").unwrap()));
     assert!(is_allowed_telegram_url(&url::Url::parse("https://telegram.me/_websync_").unwrap()));
     assert!(!is_allowed_telegram_url(&url::Url::parse("https://phishing.com/").unwrap()));
     assert_eq!(parse_unread_from_title("(3) Telegram"), 3);
+
+    assert!(is_safe_media_key("av_tg_web_1234abcd_999.jpg"));
+    assert!(!is_safe_media_key("../secret.txt"));
+    assert_eq!(mime_from_media_key("gif_1.mp4"), "video/mp4");
+    assert_eq!(mime_from_media_key("stk_1.webm"), "video/webm");
+    assert_eq!(mime_from_media_key("voice_1.ogg"), "audio/ogg");
 
     let base = resolve_base_data_dir(Some(r"D:\Temp\hub"), PathBuf::from(r"C:\Fallback"));
     assert_ne!(shared_webview_data_dir(&base), sidecar_data_dir(&base));
@@ -44,7 +49,7 @@ fn telegram_webview_security_and_unread_parsing_work() {
 }
 
 #[test]
-fn sidecar_bridge_rpc_roundtrip_and_process_tree_memory_includes_node() {
+fn sidecar_bridge_rpc_roundtrip_works() {
     let (node, script) = resolve_default_paths().expect("sidecar paths must resolve");
     let tmp = std::env::temp_dir().join(format!("zalo_tg_int_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -58,15 +63,13 @@ fn sidecar_bridge_rpc_roundtrip_and_process_tree_memory_includes_node() {
     assert_eq!(pong["pong"], json!(true));
 
     let tg_web = manager
-        .call("telegram_add_webview_account", json!({ "label": "Tele 1" }), Duration::from_secs(5))
+        .call(
+            "telegram_add_webview_account",
+            json!({ "label": "Tele 1" }),
+            Duration::from_secs(5),
+        )
         .expect("telegram_add_webview_account failed");
     assert_eq!(tg_web["account"]["mode"], json!("webview"));
-
-    #[cfg(windows)]
-    {
-        let stats = collect_process_tree_memory(std::process::id());
-        assert!(stats.processes.iter().any(|p| p.pid == manager.pid()));
-    }
 
     manager.shutdown();
     let _ = std::fs::remove_dir_all(&tmp);
