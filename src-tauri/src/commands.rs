@@ -1,13 +1,22 @@
-use crate::config::{is_safe_external_url, profile_id_for_account};
+use crate::config::{is_safe_external_url, is_safe_media_key, media_cache_dir, profile_id_for_account};
 use crate::metrics::{collect_process_tree_memory, RuntimeStats};
 use crate::sidecar::SidecarState;
 use crate::webview_host::{
     ensure_telegram_webview, remove_telegram_webview, WebviewHostState,
 };
+use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedUpload {
+    pub media_key: String,
+    pub file_path: String,
+    pub preview_url: String,
+}
 
 #[tauri::command]
 pub async fn bridge_call(
@@ -134,16 +143,30 @@ pub async fn telegram_send_message(
     account_id: String,
     peer_id: String,
     text: String,
+    reply_to_id: Option<String>,
+    media_key: Option<String>,
+    filename: Option<String>,
+    mime_type: Option<String>,
 ) -> Result<(), String> {
     let trimmed = text.trim().to_string();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && media_key.is_none() {
         return Err("Nội dung tin nhắn không được để trống.".into());
     }
     let host = Arc::clone(&host);
     let peer_json = serde_json::to_string(&peer_id).map_err(|e| e.to_string())?;
     let text_json = serde_json::to_string(&trimmed).map_err(|e| e.to_string())?;
+    let reply_json = serde_json::to_string(&reply_to_id).map_err(|e| e.to_string())?;
+    let att_obj = match media_key {
+        Some(ref key) if is_safe_media_key(key) => serde_json::json!({
+            "mediaKey": key,
+            "filename": filename.unwrap_or_else(|| key.clone()),
+            "mimeType": mime_type.unwrap_or_else(|| "application/octet-stream".into()),
+        }),
+        _ => Value::Null,
+    };
+    let att_json = serde_json::to_string(&att_obj).map_err(|e| e.to_string())?;
     let js = format!(
-        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.sendText({peer_json}, {text_json});"
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.sendText({peer_json}, {text_json}, {reply_json}, {att_json});"
     );
     tauri::async_runtime::spawn_blocking(move || {
         let app_inner = app.clone();
@@ -157,6 +180,72 @@ pub async fn telegram_send_message(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn telegram_send_reaction(
+    app: AppHandle,
+    host: State<'_, Arc<WebviewHostState>>,
+    account_id: String,
+    peer_id: String,
+    message_id: String,
+    emoji: String,
+    remove: Option<bool>,
+) -> Result<(), String> {
+    let host = Arc::clone(&host);
+    let peer_json = serde_json::to_string(&peer_id).map_err(|e| e.to_string())?;
+    let msg_json = serde_json::to_string(&message_id).map_err(|e| e.to_string())?;
+    let emoji_json = serde_json::to_string(&emoji).map_err(|e| e.to_string())?;
+    let remove_flag = if remove.unwrap_or(false) { "true" } else { "false" };
+    let js = format!(
+        "window.__ZT_TG_BRIDGE__ && window.__ZT_TG_BRIDGE__.sendReaction({peer_json}, {msg_json}, {emoji_json}, {remove_flag});"
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_inner = app.clone();
+        dispatch_main_thread(&app, move || {
+            ensure_telegram_webview(&app_inner, &host, &account_id)?;
+            if let Some(wv) = app_inner.get_webview(&account_id) {
+                wv.eval(&js).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn stage_upload_file(
+    host: State<'_, Arc<WebviewHostState>>,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<StagedUpload, String> {
+    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+        return Err("Kích thước tệp đính kèm không hợp lệ (tối đa 16 MB).".into());
+    }
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_else(|| "bin".into());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let media_key = format!("up_{stamp}_{}.{ext}", bytes.len());
+    if !is_safe_media_key(&media_key) {
+        return Err("Tên tệp không hợp lệ.".into());
+    }
+    let dir = media_cache_dir(&host.base_data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file_path = dir.join(&media_key);
+    std::fs::write(&file_path, &bytes).map_err(|e| e.to_string())?;
+    Ok(StagedUpload {
+        preview_url: format!("http://ztmedia.localhost/{media_key}"),
+        media_key,
+        file_path: file_path.to_string_lossy().into_owned(),
+    })
 }
 
 #[tauri::command]

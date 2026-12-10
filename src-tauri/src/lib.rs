@@ -5,40 +5,101 @@ pub mod sidecar;
 pub mod webview_host;
 
 use crate::config::{
-    is_valid_webview_account_id, resolve_base_data_dir, sidecar_data_dir, DATA_DIR_ENV_VAR,
-    NO_AUTO_RECONNECT_ENV_VAR,
+    is_safe_media_key, is_valid_webview_account_id, media_cache_dir, mime_from_media_key,
+    resolve_base_data_dir, sidecar_data_dir, DATA_DIR_ENV_VAR, NO_AUTO_RECONNECT_ENV_VAR,
 };
 use crate::sidecar::{resolve_default_paths, SidecarState};
-use crate::webview_host::setup_main_window;
+use crate::webview_host::{setup_main_window, WebviewHostState};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{http, Manager, RunEvent};
 
-fn ztsync_response(status: u16, body: &'static [u8]) -> http::Response<Vec<u8>> {
+const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+
+fn ztsync_response(status: u16, body: Vec<u8>, content_type: &'static str) -> http::Response<Vec<u8>> {
     http::Response::builder()
         .status(status)
         .header("Access-Control-Allow-Origin", "https://web.telegram.org")
-        .header("Access-Control-Allow-Methods", "POST, OPTIONS")
+        .header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         .header("Access-Control-Allow-Headers", "Content-Type")
-        .header("Content-Type", "text/plain; charset=utf-8")
-        .body(body.to_vec())
-        .unwrap_or_else(|_| http::Response::new(body.to_vec()))
+        .header("Content-Type", content_type)
+        .body(body)
+        .unwrap_or_else(|_| http::Response::new(Vec::new()))
+}
+
+fn ztmedia_response(status: u16, body: Vec<u8>, content_type: &'static str) -> http::Response<Vec<u8>> {
+    http::Response::builder()
+        .status(status)
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Cache-Control", "public, max-age=604800")
+        .header("Content-Type", content_type)
+        .body(body)
+        .unwrap_or_else(|_| http::Response::new(Vec::new()))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol("ztmedia", |ctx, request| {
+            let key = request.uri().path().trim_start_matches('/');
+            if !is_safe_media_key(key) {
+                return ztmedia_response(400, b"invalid_key".to_vec(), "text/plain");
+            }
+            let Some(host) = ctx.app_handle().try_state::<Arc<WebviewHostState>>() else {
+                return ztmedia_response(503, b"not_ready".to_vec(), "text/plain");
+            };
+            let path = media_cache_dir(&host.base_data_dir).join(key);
+            match std::fs::read(&path) {
+                Ok(bytes) => ztmedia_response(200, bytes, mime_from_media_key(key)),
+                Err(_) => ztmedia_response(404, b"not_found".to_vec(), "text/plain"),
+            }
+        })
         .register_uri_scheme_protocol("ztsync", |ctx, request| {
             if request.method() == http::Method::OPTIONS {
-                return ztsync_response(204, b"");
+                return ztsync_response(204, Vec::new(), "text/plain");
             }
             let account_id = ctx.webview_label().to_string();
             if !is_valid_webview_account_id(&account_id) {
-                return ztsync_response(403, b"forbidden");
+                return ztsync_response(403, b"forbidden".to_vec(), "text/plain");
             }
+
+            let req_path = request.uri().path().to_string();
+            if req_path == "/debug" {
+                if std::env::var("ZALO_TG_DEBUG").ok().as_deref() == Some("1") {
+                    let msg = String::from_utf8_lossy(request.body());
+                    eprintln!("[tg-bridge:{account_id}] {msg}");
+                }
+                return ztsync_response(200, b"ok".to_vec(), "text/plain");
+            }
+            if let Some(key) = req_path.strip_prefix("/media/") {
+                if !is_safe_media_key(key) {
+                    return ztsync_response(400, b"invalid_key".to_vec(), "text/plain");
+                }
+                let Some(host) = ctx.app_handle().try_state::<Arc<WebviewHostState>>() else {
+                    return ztsync_response(503, b"not_ready".to_vec(), "text/plain");
+                };
+                let dir = media_cache_dir(&host.base_data_dir);
+                let file_path = dir.join(key);
+                if request.method() == http::Method::GET {
+                    return match std::fs::read(&file_path) {
+                        Ok(bytes) => ztsync_response(200, bytes, mime_from_media_key(key)),
+                        Err(_) => ztsync_response(404, b"not_found".to_vec(), "text/plain"),
+                    };
+                }
+                let body = request.body();
+                if body.is_empty() || body.len() > MAX_MEDIA_BYTES {
+                    return ztsync_response(413, b"invalid_size".to_vec(), "text/plain");
+                }
+                if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file_path, body).is_ok() {
+                    let url = format!("http://ztmedia.localhost/{key}");
+                    return ztsync_response(200, url.into_bytes(), "text/plain; charset=utf-8");
+                }
+                return ztsync_response(500, b"write_failed".to_vec(), "text/plain");
+            }
+
             let Ok(data) = serde_json::from_slice::<Value>(request.body()) else {
-                return ztsync_response(400, b"bad_json");
+                return ztsync_response(400, b"bad_json".to_vec(), "text/plain");
             };
             let app_handle = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -55,7 +116,7 @@ pub fn run() {
                     }
                 }
             });
-            ztsync_response(200, b"ok")
+            ztsync_response(200, b"ok".to_vec(), "text/plain; charset=utf-8")
         })
         .setup(|app| {
             let app_local = app.path().app_local_data_dir()?;
@@ -93,8 +154,10 @@ pub fn run() {
             commands::close_account_webview,
             commands::telegram_fetch_history,
             commands::telegram_send_message,
+            commands::telegram_send_reaction,
             commands::telegram_mark_read,
             commands::telegram_sync_account,
+            commands::stage_upload_file,
             commands::get_e2e_action,
             commands::get_runtime_stats,
             commands::open_external_url,

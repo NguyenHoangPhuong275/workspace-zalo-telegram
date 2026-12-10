@@ -3,12 +3,54 @@ import path from "node:path";
 
 const MAX_MESSAGES_PER_CONV = 300;
 
+function normalizeReactions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || !item.emoji) continue;
+    out.push({
+      emoji: String(item.emoji),
+      count: Math.max(1, Number(item.count || 1)),
+      isSelf: Boolean(item.isSelf),
+    });
+  }
+  return out;
+}
+
+function normalizeReplyTo(msg, existingList) {
+  const replyId = msg.replyTo?.id
+    ? String(msg.replyTo.id)
+    : msg.replyToId
+      ? String(msg.replyToId)
+      : null;
+  if (!replyId) return null;
+
+  let senderName = String(msg.replyTo?.senderName || "").trim();
+  let text = String(msg.replyTo?.text || "").trim();
+
+  if ((!senderName || !text) && Array.isArray(existingList)) {
+    const ref = existingList.find(
+      (m) => String(m.id) === replyId || (m.cliMsgId && String(m.cliMsgId) === replyId)
+    );
+    if (ref) {
+      if (!senderName) senderName = ref.isSelf ? "Bạn" : ref.senderName || "";
+      if (!text) text = ref.text || (ref.mediaType ? `[${ref.mediaType}]` : "");
+    }
+  }
+
+  return {
+    id: replyId,
+    senderName,
+    text,
+  };
+}
+
 export class UnifiedStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
     this.filePath = path.join(dataDir, "unified-store.json");
     this.state = {
-      version: 1,
+      version: 2,
       accounts: {},
       conversations: {},
       messages: {},
@@ -66,6 +108,7 @@ export class UnifiedStore {
     const merged = {
       ...existing,
       ...account,
+      avatar: account.avatar || existing.avatar || "",
       createdAt: existing.createdAt || account.createdAt || Date.now(),
     };
     this.state.accounts[merged.id] = merged;
@@ -101,12 +144,12 @@ export class UnifiedStore {
 
   toPublicAccount(acc) {
     const mode = acc.mode || "protocol";
-    const convUnread = Object.values(this.state.conversations)
-      .filter((c) => c.accountId === acc.id)
+    const accConvs = Object.values(this.state.conversations).filter((c) => c.accountId === acc.id);
+    // Exclude muted channels/groups from active unread badge count so muted channels never inflate totals
+    const convUnread = accConvs
+      .filter((c) => !c.isMuted)
       .reduce((sum, c) => sum + (c.unreadCount || 0), 0);
-    const conversationCount = Object.values(this.state.conversations).filter(
-      (c) => c.accountId === acc.id
-    ).length;
+    const conversationCount = accConvs.length;
     const unreadTotal =
       mode === "webview" && conversationCount === 0
         ? Number(acc.unreadOverride || 0)
@@ -171,6 +214,8 @@ export class UnifiedStore {
           : existing.canSend !== undefined
             ? Boolean(existing.canSend)
             : true,
+      isMuted: conv.isMuted !== undefined ? Boolean(conv.isMuted) : Boolean(existing.isMuted),
+      isOnline: conv.isOnline !== undefined ? Boolean(conv.isOnline) : Boolean(existing.isOnline),
       tags: Array.isArray(conv.tags) ? conv.tags : existing.tags || [],
     };
     this.state.conversations[convId] = merged;
@@ -206,6 +251,213 @@ export class UnifiedStore {
     return conv;
   }
 
+  setPeerAvatar(accountId, peerId, avatarUrl, isSelf = false) {
+    if (!avatarUrl) return { accountUpdated: null, convUpdated: false, updatedConvIds: [] };
+    const pid = String(peerId);
+    let accountUpdated = null;
+    let convUpdated = false;
+    const updatedConvIds = [];
+
+    const acc = this.state.accounts[accountId];
+    if (acc && (isSelf || (acc.externalUserId && String(acc.externalUserId) === pid))) {
+      if (acc.avatar !== avatarUrl) {
+        acc.avatar = avatarUrl;
+        accountUpdated = this.toPublicAccount(acc);
+      }
+    }
+
+    const convId = this.makeConvId(accountId, pid);
+    const conv = this.state.conversations[convId];
+    if (conv && conv.avatar !== avatarUrl) {
+      conv.avatar = avatarUrl;
+      convUpdated = true;
+    }
+
+    for (const [cid, list] of Object.entries(this.state.messages)) {
+      if (!cid.startsWith(`${accountId}:`) || !Array.isArray(list)) continue;
+      let touched = false;
+      for (const m of list) {
+        if (String(m.senderId) === pid && m.senderAvatar !== avatarUrl) {
+          m.senderAvatar = avatarUrl;
+          touched = true;
+        }
+      }
+      if (touched) updatedConvIds.push(cid);
+    }
+
+    if (accountUpdated || convUpdated || updatedConvIds.length > 0) {
+      this.scheduleSave();
+    }
+    return { accountUpdated, convUpdated, updatedConvIds };
+  }
+
+  setPeerOnline(accountId, peerId, isOnline) {
+    const conv = this.state.conversations[this.makeConvId(accountId, peerId)];
+    if (!conv) return null;
+    if (Boolean(conv.isOnline) === Boolean(isOnline)) return null;
+    conv.isOnline = Boolean(isOnline);
+    this.scheduleSave();
+    return conv;
+  }
+
+  setPeerMuted(accountId, peerId, isMuted) {
+    const conv = this.state.conversations[this.makeConvId(accountId, peerId)];
+    if (!conv) return null;
+    if (Boolean(conv.isMuted) === Boolean(isMuted)) return null;
+    conv.isMuted = Boolean(isMuted);
+    this.scheduleSave();
+    return conv;
+  }
+
+  setMessageMediaUrl(convId, msgId, mediaUrl) {
+    if (!convId || !msgId || !mediaUrl) return null;
+    const list = this.state.messages[convId];
+    if (!Array.isArray(list)) return null;
+    const target = list.find((m) => String(m.id) === String(msgId));
+    if (!target) return null;
+    if (target.mediaUrl === mediaUrl) return null;
+    target.mediaUrl = mediaUrl;
+    this.scheduleSave();
+    return list;
+  }
+
+  setMessageReactions(convId, msgId, rawReactions) {
+    if (!convId || !msgId) return null;
+    const list = this.state.messages[convId];
+    if (!Array.isArray(list)) return null;
+    const target = list.find((m) => String(m.id) === String(msgId));
+    if (!target) return null;
+    target.reactions = normalizeReactions(rawReactions);
+    this.scheduleSave();
+    return list;
+  }
+
+  toggleReaction(convId, msgId, emoji, isSelf = true, cliMsgId = "") {
+    if (!convId || (!msgId && !cliMsgId)) return null;
+    const list = this.state.messages[convId];
+    if (!Array.isArray(list)) return null;
+    const target = list.find(
+      (m) =>
+        (msgId && String(m.id) === String(msgId)) ||
+        (cliMsgId && m.cliMsgId && String(m.cliMsgId) === String(cliMsgId))
+    );
+    if (!target) return null;
+    const reactions = Array.isArray(target.reactions) ? target.reactions.map((r) => ({ ...r })) : [];
+
+    if (!emoji) {
+      // Remove self reaction
+      for (let i = reactions.length - 1; i >= 0; i--) {
+        if (reactions[i].isSelf) {
+          reactions[i].count -= 1;
+          reactions[i].isSelf = false;
+          if (reactions[i].count <= 0) reactions.splice(i, 1);
+        }
+      }
+      target.reactions = reactions;
+      this.scheduleSave();
+      return list;
+    }
+
+    const existing = reactions.find((r) => r.emoji === emoji);
+    if (isSelf) {
+      if (existing && existing.isSelf) {
+        existing.count -= 1;
+        existing.isSelf = false;
+        if (existing.count <= 0) {
+          reactions.splice(reactions.indexOf(existing), 1);
+        }
+      } else {
+        if (existing) {
+          existing.count += 1;
+          existing.isSelf = true;
+        } else {
+          reactions.push({ emoji, count: 1, isSelf: true });
+        }
+      }
+    } else {
+      if (existing) {
+        existing.count += 1;
+      } else {
+        reactions.push({ emoji, count: 1, isSelf: false });
+      }
+    }
+
+    target.reactions = reactions;
+    this.scheduleSave();
+    return list;
+  }
+
+  markOutgoingSeen(convId) {
+    const list = this.state.messages[convId];
+    if (!Array.isArray(list)) return null;
+    let changed = false;
+    for (const m of list) {
+      if (m.isSelf && m.status !== "seen") {
+        m.status = "seen";
+        changed = true;
+      }
+    }
+    if (!changed) return null;
+    this.scheduleSave();
+    return list;
+  }
+
+  deleteMessages(accountId, peerId, msgIds) {
+    const idSet = new Set((msgIds || []).map(String));
+    if (idSet.size === 0) return [];
+    const affected = [];
+
+    const candidates = peerId
+      ? [this.makeConvId(accountId, peerId)]
+      : Object.keys(this.state.messages).filter((cid) => cid.startsWith(`${accountId}:`));
+
+    for (const cid of candidates) {
+      const list = this.state.messages[cid];
+      if (!Array.isArray(list) || list.length === 0) continue;
+      const next = list.filter(
+        (m) => !idSet.has(String(m.id)) && (!m.cliMsgId || !idSet.has(String(m.cliMsgId)))
+      );
+      if (next.length !== list.length) {
+        this.state.messages[cid] = next;
+        affected.push(cid);
+      }
+    }
+    if (affected.length > 0) this.scheduleSave();
+    return affected;
+  }
+
+  _normalizeMessage(msg, convId, list, prev) {
+    const senderAvatar = msg.senderAvatar || prev?.senderAvatar || "";
+    const mediaUrl = msg.mediaUrl || prev?.mediaUrl || null;
+    const reactions =
+      msg.reactions !== undefined
+        ? normalizeReactions(msg.reactions)
+        : prev?.reactions || [];
+    const replyTo = normalizeReplyTo(msg, list) || prev?.replyTo || null;
+    const replyToId = replyTo?.id || (msg.replyToId ? String(msg.replyToId) : prev?.replyToId || null);
+
+    return {
+      id: String(msg.id),
+      cliMsgId: msg.cliMsgId ? String(msg.cliMsgId) : prev?.cliMsgId || "",
+      convId,
+      accountId: msg.accountId,
+      platform: msg.platform,
+      peerId: String(msg.peerId),
+      senderId: String(msg.senderId || prev?.senderId || ""),
+      senderName: msg.senderName || prev?.senderName || "",
+      senderAvatar,
+      isSelf: Boolean(msg.isSelf),
+      text: msg.text !== undefined ? msg.text : prev?.text || "",
+      mediaType: msg.mediaType !== undefined ? msg.mediaType : prev?.mediaType || null,
+      mediaUrl,
+      timestamp: Number(msg.timestamp || prev?.timestamp || Date.now()),
+      replyToId,
+      replyTo,
+      reactions,
+      status: msg.status || prev?.status || "delivered",
+    };
+  }
+
   appendMessage(msg, { incrementUnread = false } = {}) {
     const convId = msg.convId || this.makeConvId(msg.accountId, msg.peerId);
     const list = this.state.messages[convId] || [];
@@ -216,22 +468,8 @@ export class UnifiedStore {
       }
     }
     const idx = list.findIndex((m) => String(m.id) === String(msg.id));
-    const normalized = {
-      id: String(msg.id),
-      convId,
-      accountId: msg.accountId,
-      platform: msg.platform,
-      peerId: String(msg.peerId),
-      senderId: String(msg.senderId || ""),
-      senderName: msg.senderName || "",
-      isSelf: Boolean(msg.isSelf),
-      text: msg.text || "",
-      mediaType: msg.mediaType || null,
-      mediaUrl: msg.mediaUrl || null,
-      timestamp: Number(msg.timestamp || Date.now()),
-      replyToId: msg.replyToId ? String(msg.replyToId) : null,
-      status: msg.status || "delivered",
-    };
+    const prev = idx !== -1 ? list[idx] : null;
+    const normalized = this._normalizeMessage(msg, convId, list, prev);
 
     const isNew = idx === -1;
     if (isNew) {
@@ -242,7 +480,7 @@ export class UnifiedStore {
       }
       this.state.messages[convId] = list;
     } else {
-      list[idx] = { ...list[idx], ...normalized };
+      list[idx] = { ...prev, ...normalized };
     }
 
     const existingConv = this.state.conversations[convId];
@@ -278,22 +516,9 @@ export class UnifiedStore {
     const convId = msg.convId || this.makeConvId(msg.accountId, msg.peerId);
     const list = this.state.messages[convId] || [];
     const idx = list.findIndex((m) => String(m.id) === String(msg.id));
-    const normalized = {
-      id: String(msg.id),
-      convId,
-      accountId: msg.accountId,
-      platform: msg.platform,
-      peerId: String(msg.peerId),
-      senderId: String(msg.senderId || ""),
-      senderName: msg.senderName || "",
-      isSelf: Boolean(msg.isSelf),
-      text: msg.text || "",
-      mediaType: msg.mediaType || null,
-      mediaUrl: msg.mediaUrl || null,
-      timestamp: Number(msg.timestamp || Date.now()),
-      replyToId: msg.replyToId ? String(msg.replyToId) : null,
-      status: msg.status || "delivered",
-    };
+    const prev = idx !== -1 ? list[idx] : null;
+    const normalized = this._normalizeMessage(msg, convId, list, prev);
+
     if (idx === -1) {
       list.push(normalized);
       list.sort((a, b) => a.timestamp - b.timestamp);
@@ -302,7 +527,7 @@ export class UnifiedStore {
       }
       this.state.messages[convId] = list;
     } else {
-      list[idx] = { ...list[idx], ...normalized };
+      list[idx] = { ...prev, ...normalized };
     }
     const existingConv = this.state.conversations[convId];
     if (existingConv && normalized.timestamp >= (existingConv.lastMessageAt || 0)) {

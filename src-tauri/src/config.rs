@@ -84,6 +84,38 @@ pub fn sidecar_data_dir(base_data_dir: &Path) -> PathBuf {
     base_data_dir.join("bridge-data")
 }
 
+pub fn media_cache_dir(base_data_dir: &Path) -> PathBuf {
+    sidecar_data_dir(base_data_dir).join("media")
+}
+
+pub fn is_safe_media_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && !key.contains("..")
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+pub fn mime_from_media_key(key: &str) -> &'static str {
+    let lower = key.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 fn host_matches_domain(host: &str, domain: &str) -> bool {
     let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty() {
@@ -257,6 +289,11 @@ mod tests {
         assert_ne!(pid1, pid2);
         assert_ne!(pid1, SHELL_PROFILE_ID);
         assert_ne!(pid_legacy, SHELL_PROFILE_ID);
+
+        assert!(is_safe_media_key("av_tg_web_1234_-100555.jpg"));
+        assert!(!is_safe_media_key("../secret.json"));
+        assert!(!is_safe_media_key("a/b.jpg"));
+        assert_eq!(mime_from_media_key("photo.webp"), "image/webp");
     }
 
     #[test]

@@ -1,8 +1,112 @@
 import crypto from "node:crypto";
-import { Zalo, ThreadType, LoginQRCallbackEventType } from "zca-js";
+import fs from "node:fs";
+import path from "node:path";
+import { Zalo, ThreadType, LoginQRCallbackEventType, Reactions } from "zca-js";
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const ZALO_ICON_TO_EMOJI = {
+  [Reactions.HEART]: "❤️",
+  [Reactions.LIKE]: "👍",
+  [Reactions.HAHA]: "😂",
+  [Reactions.BIG_LAUGH]: "😂",
+  [Reactions.TEARS_OF_JOY]: "😂",
+  [Reactions.WOW]: "😮",
+  [Reactions.SURPRISE]: "😮",
+  [Reactions.CRY]: "😢",
+  [Reactions.SAD]: "😢",
+  [Reactions.VERY_SAD]: "😢",
+  [Reactions.ANGRY]: "😠",
+  [Reactions.ANGRY_FACE]: "😠",
+  [Reactions.SUN]: "🔥",
+  [Reactions.KISS]: "😘",
+  [Reactions.OK]: "👌",
+  [Reactions.LOVE_YOU]: "🥰",
+  [Reactions.NONE]: "",
+};
+
+const EMOJI_TO_ZALO_ICON = {
+  "❤️": Reactions.HEART,
+  "👍": Reactions.LIKE,
+  "😂": Reactions.HAHA,
+  "😮": Reactions.WOW,
+  "😢": Reactions.CRY,
+  "😠": Reactions.ANGRY,
+  "🔥": Reactions.SUN,
+  "😘": Reactions.KISS,
+  "👌": Reactions.OK,
+  "🥰": Reactions.LOVE_YOU,
+};
+
+export function zaloIconToEmoji(icon) {
+  if (!icon) return "";
+  const raw = String(icon);
+  if (raw in ZALO_ICON_TO_EMOJI) return ZALO_ICON_TO_EMOJI[raw];
+  return raw.startsWith("/-") || raw.startsWith(":") ? "👍" : raw;
+}
+
+export function emojiToZaloIcon(emoji) {
+  if (!emoji) return Reactions.NONE;
+  return EMOJI_TO_ZALO_ICON[String(emoji)] || Reactions.HEART;
+}
+
+function parseImageDimensions(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 16) return { width: 800, height: 800 };
+  // PNG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf.length >= 24) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  // GIF
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf.length >= 10) {
+    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+  }
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 8 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      const marker = buf[offset + 1];
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+        const height = buf.readUInt16BE(offset + 5);
+        const width = buf.readUInt16BE(offset + 7);
+        if (width > 0 && height > 0) return { width, height };
+        break;
+      }
+      const segLen = buf.readUInt16BE(offset + 2);
+      if (segLen < 2) break;
+      offset += 2 + segLen;
+    }
+  }
+  // WEBP
+  if (buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP") {
+    const chunk = buf.slice(12, 16).toString("ascii");
+    if (chunk === "VP8X" && buf.length >= 30) {
+      const width = 1 + buf.readUIntLE(24, 3);
+      const height = 1 + buf.readUIntLE(27, 3);
+      return { width, height };
+    }
+    if (chunk === "VP8 " && buf.length >= 30) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+  return { width: 800, height: 800 };
+}
+
+async function imageMetadataGetter(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const dims = parseImageDimensions(buf);
+  return {
+    width: dims.width,
+    height: dims.height,
+    size: buf.length,
+  };
+}
 
 export function extractZaloMessagePayload(data) {
   const raw = data?.content;
@@ -23,7 +127,7 @@ export function extractZaloMessagePayload(data) {
     else if (msgType.includes("sticker")) mediaType = "Sticker";
     else if (msgType.includes("share") || msgType.includes("file")) mediaType = "Tệp";
 
-    const text = [title, desc].filter(Boolean).join(" — ") || (href ? href : `[${mediaType}]`);
+    const text = [title, desc].filter(Boolean).join(" — ") || (href && mediaType === "attachment" ? href : `[${mediaType}]`);
     return {
       text,
       mediaType,
@@ -39,6 +143,36 @@ export class ZaloAdapter {
     this.emitEvent = emitEvent;
     this.clients = new Map(); // accountId -> { api, ownId }
     this.pendingFlows = new Map(); // flowId -> { abort, retry, cancelled }
+    this.avatarByPeer = new Map(); // `${accountId}:${peerId}` -> url
+    this.rawMessages = new Map(); // `${convId}:${msgId}` -> SendMessageQuote data
+  }
+
+  _createZaloInstance() {
+    return new Zalo({
+      selfListen: true,
+      logging: false,
+      checkUpdate: false,
+      imageMetadataGetter,
+    });
+  }
+
+  _rememberQuoteData(convId, msgId, data) {
+    if (!convId || !msgId || !data) return;
+    const key = `${convId}:${String(msgId)}`;
+    this.rawMessages.set(key, {
+      content: data.content,
+      msgType: data.msgType,
+      propertyExt: data.propertyExt,
+      uidFrom: data.uidFrom,
+      msgId: data.msgId,
+      cliMsgId: data.cliMsgId,
+      ts: data.ts,
+      ttl: data.ttl ?? 0,
+    });
+    if (this.rawMessages.size > 500) {
+      const oldestKey = this.rawMessages.keys().next().value;
+      if (oldestKey) this.rawMessages.delete(oldestKey);
+    }
   }
 
   async reconnectSavedAccounts() {
@@ -65,11 +199,7 @@ export class ZaloAdapter {
     let capturedCredentials = null;
     let scannedInfo = null;
 
-    const zalo = new Zalo({
-      selfListen: true,
-      logging: false,
-      checkUpdate: false,
-    });
+    const zalo = this._createZaloInstance();
 
     // Run QR login asynchronously so RPC returns flowId immediately
     zalo
@@ -224,7 +354,7 @@ export class ZaloAdapter {
     if (!creds.imei || !creds.cookie) {
       throw new Error("Thiếu cookie hoặc imei.");
     }
-    const zalo = new Zalo({ selfListen: true, logging: false, checkUpdate: false });
+    const zalo = this._createZaloInstance();
     const api = await zalo.login(creds);
     return await this._finalizeApi(api, creds, label, null);
   }
@@ -232,7 +362,7 @@ export class ZaloAdapter {
   async connectWithCredentials(accountId, creds, label = "") {
     const pubConnecting = this.store.setAccountStatus(accountId, "connecting", null);
     if (pubConnecting) this.emitEvent("account_updated", pubConnecting);
-    const zalo = new Zalo({ selfListen: true, logging: false, checkUpdate: false });
+    const zalo = this._createZaloInstance();
     const api = await zalo.login(creds);
     return await this._finalizeApi(api, creds, label, null, accountId);
   }
@@ -241,7 +371,6 @@ export class ZaloAdapter {
     const ownId = String(api.getOwnId());
     const accountId = forcedAccountId || `zalo_${ownId}`;
 
-    // Close existing listener if reconnecting same account
     const prev = this.clients.get(accountId);
     if (prev) {
       try {
@@ -263,6 +392,10 @@ export class ZaloAdapter {
       }
     } catch {}
 
+    if (avatar) {
+      this.avatarByPeer.set(`${accountId}:${ownId}`, avatar);
+    }
+
     const pub = this.store.upsertAccount({
       id: accountId,
       platform: "zalo",
@@ -281,7 +414,6 @@ export class ZaloAdapter {
     this._attachListener(accountId, api, ownId);
     this.emitEvent("account_updated", pub);
 
-    // Sync friends, groups and recent messages asynchronously
     this.syncAccount(accountId).catch((err) => {
       process.stderr.write(`[zalo:${accountId}] sync error: ${err.message}\n`);
     });
@@ -320,15 +452,31 @@ export class ZaloAdapter {
       const peerId = String(message.threadId || (message.isSelf ? data.idTo : data.uidFrom) || "");
       if (!peerId) return;
 
+      const convId = this.store.makeConvId(accountId, peerId);
       const { text, mediaType, mediaUrl } = extractZaloMessagePayload(data);
       const ts = Number(data.ts || Date.now());
       const normalizedTs = ts > 1e12 ? ts : ts * 1000;
       const senderId = String(data.uidFrom || (message.isSelf ? ownId : peerId));
       const senderName = message.isSelf ? "Bạn" : data.dName || senderId;
+      const msgId = String(data.msgId || data.cliMsgId || `${normalizedTs}_${Math.random()}`);
+      const cliMsgId = String(data.cliMsgId || "");
+      const senderAvatar = this.avatarByPeer.get(`${accountId}:${senderId}`) || "";
+
+      this._rememberQuoteData(convId, msgId, data);
+
+      let replyTo = null;
+      if (data.quote && (data.quote.globalMsgId || data.quote.msgId || data.quote.cliMsgId)) {
+        replyTo = {
+          id: String(data.quote.globalMsgId || data.quote.msgId || data.quote.cliMsgId),
+          senderName: String(data.quote.fromD || ""),
+          text: typeof data.quote.msg === "string" ? data.quote.msg : "",
+        };
+      }
 
       const { message: savedMsg, conversation } = this.store.appendMessage(
         {
-          id: String(data.msgId || data.cliMsgId || `${normalizedTs}_${Math.random()}`),
+          id: msgId,
+          cliMsgId,
           accountId,
           platform: "zalo",
           peerId,
@@ -336,18 +484,42 @@ export class ZaloAdapter {
           convTitle: threadType === "user" && !message.isSelf ? senderName : undefined,
           senderId,
           senderName,
+          senderAvatar,
           isSelf: Boolean(message.isSelf),
           text,
           mediaType,
           mediaUrl,
           timestamp: normalizedTs,
-          replyToId: data.quote?.globalMsgId ? String(data.quote.globalMsgId) : null,
+          replyToId: replyTo?.id || null,
+          replyTo,
           status: "delivered",
         },
         { incrementUnread }
       );
 
       this.emitEvent("message_new", { message: savedMsg, conversation });
+    };
+
+    const ingestReaction = (reaction) => {
+      try {
+        if (!reaction || !reaction.data) return;
+        const peerId = String(reaction.threadId || reaction.data.idTo || reaction.data.uidFrom || "");
+        if (!peerId) return;
+        const convId = this.store.makeConvId(accountId, peerId);
+        const rMsgs = reaction.data.content?.rMsg;
+        const emoji = zaloIconToEmoji(reaction.data.content?.rIcon);
+        if (!Array.isArray(rMsgs) || rMsgs.length === 0) return;
+        let updated = null;
+        for (const item of rMsgs) {
+          const gId = item?.gMsgID ? String(item.gMsgID) : "";
+          const cId = item?.cMsgID ? String(item.cMsgID) : "";
+          const list = this.store.toggleReaction(convId, gId, emoji, Boolean(reaction.isSelf), cId);
+          if (list) updated = list;
+        }
+        if (updated) {
+          this.emitEvent("messages_updated", { convId, messages: updated });
+        }
+      } catch {}
     };
 
     listener.on("message", (message) => ingestMessage(message, true));
@@ -360,6 +532,61 @@ export class ZaloAdapter {
         accountId,
         conversations: this.store.listConversations(),
       });
+    });
+
+    listener.on("reaction", (reaction) => ingestReaction(reaction));
+    listener.on("old_reactions", (reactions) => {
+      if (!Array.isArray(reactions)) return;
+      for (const r of reactions) ingestReaction(r);
+    });
+
+    listener.on("typing", (typing) => {
+      try {
+        const peerId = String(typing?.threadId || typing?.data?.gid || typing?.data?.uid || "");
+        if (!peerId) return;
+        const convId = this.store.makeConvId(accountId, peerId);
+        const conv = this.store.getConversation(convId);
+        this.emitEvent("typing", {
+          convId,
+          accountId,
+          peerId,
+          senderName: conv?.title || "",
+          active: true,
+        });
+      } catch {}
+    });
+
+    listener.on("seen_messages", (seenList) => {
+      try {
+        if (!Array.isArray(seenList)) return;
+        for (const s of seenList) {
+          const peerId = String(s?.threadId || s?.data?.idTo || "");
+          if (!peerId) continue;
+          const convId = this.store.makeConvId(accountId, peerId);
+          const updated = this.store.markOutgoingSeen(convId);
+          if (updated) {
+            this.emitEvent("messages_updated", { convId, messages: updated });
+          }
+        }
+      } catch {}
+    });
+
+    listener.on("undo", (undo) => {
+      try {
+        const peerId = String(undo?.threadId || "");
+        const ids = [
+          undo?.data?.content?.globalMsgId,
+          undo?.data?.content?.cliMsgId,
+          undo?.data?.realMsgId,
+        ]
+          .filter(Boolean)
+          .map(String);
+        if (ids.length === 0) return;
+        const affected = this.store.deleteMessages(accountId, peerId, ids);
+        for (const cid of affected) {
+          this.emitEvent("messages_updated", { convId: cid, messages: this.store.getMessages(cid) });
+        }
+      } catch {}
     });
 
     listener.start({ retryOnClose: true });
@@ -379,13 +606,18 @@ export class ZaloAdapter {
         for (const f of friends) {
           const peerId = String(f.userId || f.uid || "");
           if (!peerId) continue;
+          const avatar = f.avatar || "";
+          if (avatar) {
+            this.avatarByPeer.set(`${accountId}:${peerId}`, avatar);
+            this.store.setPeerAvatar(accountId, peerId, avatar, false);
+          }
           this.store.upsertConversation({
             accountId,
             platform: "zalo",
             peerId,
             threadType: "user",
             title: f.displayName || f.zaloName || peerId,
-            avatar: f.avatar || "",
+            avatar,
           });
         }
       }
@@ -404,13 +636,15 @@ export class ZaloAdapter {
           const map = infoRes?.gridInfoMap || {};
           for (const gid of chunk) {
             const g = map[gid];
+            const avatar = g?.avt || g?.fullAvt || "";
+            if (avatar) this.avatarByPeer.set(`${accountId}:${gid}`, avatar);
             this.store.upsertConversation({
               accountId,
               platform: "zalo",
               peerId: String(gid),
               threadType: "group",
               title: g?.name || `Nhóm ${gid}`,
-              avatar: g?.avt || g?.fullAvt || "",
+              avatar,
             });
           }
         } catch {
@@ -429,10 +663,12 @@ export class ZaloAdapter {
       process.stderr.write(`[zalo:${accountId}] getAllGroups failed: ${err.message}\n`);
     }
 
-    // 3. Request recent messages via WebSocket listener
+    // 3. Request recent messages & reactions via WebSocket listener
     try {
       api.listener?.requestOldMessages?.(ThreadType.User);
       api.listener?.requestOldMessages?.(ThreadType.Group);
+      api.listener?.requestOldReactions?.(ThreadType.User);
+      api.listener?.requestOldReactions?.(ThreadType.Group);
     } catch {}
 
     const pub = this.store.setAccountStatus(accountId, "online", null);
@@ -444,15 +680,37 @@ export class ZaloAdapter {
     return { synced: true };
   }
 
-  async sendMessage(accountId, peerId, threadType, text) {
+  async sendMessage(accountId, peerId, threadType, text, options = {}) {
     const entry = this.clients.get(accountId);
     if (!entry) {
       throw new Error("Tài khoản Zalo đang ngoại tuyến. Hãy kết nối lại.");
     }
     const { api, ownId } = entry;
     const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
-    const res = await api.sendMessage(text, String(peerId), zType);
-    const msgId = String(res?.message?.msgId || `local_${Date.now()}`);
+    const convId = this.store.makeConvId(accountId, peerId);
+
+    const { replyToId = null, filePath = null, filename = null, previewUrl = null } = options || {};
+    const hasFile = Boolean(filePath && fs.existsSync(filePath));
+    const quote = replyToId ? this.rawMessages.get(`${convId}:${String(replyToId)}`) || undefined : undefined;
+
+    let payload;
+    if (hasFile || quote) {
+      payload = { msg: String(text || "") };
+      if (quote) payload.quote = quote;
+      if (hasFile) payload.attachments = [filePath];
+    } else {
+      payload = String(text || "");
+    }
+
+    const res = await api.sendMessage(payload, String(peerId), zType);
+    const msgId = String(res?.message?.msgId || res?.attachment?.[0]?.msgId || `local_${Date.now()}`);
+
+    let mediaType = null;
+    if (hasFile) {
+      const ext = path.extname(filename || filePath).toLowerCase();
+      mediaType = [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext) ? "Ảnh" : "Tệp";
+    }
+
     const { message, conversation } = this.store.appendMessage(
       {
         id: msgId,
@@ -462,8 +720,12 @@ export class ZaloAdapter {
         threadType,
         senderId: ownId,
         senderName: "Bạn",
+        senderAvatar: this.avatarByPeer.get(`${accountId}:${ownId}`) || "",
         isSelf: true,
-        text,
+        text: String(text || "") || (mediaType ? `[${mediaType}]` : ""),
+        mediaType,
+        mediaUrl: previewUrl || null,
+        replyToId: replyToId ? String(replyToId) : null,
         timestamp: Date.now(),
         status: "sent",
       },
@@ -471,6 +733,30 @@ export class ZaloAdapter {
     );
     this.emitEvent("message_new", { message, conversation });
     return { message, conversation };
+  }
+
+  async addReaction(accountId, peerId, threadType, msgId, cliMsgId, emoji, remove = false) {
+    const entry = this.clients.get(accountId);
+    if (!entry) {
+      throw new Error("Tài khoản Zalo đang ngoại tuyến.");
+    }
+    const { api } = entry;
+    const zType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const icon = remove ? Reactions.NONE : emojiToZaloIcon(emoji);
+    await api.addReaction(icon, {
+      data: {
+        msgId: String(msgId),
+        cliMsgId: String(cliMsgId || msgId),
+      },
+      threadId: String(peerId),
+      type: zType,
+    });
+    const convId = this.store.makeConvId(accountId, peerId);
+    const updated = this.store.toggleReaction(convId, msgId, remove ? "" : emoji, true, cliMsgId);
+    if (updated) {
+      this.emitEvent("messages_updated", { convId, messages: updated });
+    }
+    return { ok: true };
   }
 
   async disconnectAccount(accountId) {

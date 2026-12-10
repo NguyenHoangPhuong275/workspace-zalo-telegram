@@ -97,13 +97,52 @@ async function dispatch(method, params = {}) {
     case "send_message": {
       const convId = String(params.convId || "");
       const text = String(params.text || "").trim();
-      if (!text) throw new Error("Nội dung tin nhắn không được để trống.");
+      const filePath = params.filePath ? String(params.filePath) : null;
+      const filename = params.filename ? String(params.filename) : null;
+      const previewUrl = params.previewUrl ? String(params.previewUrl) : null;
+      const replyToId = params.replyToId ? String(params.replyToId) : null;
+
+      if (!text && !filePath) {
+        throw new Error("Nội dung tin nhắn không được để trống.");
+      }
       const conv = store.getConversation(convId);
       if (!conv) throw new Error("Không tìm thấy cuộc trò chuyện.");
       if (conv.platform === "zalo") {
-        return await zalo.sendMessage(conv.accountId, conv.peerId, conv.threadType, text);
+        return await zalo.sendMessage(conv.accountId, conv.peerId, conv.threadType, text, {
+          replyToId,
+          filePath,
+          filename,
+          previewUrl,
+        });
       }
       throw new Error(`Hội thoại thuộc phiên WebView trực tiếp: ${conv.platform}`);
+    }
+
+    case "send_reaction": {
+      const convId = String(params.convId || "");
+      const msgId = String(params.msgId || "");
+      const cliMsgId = String(params.cliMsgId || "");
+      const emoji = String(params.emoji || "");
+      const remove = Boolean(params.remove);
+      const conv = store.getConversation(convId);
+      if (!conv) throw new Error("Không tìm thấy cuộc trò chuyện.");
+      if (conv.platform === "zalo") {
+        return await zalo.addReaction(
+          conv.accountId,
+          conv.peerId,
+          conv.threadType,
+          msgId,
+          cliMsgId,
+          emoji,
+          remove
+        );
+      }
+      // Optimistic local toggle for Telegram (server updateMessageReactions confirms right after)
+      const updated = store.toggleReaction(convId, msgId, remove ? "" : emoji, true);
+      if (updated) {
+        emitEvent("messages_updated", { convId, messages: updated });
+      }
+      return { ok: true };
     }
 
     case "mark_read": {
@@ -148,7 +187,6 @@ async function dispatch(method, params = {}) {
     }
 
     case "telegram_add_webview_account": {
-      // 16 random bytes (32 hex chars) maps 1:1 to a 16-byte WebView2 profile_identifier
       const id = `tg_web_${crypto.randomBytes(16).toString("hex")}`;
       const existingCount = store
         .listAccountsRaw()
@@ -228,6 +266,7 @@ async function dispatch(method, params = {}) {
             }
             if (data.selfUser.id) acc.externalUserId = String(data.selfUser.id);
             if (data.selfUser.phone) acc.phone = String(data.selfUser.phone);
+            if (data.selfUser.avatar) acc.avatar = String(data.selfUser.avatar);
           }
           acc.status = "online";
           acc.error = null;
@@ -249,6 +288,8 @@ async function dispatch(method, params = {}) {
                 unreadCount: c.unreadCount !== undefined ? Number(c.unreadCount) : undefined,
                 pinned: c.pinned !== undefined ? Boolean(c.pinned) : undefined,
                 canSend: c.canSend !== undefined ? Boolean(c.canSend) : undefined,
+                isMuted: c.isMuted !== undefined ? Boolean(c.isMuted) : undefined,
+                isOnline: c.isOnline !== undefined ? Boolean(c.isOnline) : undefined,
               });
             }
           }
@@ -303,6 +344,10 @@ async function dispatch(method, params = {}) {
             });
           }
           if (data.message && data.message.peerId && data.message.id !== undefined) {
+            const shouldInc =
+              data.incrementUnread !== undefined
+                ? Boolean(data.incrementUnread)
+                : !data.message.isSelf;
             const { message, conversation } = store.appendMessage(
               {
                 ...data.message,
@@ -310,10 +355,97 @@ async function dispatch(method, params = {}) {
                 platform: "telegram",
                 peerId: String(data.message.peerId),
               },
-              { incrementUnread: !data.message.isSelf }
+              { incrementUnread: shouldInc }
             );
             emitEvent("message_new", { message, conversation });
             emitEvent("account_updated", store.toPublicAccount(acc));
+          }
+          return { ok: true };
+        }
+
+        case "avatar_ready": {
+          const peerId = String(data.peerId || "");
+          const avatarUrl = String(data.avatarUrl || "");
+          if (!peerId || !avatarUrl) return { ok: false };
+          const res = store.setPeerAvatar(accountId, peerId, avatarUrl, Boolean(data.isSelf));
+          if (res.accountUpdated) {
+            emitEvent("account_updated", res.accountUpdated);
+          }
+          if (res.convUpdated) {
+            emitEvent("conversations_updated", { conversations: store.listConversations() });
+          }
+          for (const cid of res.updatedConvIds) {
+            emitEvent("messages_updated", { convId: cid, messages: store.getMessages(cid) });
+          }
+          return { ok: true };
+        }
+
+        case "media_ready": {
+          const peerId = String(data.peerId || "");
+          const msgId = String(data.msgId || "");
+          const mediaUrl = String(data.mediaUrl || "");
+          if (!peerId || !msgId || !mediaUrl) return { ok: false };
+          const convId = store.makeConvId(accountId, peerId);
+          const updated = store.setMessageMediaUrl(convId, msgId, mediaUrl);
+          if (updated) {
+            emitEvent("messages_updated", { convId, messages: updated });
+          }
+          return { ok: true };
+        }
+
+        case "reactions_updated": {
+          const peerId = String(data.peerId || "");
+          const msgId = String(data.msgId || "");
+          if (!peerId || !msgId) return { ok: false };
+          const convId = store.makeConvId(accountId, peerId);
+          const updated = store.setMessageReactions(convId, msgId, data.reactions || []);
+          if (updated) {
+            emitEvent("messages_updated", { convId, messages: updated });
+          }
+          return { ok: true };
+        }
+
+        case "typing": {
+          const peerId = String(data.peerId || "");
+          if (!peerId) return { ok: false };
+          const convId = store.makeConvId(accountId, peerId);
+          emitEvent("typing", {
+            convId,
+            accountId,
+            peerId,
+            senderName: String(data.senderName || ""),
+            active: Boolean(data.active),
+          });
+          return { ok: true };
+        }
+
+        case "user_status": {
+          const peerId = String(data.peerId || "");
+          if (!peerId) return { ok: false };
+          const updated = store.setPeerOnline(accountId, peerId, Boolean(data.isOnline));
+          if (updated) {
+            emitEvent("conversations_updated", { conversations: store.listConversations() });
+          }
+          return { ok: true };
+        }
+
+        case "mute_state": {
+          const peerId = String(data.peerId || "");
+          if (!peerId) return { ok: false };
+          const updated = store.setPeerMuted(accountId, peerId, Boolean(data.isMuted));
+          if (updated) {
+            emitEvent("conversations_updated", { conversations: store.listConversations() });
+            emitEvent("account_updated", store.toPublicAccount(acc));
+          }
+          return { ok: true };
+        }
+
+        case "messages_deleted": {
+          const peerId = String(data.peerId || "");
+          const msgIds = Array.isArray(data.msgIds) ? data.msgIds : [];
+          const affected = store.deleteMessages(accountId, peerId, msgIds);
+          for (const cid of affected) {
+            emitEvent("messages_updated", { convId: cid, messages: store.getMessages(cid) });
           }
           return { ok: true };
         }

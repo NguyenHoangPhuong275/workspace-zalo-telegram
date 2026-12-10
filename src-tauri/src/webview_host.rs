@@ -18,27 +18,50 @@ use tauri::{
 use url::Url;
 
 /// Headless background protocol bridge for Telegram WebA:
-/// 1. Routes unauthenticated QR generation to DC5 Singapore (`zws5.web.telegram.org`).
-/// 2. Extracts the QR SVG/Canvas data URL during login so the QR renders directly inside our unified Add Account modal.
-/// 3. Suppresses all DOM/image/video/sticker rendering once authenticated to minimize WebView2 RAM.
-/// 4. Syncs dialogs, unread counts, history, and 2-way messages into the Unified Chat Hub via `ztsync://`.
+/// 1. Routes unauthenticated QR generation to DC5 Singapore (`zws5.web.telegram.org`) and pushes QR into our Modal.
+/// 2. Hooks ALL real-time Telegram WebA worker updates (`updateMessage`, `updateChatLastMessage`,
+///    `updateMessageReactions`, `updateChatTypingStatus`, `updateUserStatus`, `deleteMessages`, `updateThreadReadState`).
+/// 3. Fetches real Telegram avatars + inline chat photos/stickers and stores raw binaries via `ztsync://media/*` -> `ztmedia://`.
+/// 4. Exposes `window.__ZT_TG_BRIDGE__` (`fetchHistory`, `sendText` with reply & attachment, `sendReaction`, `markRead`, `syncNow`).
 const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
 (function () {
   if (location.hostname !== 'web.telegram.org') return;
 
+  const ACCOUNT_ID = '__ACCOUNT_ID__';
   const origPost = Worker.prototype.postMessage;
   const usersById = new Map();
   const chatsById = new Map();
+  const notifyById = new Map();
+  const avatarUrlById = new Map();
+  const avatarAttempted = new Set();
+  const avatarQueue = [];
+  const mediaAttempted = new Set();
+  const mediaQueue = [];
   const pendingCalls = new Map();
   const workerWaiters = [];
+
+  let activeAvatarFetches = 0;
+  let activeMediaFetches = 0;
   let workerRef = null;
   let workerApiReady = false;
+  let apiFullyReady = false;
   let selfUserId = '';
   let callSeq = 0;
   let initialWorkerSynced = false;
+  let syncInFlight = false;
+  let lastSyncMs = 0;
   let isSessionAuthenticated = false;
   let qrPollTimer = null;
   let lastQrDataUrl = '';
+
+  function debugLog(msg) {
+    try {
+      fetch('http://ztsync.localhost/debug', {
+        method: 'POST',
+        body: String(msg),
+      }).catch(function () {});
+    } catch (_) {}
+  }
 
   function pushSync(payload) {
     try {
@@ -47,6 +70,39 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
         body: JSON.stringify(payload),
       }).catch(function () {});
     } catch (_) {}
+  }
+
+  function safeKeyPart(raw) {
+    return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  }
+
+  function extFromMime(mime) {
+    const m = String(mime || '').toLowerCase();
+    if (m.indexOf('png') !== -1) return 'png';
+    if (m.indexOf('webp') !== -1) return 'webp';
+    if (m.indexOf('gif') !== -1) return 'gif';
+    return 'jpg';
+  }
+
+  async function uploadBinaryToMediaCache(key, blob) {
+    try {
+      if (!blob || !blob.size) return null;
+      const ab = await blob.arrayBuffer();
+      const res = await fetch('http://ztsync.localhost/media/' + key, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: ab,
+      });
+      if (!res.ok) {
+        debugLog('uploadMedia HTTP ' + res.status + ' key=' + key);
+        return null;
+      }
+      const url = (await res.text()).trim();
+      return url || ('http://ztmedia.localhost/' + key);
+    } catch (err) {
+      debugLog('uploadMedia err=' + String(err) + ' key=' + key);
+      return null;
+    }
   }
 
   function extractQrDataUrl() {
@@ -119,9 +175,6 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       }
     } catch (_) {}
   }
-      }).catch(function () {});
-    } catch (_) {}
-  }
 
   function userDisplayName(u) {
     if (!u) return '';
@@ -139,6 +192,8 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     const prev = usersById.get(id) || {};
     const merged = Object.assign({}, prev, u);
     if (!merged.accessHash && prev.accessHash) merged.accessHash = prev.accessHash;
+    if (!merged.avatarPhotoId && prev.avatarPhotoId) merged.avatarPhotoId = prev.avatarPhotoId;
+    if (!merged.avatarHash && prev.avatarHash) merged.avatarHash = prev.avatarHash;
     usersById.set(id, merged);
     if (merged.isSelf) selfUserId = id;
   }
@@ -149,7 +204,21 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     const prev = chatsById.get(id) || {};
     const merged = Object.assign({}, prev, c);
     if (!merged.accessHash && prev.accessHash) merged.accessHash = prev.accessHash;
+    if (!merged.avatarPhotoId && prev.avatarPhotoId) merged.avatarPhotoId = prev.avatarPhotoId;
+    if (!merged.avatarHash && prev.avatarHash) merged.avatarHash = prev.avatarHash;
     chatsById.set(id, merged);
+  }
+
+  function cacheUsersAny(src) {
+    if (!src || typeof src !== 'object') return;
+    const list = Array.isArray(src) ? src : Object.values(src);
+    for (let i = 0; i < list.length; i++) cacheUser(list[i]);
+  }
+
+  function cacheChatsAny(src) {
+    if (!src || typeof src !== 'object') return;
+    const list = Array.isArray(src) ? src : Object.values(src);
+    for (let i = 0; i < list.length; i++) cacheChat(list[i]);
   }
 
   function resolveChatForWorker(peerId) {
@@ -186,11 +255,37 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     return true;
   }
 
+  function isPeerMuted(peerId, chatObj) {
+    const ns = notifyById.get(String(peerId)) || (chatObj && chatObj.notifySettings);
+    if (!ns || typeof ns !== 'object') return false;
+    if (ns.isSilent === true) return true;
+    const until = Number(ns.mutedUntil || ns.muteUntil || 0);
+    if (until > Date.now() / 1000) return true;
+    return false;
+  }
+
   function mapThreadType(chat) {
     const t = String((chat && chat.type) || '');
     if (t.indexOf('Channel') !== -1) return 'channel';
     if (t.indexOf('Group') !== -1 || String((chat && chat.id) || '').indexOf('-') === 0) return 'group';
     return 'user';
+  }
+
+  function extractReactions(rawReactions) {
+    if (!rawReactions || !Array.isArray(rawReactions.results)) return [];
+    const out = [];
+    for (let i = 0; i < rawReactions.results.length; i++) {
+      const r = rawReactions.results[i];
+      if (!r || !r.reaction) continue;
+      if (r.reaction.type === 'emoji' && r.reaction.emoticon) {
+        out.push({
+          emoji: String(r.reaction.emoticon),
+          count: Math.max(1, Number(r.count || 1)),
+          isSelf: r.chosenOrder !== undefined && r.chosenOrder !== null,
+        });
+      }
+    }
+    return out;
   }
 
   function extractMsgContent(msg) {
@@ -201,14 +296,35 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     else if (typeof msg.text === 'string') text = msg.text;
 
     let mediaType = null;
-    if (c.photo) mediaType = 'Ảnh';
-    else if (c.video || c.videoNote) mediaType = 'Video';
-    else if (c.voice || c.audio) mediaType = 'Tin nhắn thoại';
-    else if (c.sticker) mediaType = 'Sticker';
-    else if (c.document) mediaType = 'Tệp';
-    else if (c.poll) mediaType = 'Bình chọn';
-    else if (c.contact) mediaType = 'Danh bạ';
-    else if (c.location || c.geoPoint) mediaType = 'Vị trí';
+    let mediaFetchUrl = null;
+    if (c.photo) {
+      mediaType = 'Ảnh';
+      if (c.photo.id) mediaFetchUrl = 'photo' + String(c.photo.id) + '?size=m';
+    } else if (c.video || c.videoNote) {
+      mediaType = 'Video';
+      const vid = c.video || c.videoNote;
+      if (vid && vid.id) mediaFetchUrl = 'document' + String(vid.id) + '?size=m';
+    } else if (c.voice || c.audio) {
+      mediaType = 'Tin nhắn thoại';
+    } else if (c.sticker) {
+      mediaType = 'Sticker';
+      if (c.sticker.id && !c.sticker.isLottie && !c.sticker.isVideo) {
+        mediaFetchUrl = 'sticker' + String(c.sticker.id);
+      } else if (c.sticker.id) {
+        mediaFetchUrl = 'sticker' + String(c.sticker.id) + '?size=m';
+      }
+    } else if (c.document) {
+      mediaType = 'Tệp';
+      if (c.document.id && c.document.mimeType && String(c.document.mimeType).indexOf('image/') === 0) {
+        mediaFetchUrl = 'document' + String(c.document.id) + '?size=m';
+      }
+    } else if (c.poll) {
+      mediaType = 'Bình chọn';
+    } else if (c.contact) {
+      mediaType = 'Danh bạ';
+    } else if (c.location || c.geoPoint) {
+      mediaType = 'Vị trí';
+    }
 
     if (!text) {
       if (c.sticker && c.sticker.emoji) text = c.sticker.emoji + ' [Sticker]';
@@ -219,7 +335,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       } else if (mediaType) text = '[' + mediaType + ']';
       else if (c.action) text = '[Thông báo hội thoại]';
     }
-    return { text: text, mediaType: mediaType };
+    return { text: text, mediaType: mediaType, mediaFetchUrl: mediaFetchUrl };
   }
 
   function toMs(rawDate) {
@@ -238,14 +354,34 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     const senderName = isSelf ? 'Bạn' : (u ? userDisplayName(u) : ((chat && chat.title) || senderId));
     const parsed = extractMsgContent(msg);
     if (!parsed.text && !parsed.mediaType) return null;
+
+    let replyTo = null;
+    if (msg.replyInfo && msg.replyInfo.replyToMsgId) {
+      const qText =
+        msg.replyInfo.quoteText && typeof msg.replyInfo.quoteText.text === 'string'
+          ? msg.replyInfo.quoteText.text
+          : '';
+      replyTo = {
+        id: String(msg.replyInfo.replyToMsgId),
+        senderName: '',
+        text: qText,
+      };
+    }
+
+    const reactions = extractReactions(msg.reactions);
     return {
       id: String(msg.id),
       peerId: peerId,
       senderId: senderId,
       senderName: senderName,
+      senderAvatar: avatarUrlById.get(senderId) || '',
       isSelf: isSelf,
       text: parsed.text,
       mediaType: parsed.mediaType,
+      mediaFetchUrl: parsed.mediaFetchUrl,
+      reactions: reactions,
+      replyToId: replyTo ? replyTo.id : null,
+      replyTo: replyTo,
       timestamp: toMs(msg.date) || Date.now(),
     };
   }
@@ -272,7 +408,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     }
   }
 
-  async function callWorker(name, args) {
+  async function callWorker(name, args, withCallback) {
     const w = await waitForWorker(15000);
     return new Promise(function (resolve, reject) {
       if (!w) {
@@ -285,20 +421,189 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
           pendingCalls.delete(messageId);
           reject(new Error('Hết thời gian chờ phản hồi từ Telegram (' + name + ').'));
         }
-      }, 20000);
+      }, 25000);
       pendingCalls.set(messageId, {
         resolve: function (v) { clearTimeout(timer); resolve(v); },
         reject: function (e) { clearTimeout(timer); reject(e); },
       });
-      origPost.call(w, {
-        payloads: [{ type: 'callMethod', messageId: messageId, name: name, args: args }],
-      });
+      const payload = { type: 'callMethod', messageId: messageId, name: name, args: args };
+      if (withCallback) payload.withCallback = true;
+      origPost.call(w, { payloads: [payload] });
     });
+  }
+
+  function hasProfilePhoto(peerId) {
+    const id = String(peerId);
+    const c = chatsById.get(id);
+    const u = usersById.get(id);
+    return Boolean(
+      (c && (c.avatarPhotoId || c.avatarHash)) ||
+      (u && (u.avatarPhotoId || u.avatarHash)) ||
+      id === selfUserId
+    );
+  }
+
+  function queueAvatarFetch(peerId, priority) {
+    const id = String(peerId || '');
+    if (!id || avatarUrlById.has(id)) return;
+    if (!hasProfilePhoto(id)) return;
+    if (avatarAttempted.has(id)) {
+      if (priority) {
+        const idx = avatarQueue.indexOf(id);
+        if (idx > 0) {
+          avatarQueue.splice(idx, 1);
+          avatarQueue.unshift(id);
+        }
+      }
+      return;
+    }
+    avatarAttempted.add(id);
+    if (priority) avatarQueue.unshift(id);
+    else avatarQueue.push(id);
+    drainAvatarQueue();
+  }
+
+  async function fetchOneAvatar(peerId) {
+    try {
+      let blob = null;
+      let mime = 'image/jpeg';
+
+      // Fast path: check Telegram WebA CacheStorage (`tt-media-avatars`)
+      if (window.caches) {
+        try {
+          const cache = await window.caches.open('tt-media-avatars');
+          const hit =
+            (await cache.match('avatar' + peerId)) ||
+            (await cache.match('https://web.telegram.org/a/avatar' + peerId));
+          if (hit) {
+            blob = await hit.blob();
+            mime = blob.type || mime;
+          }
+        } catch (_) {}
+      }
+
+      if ((!blob || !blob.size) && (!workerRef || !apiFullyReady)) {
+        avatarAttempted.delete(peerId);
+        return;
+      }
+
+      if ((!blob || !blob.size) && workerRef) {
+        const res = await callWorker('downloadMedia', [{ url: 'avatar' + peerId, mediaFormat: 0 }]);
+        if (res && res.dataBlob && res.dataBlob.size) {
+          blob = res.dataBlob;
+          mime = res.mimeType || blob.type || mime;
+        } else if (typeof res === 'string' && res.indexOf('blob:') === 0) {
+          const r = await fetch(res);
+          blob = await r.blob();
+          mime = blob.type || mime;
+        } else if (res === undefined && !apiFullyReady) {
+          avatarAttempted.delete(peerId);
+          return;
+        }
+      }
+
+      if (!blob || !blob.size) return;
+      const key = 'av_' + safeKeyPart(ACCOUNT_ID) + '_' + safeKeyPart(peerId) + '.' + extFromMime(mime);
+      const url = await uploadBinaryToMediaCache(key, blob);
+      if (url) {
+        avatarUrlById.set(peerId, url);
+        pushSync({
+          kind: 'avatar_ready',
+          peerId: peerId,
+          isSelf: peerId === selfUserId,
+          avatarUrl: url,
+        });
+      }
+    } catch (err) {
+      debugLog('fetchOneAvatar err peer=' + peerId + ' ' + String(err));
+    }
+  }
+
+  function drainAvatarQueue() {
+    while (activeAvatarFetches < 6 && avatarQueue.length > 0) {
+      const id = avatarQueue.shift();
+      activeAvatarFetches++;
+      fetchOneAvatar(id).finally(function () {
+        activeAvatarFetches--;
+        drainAvatarQueue();
+      });
+    }
+  }
+
+  function queueMsgMediaFetch(peerId, msgId, mediaFetchUrl, priority) {
+    if (!mediaFetchUrl || !peerId || !msgId) return;
+    const dedupKey = peerId + ':' + msgId;
+    if (mediaAttempted.has(dedupKey)) return;
+    mediaAttempted.add(dedupKey);
+    const entry = { peerId: String(peerId), msgId: String(msgId), url: String(mediaFetchUrl) };
+    if (priority) mediaQueue.unshift(entry);
+    else mediaQueue.push(entry);
+    drainMediaQueue();
+  }
+
+  async function fetchOneMsgMedia(item) {
+    try {
+      if (!workerRef || !apiFullyReady) {
+        mediaAttempted.delete(item.peerId + ':' + item.msgId);
+        return;
+      }
+      const res = await callWorker('downloadMedia', [{ url: item.url, mediaFormat: 0 }]);
+      let blob = null;
+      let mime = 'image/jpeg';
+      if (res && res.dataBlob && res.dataBlob.size) {
+        blob = res.dataBlob;
+        mime = res.mimeType || blob.type || mime;
+      } else if (typeof res === 'string' && res.indexOf('blob:') === 0) {
+        const r = await fetch(res);
+        blob = await r.blob();
+        mime = blob.type || mime;
+      } else {
+        debugLog('msgMedia unexpected url=' + item.url + ' type=' + typeof res + ' keys=' + (res && typeof res === 'object' ? Object.keys(res).join(',') : String(res)));
+      }
+      if (!blob || !blob.size) return;
+      if (String(mime).indexOf('image/') !== 0) return;
+      const key =
+        'm_' +
+        safeKeyPart(ACCOUNT_ID) +
+        '_' +
+        safeKeyPart(item.peerId) +
+        '_' +
+        safeKeyPart(item.msgId) +
+        '.' +
+        extFromMime(mime);
+      const url = await uploadBinaryToMediaCache(key, blob);
+      if (url) {
+        pushSync({
+          kind: 'media_ready',
+          peerId: item.peerId,
+          msgId: item.msgId,
+          mediaUrl: url,
+        });
+      }
+    } catch (err) {
+      debugLog('fetchOneMsgMedia err url=' + item.url + ' ' + String(err));
+    }
+  }
+
+  function drainMediaQueue() {
+    while (activeMediaFetches < 4 && mediaQueue.length > 0) {
+      const item = mediaQueue.shift();
+      activeMediaFetches++;
+      fetchOneMsgMedia(item).finally(function () {
+        activeMediaFetches--;
+        drainMediaQueue();
+      });
+    }
   }
 
   function findUnreadForChat(resObj, chatId, chatObj) {
     if (chatObj && typeof chatObj.unreadCount === 'number') return chatObj.unreadCount;
     if (!resObj || typeof resObj !== 'object') return 0;
+    const trs = resObj.threadReadStatesById && resObj.threadReadStatesById[chatId];
+    if (trs && typeof trs === 'object') {
+      if (typeof trs.unreadCount === 'number') return trs.unreadCount;
+      if (trs['-1'] && typeof trs['-1'].unreadCount === 'number') return trs['-1'].unreadCount;
+    }
     const vals = Object.values(resObj);
     for (let i = 0; i < vals.length; i++) {
       const v = vals[i];
@@ -317,17 +622,40 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     return 0;
   }
 
-  async function syncFromWorker() {
-    if (!workerRef) return;
-    try {
-      const res = await callWorker('fetchChats', [{ limit: 80, withPinned: true }]);
-      if (!res || !Array.isArray(res.chats)) return;
-
-      if (Array.isArray(res.users)) {
-        for (let i = 0; i < res.users.length; i++) cacheUser(res.users[i]);
+  function ingestNotifySettingsMap(resObj) {
+    if (!resObj || typeof resObj !== 'object') return;
+    const candidates = [
+      resObj.notifySettingsById,
+      resObj.notifyExceptionById,
+      resObj.notifyExceptionsById,
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      const map = candidates[i];
+      if (map && typeof map === 'object') {
+        const keys = Object.keys(map);
+        for (let j = 0; j < keys.length; j++) {
+          notifyById.set(String(keys[j]), map[keys[j]]);
+        }
       }
-      for (let i = 0; i < res.chats.length; i++) cacheChat(res.chats[i]);
+    }
+  }
 
+  async function syncFromWorker(isPeriodic, force) {
+    if (!workerRef) return;
+    if (syncInFlight) return;
+    if (!force && Date.now() - lastSyncMs < 3500) return;
+    syncInFlight = true;
+    try {
+      const res = await callWorker('fetchChats', [{ limit: isPeriodic ? 40 : 85, withPinned: true }]);
+      lastSyncMs = Date.now();
+      if (!res || !Array.isArray(res.chats)) return;
+      apiFullyReady = true;
+
+      ingestNotifySettingsMap(res);
+      cacheUsersAny(res.users);
+      cacheChatsAny(res.chats);
+
+      const statuses = (res.userStatusesById && typeof res.userStatusesById === 'object') ? res.userStatusesById : {};
       const pinnedSet = new Set(Array.isArray(res.orderedPinnedIds) ? res.orderedPinnedIds.map(String) : []);
       const lastMsgMap = new Map();
       const normalizedMessages = [];
@@ -350,29 +678,52 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
         const u = usersById.get(peerId);
         const title = c.title || (u ? userDisplayName(u) : peerId);
         const lm = lastMsgMap.get(peerId);
+        const st = statuses[peerId];
         conversations.push({
           peerId: peerId,
           threadType: mapThreadType(c),
           title: title,
+          avatar: avatarUrlById.get(peerId) || '',
           lastMessageText: lm ? lm.text : '',
           lastMessageAt: lm ? lm.timestamp : 0,
           lastMessageSender: lm ? (lm.isSelf ? 'Bạn' : lm.senderName) : '',
           unreadCount: findUnreadForChat(res, peerId, c),
           pinned: pinnedSet.has(peerId),
           canSend: canPostToChat(c),
+          isMuted: isPeerMuted(peerId, c),
+          isOnline: Boolean(st && st.type === 'userStatusOnline'),
         });
+      }
+
+      // Queue avatars in visible sidebar order: own profile first, then pinned & newest dialogs!
+      if (selfUserId) queueAvatarFetch(selfUserId, true);
+      const sortedForAvatars = conversations.slice().sort(function (a, b) {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
+      });
+      for (let i = 0; i < sortedForAvatars.length; i++) {
+        queueAvatarFetch(sortedForAvatars[i].peerId, i < 18);
       }
 
       const selfObj = selfUserId ? usersById.get(selfUserId) : null;
       pushSync({
         kind: 'sync_snapshot',
         selfUser: selfObj
-          ? { id: String(selfObj.id), displayName: userDisplayName(selfObj), phone: selfObj.phoneNumber || '' }
+          ? {
+              id: String(selfObj.id),
+              displayName: userDisplayName(selfObj),
+              phone: selfObj.phoneNumber || '',
+              avatar: avatarUrlById.get(String(selfObj.id)) || '',
+            }
           : null,
         conversations: conversations,
         messages: normalizedMessages,
       });
-    } catch (_) {}
+    } catch (err) {
+      debugLog('syncFromWorker err=' + String((err && err.message) || err));
+    } finally {
+      syncInFlight = false;
+    }
   }
 
   async function syncFromIndexedDb() {
@@ -394,6 +745,13 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
             db.close();
             if (!gs || typeof gs !== 'object') return;
             if (gs.currentUserId) selfUserId = String(gs.currentUserId);
+
+            if (gs.chats && gs.chats.notifyExceptionById) {
+              const nk = Object.keys(gs.chats.notifyExceptionById);
+              for (let i = 0; i < nk.length; i++) {
+                notifyById.set(String(nk[i]), gs.chats.notifyExceptionById[nk[i]]);
+              }
+            }
 
             const uMap = (gs.users && gs.users.byId) || {};
             const uKeys = Object.keys(uMap);
@@ -451,17 +809,21 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
                 peerId: peerId,
                 threadType: mapThreadType(c),
                 title: title,
+                avatar: avatarUrlById.get(peerId) || '',
                 lastMessageText: latest ? latest.text : '',
                 lastMessageAt: latest ? latest.timestamp : 0,
                 lastMessageSender: latest ? (latest.isSelf ? 'Bạn' : latest.senderName) : '',
                 unreadCount: unread,
                 pinned: pinnedSet.has(peerId),
                 canSend: canPostToChat(c),
+                isMuted: isPeerMuted(peerId, c),
               });
+              if (i < 40) queueAvatarFetch(peerId);
             }
 
             if (conversations.length > 0 || selfUserId) {
               activateHeadlessLowMemoryMode();
+              if (selfUserId) queueAvatarFetch(selfUserId);
               const selfObj = selfUserId ? usersById.get(selfUserId) : null;
               pushSync({
                 kind: 'sync_snapshot',
@@ -482,10 +844,48 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     } catch (_) {}
   }
 
+  function emitNormalizedMessage(raw, isFromNew, replaceLocalId) {
+    const nm = normalizeMsg(raw);
+    if (!nm) return;
+    if (replaceLocalId !== undefined && replaceLocalId !== null) {
+      nm.replaceLocalId = String(replaceLocalId);
+    }
+    const c = chatsById.get(nm.peerId);
+    const u = usersById.get(nm.peerId);
+    if (nm.senderId) queueAvatarFetch(nm.senderId);
+    if (nm.mediaFetchUrl) queueMsgMediaFetch(nm.peerId, nm.id, nm.mediaFetchUrl);
+    pushSync({
+      kind: 'new_message',
+      incrementUnread: Boolean(isFromNew) && !nm.isSelf,
+      conversation: c
+        ? {
+            peerId: nm.peerId,
+            threadType: mapThreadType(c),
+            title: c.title || (u ? userDisplayName(u) : nm.peerId),
+            avatar: avatarUrlById.get(nm.peerId) || '',
+            canSend: canPostToChat(c),
+            isMuted: isPeerMuted(nm.peerId, c),
+          }
+        : null,
+      message: nm,
+    });
+  }
+
+  let dbgUpdateCount = 0;
   function handleWorkerUpdate(upd) {
     if (!upd || typeof upd !== 'object') return;
     const t = upd['@type'];
+    if (dbgUpdateCount < 35) {
+      dbgUpdateCount++;
+      debugLog('upd #' + dbgUpdateCount + ' @type=' + t + ' chatId=' + (upd.chatId || upd.id || ''));
+    }
     switch (t) {
+      case 'updateApiReady': {
+        apiFullyReady = true;
+        notifyWorkerReady();
+        if (isSessionAuthenticated) setTimeout(function () { syncFromWorker(false, true); }, 250);
+        break;
+      }
       case 'updateAuthorizationState': {
         if (upd.authorizationState === 'authorizationStateWaitQrCode') {
           isSessionAuthenticated = false;
@@ -505,8 +905,14 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
       case 'updateCurrentUser': {
         if (upd.currentUser) {
           cacheUser(Object.assign({}, upd.currentUser, { isSelf: true }));
-          syncFromWorker();
+          queueAvatarFetch(String(upd.currentUser.id));
+          syncFromWorker(false);
         }
+        break;
+      }
+      case 'updateEntities': {
+        if (upd.users) cacheUsersAny(upd.users);
+        if (upd.chats) cacheChatsAny(upd.chats);
         break;
       }
       case 'updateUser': {
@@ -514,9 +920,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
         break;
       }
       case 'updateUsers': {
-        if (Array.isArray(upd.users)) {
-          for (let i = 0; i < upd.users.length; i++) cacheUser(upd.users[i]);
-        }
+        if (upd.users) cacheUsersAny(upd.users);
         break;
       }
       case 'updateChat': {
@@ -524,8 +928,18 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
         break;
       }
       case 'updateChats': {
-        if (Array.isArray(upd.chats)) {
-          for (let i = 0; i < upd.chats.length; i++) cacheChat(upd.chats[i]);
+        if (upd.chats) cacheChatsAny(upd.chats);
+        break;
+      }
+      case 'updateChatNotifySettings': {
+        if (upd.id && upd.notifySettings) {
+          const pid = String(upd.id);
+          notifyById.set(pid, upd.notifySettings);
+          pushSync({
+            kind: 'mute_state',
+            peerId: pid,
+            isMuted: isPeerMuted(pid, chatsById.get(pid)),
+          });
         }
         break;
       }
@@ -541,27 +955,74 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
         }
         break;
       }
+      case 'updateMessage': {
+        // Real-time incoming private, group, and channel messages arrive as updateMessage!
+        if (upd.message && (upd.isFull || upd.isFromNew || upd.message.content)) {
+          const raw = Object.assign({ id: upd.id, chatId: upd.chatId }, upd.message);
+          emitNormalizedMessage(raw, Boolean(upd.isFromNew), null);
+        }
+        break;
+      }
+      case 'updateChatLastMessage': {
+        if (upd.lastMessage) {
+          const raw = Object.assign({ chatId: upd.id }, upd.lastMessage);
+          emitNormalizedMessage(raw, false, null);
+        }
+        break;
+      }
       case 'newMessage':
       case 'updateMessageSendSucceeded': {
         const raw = upd.message || (upd.id !== undefined && upd.chatId ? upd : null);
-        const nm = normalizeMsg(raw);
-        if (nm) {
-          if (t === 'updateMessageSendSucceeded' && upd.localId !== undefined) {
-            nm.replaceLocalId = String(upd.localId);
-          }
-          const c = chatsById.get(nm.peerId);
-          const u = usersById.get(nm.peerId);
+        if (raw) {
+          emitNormalizedMessage(
+            raw,
+            false,
+            t === 'updateMessageSendSucceeded' ? upd.localId : null
+          );
+        }
+        break;
+      }
+      case 'updateMessageReactions': {
+        if (upd.chatId && upd.id !== undefined && upd.reactions) {
           pushSync({
-            kind: 'new_message',
-            conversation: c
-              ? {
-                  peerId: nm.peerId,
-                  threadType: mapThreadType(c),
-                  title: c.title || (u ? userDisplayName(u) : nm.peerId),
-                  canSend: canPostToChat(c),
-                }
-              : null,
-            message: nm,
+            kind: 'reactions_updated',
+            peerId: String(upd.chatId),
+            msgId: String(upd.id),
+            reactions: extractReactions(upd.reactions),
+          });
+        }
+        break;
+      }
+      case 'updateChatTypingStatus': {
+        if (upd.id) {
+          const ts = upd.typingStatus;
+          const uid = ts && ts.userId ? String(ts.userId) : '';
+          const u = uid ? usersById.get(uid) : null;
+          pushSync({
+            kind: 'typing',
+            peerId: String(upd.id),
+            senderName: u ? userDisplayName(u) : '',
+            active: Boolean(ts && ts.action),
+          });
+        }
+        break;
+      }
+      case 'updateUserStatus': {
+        if (upd.userId && upd.status) {
+          pushSync({
+            kind: 'user_status',
+            peerId: String(upd.userId),
+            isOnline: upd.status.type === 'userStatusOnline',
+          });
+        }
+        break;
+      }
+      case 'deleteMessages': {
+        if (Array.isArray(upd.ids) && upd.ids.length > 0) {
+          pushSync({
+            kind: 'messages_deleted',
+            peerId: upd.chatId ? String(upd.chatId) : '',
+            msgIds: upd.ids.map(String),
           });
         }
         break;
@@ -583,6 +1044,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     if (!worker || worker.__ztHooked) return;
     worker.__ztHooked = true;
     workerRef = worker;
+    debugLog('attachWorker hooked! href=' + location.href);
 
     worker.addEventListener('message', function (ev) {
       const payloads = ev && ev.data && ev.data.payloads;
@@ -607,7 +1069,10 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
 
     if (!initialWorkerSynced) {
       initialWorkerSynced = true;
-      setTimeout(syncFromWorker, 2200);
+      setTimeout(function () { syncFromWorker(false); }, 1800);
+      setInterval(function () {
+        if (isSessionAuthenticated && workerRef) syncFromWorker(true);
+      }, 25000);
     }
   }
 
@@ -623,7 +1088,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
         startQrWatcher();
       } else if (node.sessionData) {
         activateHeadlessLowMemoryMode();
-        setTimeout(syncFromWorker, 1500);
+        setTimeout(function () { syncFromWorker(false); }, 1200);
       }
       return;
     }
@@ -644,22 +1109,22 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
 
   window.__ZT_TG_BRIDGE__ = {
     syncNow: function () {
-      return syncFromWorker();
+      return syncFromWorker(false, true);
     },
     fetchHistory: async function (peerId, limit) {
       try {
         const id = String(peerId);
         let chat = resolveChatForWorker(id);
         if (!chat || (!id.startsWith('-') && !chat.accessHash)) {
-          await syncFromWorker();
+          await syncFromWorker(false, true);
           chat = resolveChatForWorker(id);
         }
         if (!chat) return;
+        queueAvatarFetch(id, true);
         const res = await callWorker('fetchMessages', [{ chat: chat, threadId: -1, limit: limit || 50 }]);
         if (!res) return;
-        if (Array.isArray(res.users)) {
-          for (let i = 0; i < res.users.length; i++) cacheUser(res.users[i]);
-        }
+        cacheUsersAny(res.users);
+        cacheChatsAny(res.chats);
         const list = [];
         if (Array.isArray(res.messages)) {
           for (let i = 0; i < res.messages.length; i++) {
@@ -667,15 +1132,31 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
             if (nm) list.push(nm);
           }
         }
+        list.sort(function (a, b) { return a.timestamp - b.timestamp; });
+        let mediaQueued = 0;
+        let sendersQueued = 0;
+        for (let i = list.length - 1; i >= 0; i--) {
+          const item = list[i];
+          if (item.senderId && sendersQueued < 25) {
+            queueAvatarFetch(item.senderId, true);
+            sendersQueued++;
+          }
+          if (item.mediaFetchUrl && mediaQueued < 16) {
+            queueMsgMediaFetch(id, item.id, item.mediaFetchUrl, true);
+            mediaQueued++;
+          }
+        }
         pushSync({ kind: 'history_batch', peerId: id, messages: list });
-      } catch (_) {}
+      } catch (err) {
+        debugLog('fetchHistory err peer=' + peerId + ' ' + String(err));
+      }
     },
-    sendText: async function (peerId, text) {
+    sendText: async function (peerId, text, replyToId, attachmentMeta) {
       const id = String(peerId);
       try {
         let chat = resolveChatForWorker(id);
         if (!chat || (!id.startsWith('-') && !chat.accessHash)) {
-          await syncFromWorker();
+          await syncFromWorker(false);
           chat = resolveChatForWorker(id);
         }
         if (!chat) {
@@ -684,13 +1165,62 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
         if (!canPostToChat(chat)) {
           throw new Error('Kênh thông báo chỉ đọc (bạn không có quyền đăng bài vào kênh này).');
         }
-        await callWorker('sendMessage', [{ chat: chat, text: String(text) }]);
+        const payload = { chat: chat, text: String(text || '') };
+        if (replyToId) {
+          const numReply = Number(replyToId);
+          if (Number.isFinite(numReply) && numReply > 0) {
+            payload.replyInfo = { type: 'message', replyToMsgId: numReply };
+          }
+        }
+        let withCb = false;
+        if (attachmentMeta && attachmentMeta.mediaKey) {
+          const resp = await fetch('http://ztsync.localhost/media/' + attachmentMeta.mediaKey);
+          if (!resp.ok) throw new Error('Không đọc được tệp đính kèm cục bộ.');
+          const blob = await resp.blob();
+          const mime = attachmentMeta.mimeType || blob.type || 'application/octet-stream';
+          const isImage = /^image\/(png|jpeg|jpg|webp)$/i.test(mime);
+          const blobUrl = URL.createObjectURL(blob);
+          payload.attachment = {
+            blobUrl: blobUrl,
+            filename: attachmentMeta.filename || attachmentMeta.mediaKey,
+            mimeType: mime,
+            size: blob.size,
+            quick: isImage ? { width: 1200, height: 1200 } : undefined,
+            shouldSendAsFile: !isImage,
+          };
+          withCb = true;
+        }
+        await callWorker('sendMessage', [payload], withCb);
       } catch (err) {
         pushSync({
           kind: 'send_failed',
           peerId: id,
           localId: '',
           error: String((err && err.message) || err || 'Không gửi được tin nhắn Telegram.'),
+        });
+      }
+    },
+    sendReaction: async function (peerId, msgId, emoji, remove) {
+      const id = String(peerId);
+      try {
+        let chat = resolveChatForWorker(id);
+        if (!chat || (!id.startsWith('-') && !chat.accessHash)) {
+          await syncFromWorker(false);
+          chat = resolveChatForWorker(id);
+        }
+        if (!chat) return;
+        const numId = Number(msgId);
+        if (!Number.isFinite(numId) || numId <= 0) return;
+        const reactions = remove ? [] : [{ type: 'emoji', emoticon: String(emoji) }];
+        await callWorker('sendReaction', [
+          { chat: chat, messageId: numId, reactions: reactions, shouldAddToRecent: true },
+        ]);
+      } catch (err) {
+        pushSync({
+          kind: 'send_failed',
+          peerId: id,
+          localId: '',
+          error: String((err && err.message) || err || 'Không thả được cảm xúc Telegram.'),
         });
       }
     },
@@ -704,7 +1234,7 @@ const TELEGRAM_BRIDGE_INIT_SCRIPT: &str = r#"
     },
   };
 
-  setTimeout(syncFromIndexedDb, 350);
+  setTimeout(syncFromIndexedDb, 300);
 })();
 "#;
 
@@ -856,12 +1386,13 @@ pub fn ensure_telegram_webview(
     let acc_for_title = account_id.to_string();
     let app_for_load = app.clone();
     let app_for_title = app.clone();
+    let init_script = TELEGRAM_BRIDGE_INIT_SCRIPT.replace("__ACCOUNT_ID__", account_id);
 
     let mut builder = WebviewBuilder::new(account_id, WebviewUrl::External(tg_url))
         .background_color(Color(13, 16, 20, 255))
         .data_directory(shared_data_dir)
         .profile_identifier(profile_id)
-        .initialization_script(TELEGRAM_BRIDGE_INIT_SCRIPT)
+        .initialization_script(&init_script)
         .on_navigation(move |url| {
             if is_allowed_telegram_url(url) {
                 true
@@ -911,7 +1442,7 @@ pub fn ensure_telegram_webview(
         builder = builder.additional_browser_args(browser_args_for_ui());
     }
 
-    // Permanently hidden 1x1 headless background engine — never displayed as a legacy web view
+    // Permanently hidden 1x1 headless background protocol engine
     let wv = window
         .add_child(
             builder,

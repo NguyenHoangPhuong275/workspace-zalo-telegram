@@ -1,8 +1,28 @@
 export type Platform = "zalo" | "telegram";
 export type AccountStatus = "online" | "connecting" | "reconnecting" | "offline" | "error";
 export type ThreadType = "user" | "group" | "channel";
-
 export type AccountMode = "protocol" | "webview";
+
+export interface MessageReaction {
+  emoji: string;
+  count: number;
+  isSelf: boolean;
+}
+
+export interface ReplyPreview {
+  id: string;
+  senderName: string;
+  text: string;
+}
+
+export interface StagedAttachment {
+  mediaKey: string;
+  filePath: string;
+  previewUrl: string;
+  filename: string;
+  mimeType: string;
+  isImage: boolean;
+}
 
 export interface PublicAccount {
   id: string;
@@ -35,24 +55,38 @@ export interface Conversation {
   unreadCount: number;
   pinned: boolean;
   canSend?: boolean;
+  isMuted?: boolean;
+  isOnline?: boolean;
   tags: string[];
 }
 
 export interface ChatMessage {
   id: string;
+  cliMsgId?: string;
   convId: string;
   accountId: string;
   platform: Platform;
   peerId: string;
   senderId: string;
   senderName: string;
+  senderAvatar?: string;
   isSelf: boolean;
   text: string;
   mediaType: string | null;
   mediaUrl: string | null;
   timestamp: number;
   replyToId: string | null;
+  replyTo?: ReplyPreview | null;
+  reactions?: MessageReaction[];
   status: string;
+}
+
+export interface TypingEventPayload {
+  convId: string;
+  accountId: string;
+  peerId: string;
+  senderName: string;
+  active: boolean;
 }
 
 export interface BridgeStateResponse {

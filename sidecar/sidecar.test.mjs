@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { UnifiedStore } from "./store.mjs";
-import { extractZaloMessagePayload } from "./zalo-adapter.mjs";
+import { extractZaloMessagePayload, zaloIconToEmoji, emojiToZaloIcon } from "./zalo-adapter.mjs";
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "zalo-tg-sidecar-test-"));
@@ -82,6 +82,108 @@ test("extractZaloMessagePayload normalizes string and attachment payloads", () =
   });
   assert.equal(photo.mediaType, "Ảnh");
   assert.equal(photo.mediaUrl, "https://example.com/a.jpg");
+  assert.equal(zaloIconToEmoji("/-heart"), "❤️");
+  assert.equal(emojiToZaloIcon("👍"), "/-strong");
+});
+
+test("UnifiedStore excludes muted channels from unreadTotal and supports avatars, media, reactions, replies, and deletions", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    store.upsertAccount({
+      id: "tg_web_test01",
+      platform: "telegram",
+      mode: "webview",
+      externalUserId: "9001",
+      label: "Tele Test",
+      status: "online",
+    });
+
+    store.upsertConversation({
+      accountId: "tg_web_test01",
+      platform: "telegram",
+      peerId: "1001",
+      title: "Bạn thân",
+      unreadCount: 4,
+      isMuted: false,
+    });
+    store.upsertConversation({
+      accountId: "tg_web_test01",
+      platform: "telegram",
+      peerId: "-100999",
+      threadType: "channel",
+      title: "Kênh bị tắt tiếng",
+      unreadCount: 483000,
+      isMuted: true,
+    });
+
+    // Only unmuted chats count toward active unreadTotal
+    const pub = store.toPublicAccount(store.getAccount("tg_web_test01"));
+    assert.equal(pub.unreadTotal, 4);
+
+    // Append message + reply auto-resolution + avatar backfill + media + reactions + deletion
+    const convId = store.makeConvId("tg_web_test01", "1001");
+    store.appendMessage({
+      id: "501",
+      accountId: "tg_web_test01",
+      platform: "telegram",
+      peerId: "1001",
+      senderId: "1001",
+      senderName: "Bạn thân",
+      isSelf: false,
+      text: "Tin gốc",
+      mediaType: "Ảnh",
+      timestamp: 1700000010000,
+    });
+    store.appendMessage({
+      id: "502",
+      accountId: "tg_web_test01",
+      platform: "telegram",
+      peerId: "1001",
+      senderId: "9001",
+      senderName: "Bạn",
+      isSelf: true,
+      text: "Trả lời tin gốc",
+      replyToId: "501",
+      timestamp: 1700000011000,
+    });
+
+    const msgs = store.getMessages(convId);
+    assert.equal(msgs[1].replyTo.id, "501");
+    assert.equal(msgs[1].replyTo.text, "Tin gốc");
+
+    const avRes = store.setPeerAvatar("tg_web_test01", "1001", "http://ztmedia.localhost/av_1001.jpg", false);
+    assert.equal(avRes.convUpdated, true);
+    assert.equal(store.getConversation(convId).avatar, "http://ztmedia.localhost/av_1001.jpg");
+    assert.equal(store.getMessages(convId)[0].senderAvatar, "http://ztmedia.localhost/av_1001.jpg");
+
+    store.setMessageMediaUrl(convId, "501", "http://ztmedia.localhost/m_501.jpg");
+    // Re-merging history without mediaUrl must preserve cached mediaUrl
+    store.mergeHistoryMessage({
+      id: "501",
+      accountId: "tg_web_test01",
+      platform: "telegram",
+      peerId: "1001",
+      senderId: "1001",
+      senderName: "Bạn thân",
+      isSelf: false,
+      text: "Tin gốc",
+      mediaType: "Ảnh",
+      timestamp: 1700000010000,
+    });
+    assert.equal(store.getMessages(convId)[0].mediaUrl, "http://ztmedia.localhost/m_501.jpg");
+
+    store.toggleReaction(convId, "501", "❤️", true);
+    assert.deepEqual(store.getMessages(convId)[0].reactions, [{ emoji: "❤️", count: 1, isSelf: true }]);
+    store.toggleReaction(convId, "501", "❤️", true);
+    assert.deepEqual(store.getMessages(convId)[0].reactions, []);
+
+    const deleted = store.deleteMessages("tg_web_test01", "1001", ["502"]);
+    assert.deepEqual(deleted, [convId]);
+    assert.equal(store.getMessages(convId).length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo QR generation + cancel", async () => {
@@ -239,6 +341,31 @@ test("sidecar JSON-RPC handles ping, Telegram QR account creation, and live Zalo
     const msgsDedup = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
     assert.equal(msgsDedup.messages.length, 3);
     assert.equal(msgsDedup.messages[2].id, "103");
+
+    // Realtime avatar, media, reaction, and deletion sync events
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: { kind: "avatar_ready", peerId: "777000", isSelf: false, avatarUrl: "http://ztmedia.localhost/av_777000.jpg" },
+    });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: { kind: "media_ready", peerId: "777000", msgId: "102", mediaUrl: "http://ztmedia.localhost/m_102.jpg" },
+    });
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: { kind: "reactions_updated", peerId: "777000", msgId: "102", reactions: [{ emoji: "🔥", count: 2, isSelf: true }] },
+    });
+    const msgsEnriched = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
+    const msg102 = msgsEnriched.messages.find((m) => m.id === "102");
+    assert.equal(msg102.mediaUrl, "http://ztmedia.localhost/m_102.jpg");
+    assert.deepEqual(msg102.reactions, [{ emoji: "🔥", count: 2, isSelf: true }]);
+
+    await rpc("telegram_webview_sync", {
+      accountId: tgWeb.account.id,
+      data: { kind: "messages_deleted", peerId: "777000", msgIds: ["103"] },
+    });
+    const msgsAfterDel = await rpc("get_messages", { convId: `${tgWeb.account.id}:777000` });
+    assert.equal(msgsAfterDel.messages.length, 2);
 
     // Modal QR flow for Telegram promotes pending account only upon login and cleans up on cancel
     const tgQrFlow = await rpc("telegram_start_qr", { label: "TG Modal" });
