@@ -1,7 +1,10 @@
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
+
+static CACHE_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const SHELL_WEBVIEW_LABEL: &str = "shell";
@@ -41,18 +44,34 @@ pub fn media_url_for_key(key: &str) -> String {
     format!("{ZTMEDIA_ORIGIN}/{key}")
 }
 
-/// Writes media bytes into `dir/key`, creating `dir` lazily if it does not exist yet.
+/// Atomically writes media bytes into `dir/key` via a temporary file + rename so
+/// concurrent `ztmedia://` readers never observe half-written or 0-byte images.
 pub fn write_cached_media(dir: &Path, key: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     let file_path = dir.join(key);
-    match std::fs::write(&file_path, bytes) {
-        Ok(()) => Ok(file_path),
+    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = match std::fs::write(&tmp_path, bytes) {
+        Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir)?;
-            std::fs::write(&file_path, bytes)?;
-            Ok(file_path)
+            std::fs::write(&tmp_path, bytes)
         }
         Err(err) => Err(err),
+    };
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
+
+    if std::fs::rename(&tmp_path, &file_path).is_err() {
+        // Windows can reject rename over an existing file when another handle is open;
+        // fall back to direct overwrite and always clean up the temp file.
+        let fallback = std::fs::write(&file_path, bytes);
+        let _ = std::fs::remove_file(&tmp_path);
+        fallback?;
+    }
+    Ok(file_path)
 }
 
 pub fn resolve_base_data_dir(env_override: Option<&str>, app_local_data_dir: PathBuf) -> PathBuf {

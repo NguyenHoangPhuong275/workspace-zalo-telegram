@@ -109,15 +109,15 @@ export const EMOJI_CATEGORIES: EmojiCategory[] = [
   },
 ];
 
-// Native Telegram / Zalo 7-color deterministic peer palette
+// Calm, flat native peer palette (solid matte tones, zero gradients)
 const PEER_PALETTE = [
-  { bg: "linear-gradient(135deg, #ff7b72 0%, #d93f3b 100%)", text: "#ff8a80" },
-  { bg: "linear-gradient(135deg, #ffb74d 0%, #e67e22 100%)", text: "#ffb74d" },
-  { bg: "linear-gradient(135deg, #ba68c8 0%, #8e24aa 100%)", text: "#ce93d8" },
-  { bg: "linear-gradient(135deg, #66bb6a 0%, #2e7d32 100%)", text: "#81c784" },
-  { bg: "linear-gradient(135deg, #26c6da 0%, #00838f 100%)", text: "#4dd0e1" },
-  { bg: "linear-gradient(135deg, #42a5f5 0%, #1565c0 100%)", text: "#64b5f6" },
-  { bg: "linear-gradient(135deg, #ec407a 0%, #ad1457 100%)", text: "#f48fb1" },
+  { bg: "#b94a48", text: "#f28b82" },
+  { bg: "#b86b2b", text: "#f6ad55" },
+  { bg: "#7e509b", text: "#c792ea" },
+  { bg: "#3a7d4c", text: "#7bc98d" },
+  { bg: "#2b7a88", text: "#63c5d4" },
+  { bg: "#3369a8", text: "#73aef0" },
+  { bg: "#a8446c", text: "#ed82ab" },
 ];
 
 const peerPaletteCache = new Map<string, { bg: string; text: string }>();

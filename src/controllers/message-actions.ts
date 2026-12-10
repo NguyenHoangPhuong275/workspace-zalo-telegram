@@ -13,22 +13,43 @@ import {
   upsertConversationLocal,
 } from "../state";
 import type { ChatMessage, Conversation, QuickReplyItem } from "../types";
-import { isTempLocalId, parseTelegramDeepLink } from "../utils";
-import { focusComposerWithValue, jumpToMessage } from "./dom-helpers";
-import { ensureLibraryRequested } from "./media";
+import { cleanErrorMessage, isBenignError, isTempLocalId, parseTelegramDeepLink } from "../utils";
+import { focusComposerWithValue, focusElementNoScroll, jumpToMessage } from "./dom-helpers";
+import { cancelMediaSearchTimers, ensureLibraryRequested } from "./media";
 import { markMessageEnter, triggerTransientClass } from "./motion";
 
 let inlineBtnTimer: number | null = null;
 let lastSentTypingAt = 0;
+let lastSentTypingConvId = "";
+let sendingQuickText = false;
+let pendingQuickReplyOp = false;
+const pendingReactions = new Set<string>();
+const pendingMsgOps = new Set<string>();
+
+export function clearPendingInlineButton() {
+  if (inlineBtnTimer !== null) {
+    window.clearTimeout(inlineBtnTimer);
+    inlineBtnTimer = null;
+  }
+  state.pendingInlineBtnKey = null;
+}
+
+export function resetTypingThrottle() {
+  lastSentTypingAt = 0;
+  lastSentTypingConvId = "";
+}
 
 export function notifyComposerTyping(rawValue: string) {
-  const now = Date.now();
-  if (!rawValue.trim() || now - lastSentTypingAt <= 4000) return;
-  lastSentTypingAt = now;
   const conv = activeConversation();
-  if (conv?.platform === "telegram") {
+  if (!conv) return;
+  const now = Date.now();
+  if (!rawValue.trim()) return;
+  if (conv.id === lastSentTypingConvId && now - lastSentTypingAt <= 4000) return;
+  lastSentTypingAt = now;
+  lastSentTypingConvId = conv.id;
+  if (conv.platform === "telegram") {
     telegramApi.sendTyping(conv.accountId, conv.peerId).catch(() => {});
-  } else if (conv?.platform === "zalo") {
+  } else if (conv.platform === "zalo") {
     bridgeCall("zalo_send_typing", { convId: conv.id }).catch(() => {});
   }
 }
@@ -36,7 +57,8 @@ export function notifyComposerTyping(rawValue: string) {
 export async function sendQuickTextToActiveConv(text: string) {
   const conv = activeConversation();
   const trimmed = text.trim();
-  if (!conv || !trimmed) return;
+  if (!conv || !trimmed || sendingQuickText) return;
+  sendingQuickText = true;
   try {
     if (conv.platform === "telegram") {
       await telegramApi.sendMessage({
@@ -62,7 +84,11 @@ export async function sendQuickTextToActiveConv(text: string) {
       scheduleRender({ convList: true, chatMessages: true, scrollToBottom: true });
     }
   } catch (err) {
-    showToast(`Gửi lệnh thất bại: ${String(err)}`);
+    if (!isBenignError(err)) {
+      showToast(`Gửi lệnh thất bại: ${cleanErrorMessage(err)}`);
+    }
+  } finally {
+    sendingQuickText = false;
   }
 }
 
@@ -74,11 +100,17 @@ export function handleTelegramLinkOrUrl(url: string) {
   if (tgDeep && tgAccId) {
     showToast(`Đang mở @${tgDeep.username}...`);
     telegramApi.resolveUsername(tgAccId, tgDeep.username, tgDeep.startParam).catch((err) => {
-      showToast(`Không mở được @${tgDeep.username}: ${String(err)}`);
+      if (!isBenignError(err)) {
+        showToast(`Không mở được @${tgDeep.username}: ${cleanErrorMessage(err)}`);
+      }
     });
     return;
   }
-  openExternalUrl(trimmed).catch((err) => showToast(`Không mở được liên kết: ${String(err)}`));
+  openExternalUrl(trimmed).catch((err) => {
+    if (!isBenignError(err)) {
+      showToast(`Không mở được liên kết: ${cleanErrorMessage(err)}`);
+    }
+  });
 }
 
 export async function handleClickInlineButton(msgId: string, rowIdx: number, colIdx: number) {
@@ -118,8 +150,9 @@ export async function handleClickInlineButton(msgId: string, rowIdx: number, col
     btn.type === "webView" ||
     btn.type === "simpleWebView"
   ) {
-    soundEngine.play("click");
     const key = `${msgId}:${rowIdx}:${colIdx}`;
+    if (state.pendingInlineBtnKey === key) return;
+    soundEngine.play("click");
     state.pendingInlineBtnKey = key;
     scheduleRender({ chatMessages: true });
     if (inlineBtnTimer !== null) window.clearTimeout(inlineBtnTimer);
@@ -139,14 +172,14 @@ export async function handleClickInlineButton(msgId: string, rowIdx: number, col
         dataOrUrl: btn.type === "webView" || btn.type === "simpleWebView" ? btn.url || "" : btn.data || "",
       });
     } catch (err) {
-      state.pendingInlineBtnKey = null;
+      clearPendingInlineButton();
       scheduleRender({ chatMessages: true });
-      showToast(`Thao tác nút thất bại: ${String(err)}`);
+      if (!isBenignError(err)) {
+        showToast(`Thao tác nút thất bại: ${cleanErrorMessage(err)}`);
+      }
     }
     return;
   }
-
-  showToast(`Nút "${btn.text}" chưa được hỗ trợ (${btn.type}).`);
 }
 
 export async function handleClickReplyKeyboard(rowIdx: number, colIdx: number) {
@@ -170,7 +203,9 @@ export async function handleClickReplyKeyboard(rowIdx: number, colIdx: number) {
         dataOrUrl: btn.url,
       });
     } catch (err) {
-      showToast(`Không mở được WebApp: ${String(err)}`);
+      if (!isBenignError(err)) {
+        showToast(`Không mở được WebApp: ${cleanErrorMessage(err)}`);
+      }
     }
     return;
   }
@@ -179,7 +214,7 @@ export async function handleClickReplyKeyboard(rowIdx: number, colIdx: number) {
 
 export async function stageFileForActiveConv(file: File) {
   const convId = state.selectedConvId;
-  if (!convId || !file) return;
+  if (!convId || !file || state.uploadingFile) return;
   if (file.size > 16 * 1024 * 1024) {
     showToast("Tệp vượt quá giới hạn 16 MB.");
     return;
@@ -198,7 +233,9 @@ export async function stageFileForActiveConv(file: File) {
       isImage: /^image\//i.test(mimeType) || /\.(png|jpe?g|webp|gif)$/i.test(safeName),
     };
   } catch (err) {
-    showToast(`Không đính kèm được tệp: ${String(err)}`);
+    if (!isBenignError(err)) {
+      showToast(`Không đính kèm được tệp: ${cleanErrorMessage(err)}`);
+    }
   } finally {
     state.uploadingFile = false;
     scheduleRender({ composer: true });
@@ -225,10 +262,15 @@ export async function sendCurrentMessage() {
       syncComposerControls(taEdit);
     }
     scheduleRender({ composer: true });
+    if (text === editing.text.trim()) {
+      return;
+    }
     try {
       await telegramApi.editMessage(conv.accountId, conv.peerId, editing.id, text);
     } catch (err) {
-      showToast(`Không sửa được tin nhắn: ${String(err)}`);
+      if (!isBenignError(err)) {
+        showToast(`Không sửa được tin nhắn: ${cleanErrorMessage(err)}`);
+      }
     }
     return;
   }
@@ -241,6 +283,7 @@ export async function sendCurrentMessage() {
   const hadDrawer = state.mediaDrawerOpen;
   state.sendingMessage = true;
   state.mediaDrawerOpen = false;
+  if (hadDrawer) cancelMediaSearchTimers();
   state.draftByConv[convId] = "";
   state.replyByConv[convId] = null;
   state.attachmentByConv[convId] = null;
@@ -253,6 +296,7 @@ export async function sendCurrentMessage() {
   if (hadChrome) scheduleRender({ composer: true });
   if (hadDrawer) scheduleRender({ mediaDrawer: true });
 
+  let sentOk = false;
   try {
     if (conv.platform === "telegram") {
       await telegramApi.sendMessage({
@@ -264,6 +308,7 @@ export async function sendCurrentMessage() {
         filename: attachment?.filename || null,
         mimeType: attachment?.mimeType || null,
       });
+      sentOk = true;
       soundEngine.play(attachment ? "media" : "send");
     } else {
       const res = await bridgeCall<{
@@ -278,6 +323,7 @@ export async function sendCurrentMessage() {
         filename: attachment?.filename || null,
         previewUrl: attachment?.previewUrl || null,
       });
+      sentOk = true;
       if (res.message) {
         appendMessageLocal(res.message, res.replaceLocalId);
         markMessageEnter(res.message.id);
@@ -290,13 +336,24 @@ export async function sendCurrentMessage() {
     state.draftByConv[convId] = text;
     if (reply) state.replyByConv[convId] = reply;
     if (attachment) state.attachmentByConv[convId] = attachment;
+    if (state.selectedConvId === convId) {
+      const taRestore = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+      if (taRestore) {
+        taRestore.value = text;
+        syncComposerControls(taRestore);
+      }
+    }
     scheduleRender({ composer: true });
-    showToast(`Gửi tin thất bại: ${String(err)}`);
+    if (!isBenignError(err)) {
+      showToast(`Gửi tin thất bại: ${cleanErrorMessage(err)}`);
+    }
   } finally {
     state.sendingMessage = false;
     const taAfter = document.getElementById("composer-input") as HTMLTextAreaElement | null;
     if (taAfter) syncComposerControls(taAfter);
-    scheduleRender({ scrollToBottom: true });
+    if (sentOk && state.selectedConvId === convId) {
+      scheduleRender({ scrollToBottom: true });
+    }
   }
 }
 
@@ -309,10 +366,13 @@ export async function handleToggleReaction(
 ) {
   const conv = activeConversation();
   if (!conv || !msgId || !emoji) return;
-  if (isTempLocalId(msgId)) {
-    showToast("Tin nhắn đang được gửi, thử lại sau giây lát.");
-    return;
-  }
+  if (isTempLocalId(msgId)) return;
+
+  const canon = canonicalReactionEmoji(emoji);
+  const lockKey = `${conv.id}:${msgId}:${canon}`;
+  if (pendingReactions.has(lockKey)) return;
+  pendingReactions.add(lockKey);
+
   if (sourceEl) {
     triggerTransientClass(sourceEl, "reaction-pop", 280);
   }
@@ -321,7 +381,6 @@ export async function handleToggleReaction(
     scheduleRender({ chatMessages: true });
   }
 
-  const canon = canonicalReactionEmoji(emoji);
   soundEngine.play(currentlySelf ? "reaction_remove" : "reaction_add");
   try {
     if (conv.platform === "telegram") {
@@ -334,7 +393,11 @@ export async function handleToggleReaction(
           emoji: canon,
           remove: currentlySelf,
         })
-        .catch((err) => showToast(`Không thả được cảm xúc: ${String(err)}`));
+        .catch((err) => {
+          if (!isBenignError(err)) {
+            showToast(`Không thả được cảm xúc: ${cleanErrorMessage(err)}`);
+          }
+        });
     } else {
       await bridgeCall("send_reaction", {
         convId: conv.id,
@@ -345,7 +408,11 @@ export async function handleToggleReaction(
       });
     }
   } catch (err) {
-    showToast(`Thả cảm xúc thất bại: ${String(err)}`);
+    if (!isBenignError(err)) {
+      showToast(`Thả cảm xúc thất bại: ${cleanErrorMessage(err)}`);
+    }
+  } finally {
+    window.setTimeout(() => pendingReactions.delete(lockKey), 240);
   }
 }
 
@@ -355,10 +422,12 @@ export async function handleConfirmForward() {
   const srcConv = conversationById(fm.sourceConvId);
   const srcMsg = (state.messagesByConv[fm.sourceConvId] || []).find((m) => m.id === fm.msgId);
   const textBody = fm.text || srcMsg?.text || "";
+  const totalSelected = fm.selectedConvIds.length;
   state.forwardModal.sending = true;
   scheduleRender({ modal: true });
 
   let okCount = 0;
+  let nativeTgForwardCount = 0;
   for (const targetId of fm.selectedConvIds) {
     const target = conversationById(targetId);
     if (!target) continue;
@@ -370,6 +439,7 @@ export async function handleConfirmForward() {
         !fm.msgId.includes(".")
       ) {
         await telegramApi.forwardMessages(srcConv.accountId, srcConv.peerId, target.peerId, [fm.msgId]);
+        nativeTgForwardCount++;
       } else if (target.platform === "telegram") {
         if (!textBody) continue;
         await telegramApi.sendMessage({
@@ -399,7 +469,11 @@ export async function handleConfirmForward() {
     sending: false,
   };
   scheduleRender({ modal: true });
-  showToast(okCount > 0 ? `Đã chuyển tiếp tới ${okCount} hội thoại.` : "Không chuyển tiếp được tin nhắn.");
+  if (okCount === 0) {
+    showToast("Không chuyển tiếp được tin nhắn.");
+  } else if (!(totalSelected === 1 && nativeTgForwardCount === 1)) {
+    showToast(`Đã chuyển tiếp tới ${okCount} hội thoại.`);
+  }
 }
 
 export async function handleMessageAction(
@@ -437,7 +511,7 @@ export async function handleMessageAction(
         text: target.dataset.text || "",
       };
       scheduleRender({ composer: true });
-      requestAnimationFrame(() => document.getElementById("composer-input")?.focus());
+      requestAnimationFrame(() => focusElementNoScroll("composer-input"));
       return true;
     case "cancel-reply":
       if (!state.selectedConvId) return true;
@@ -481,7 +555,9 @@ export async function handleMessageAction(
       if (handle && tgAccId) {
         showToast(`Đang mở @${handle}...`);
         telegramApi.resolveUsername(tgAccId, handle).catch((err) => {
-          showToast(`Không mở được @${handle}: ${String(err)}`);
+          if (!isBenignError(err)) {
+            showToast(`Không mở được @${handle}: ${cleanErrorMessage(err)}`);
+          }
         });
       }
       return true;
@@ -522,12 +598,22 @@ export async function handleMessageAction(
       return true;
     }
     case "toggle-bot-menu": {
-      state.botMenuOpen = !state.botMenuOpen;
+      const opening = !state.botMenuOpen;
+      const hadDrawer = state.mediaDrawerOpen;
+      state.botMenuOpen = opening;
+      if (opening) {
+        state.quickReplyOpen = false;
+        state.quickReplyAdding = false;
+        if (hadDrawer) {
+          state.mediaDrawerOpen = false;
+          cancelMediaSearchTimers();
+        }
+      }
       const conv = activeConversation();
-      if (state.botMenuOpen && conv?.platform === "telegram" && !conv.botInfo) {
+      if (opening && conv?.platform === "telegram" && !conv.botInfo) {
         telegramApi.fetchBotInfo(conv.accountId, conv.peerId).catch(() => {});
       }
-      scheduleRender({ composer: true });
+      scheduleRender({ composer: true, mediaDrawer: opening && hadDrawer });
       return true;
     }
     case "run-bot-command": {
@@ -544,7 +630,9 @@ export async function handleMessageAction(
       if (conv?.platform === "telegram" && url) {
         showToast("Đang mở ứng dụng Bot...");
         telegramApi.openBotMenuWebView(conv.accountId, conv.peerId, url).catch((err) => {
-          showToast(`Không mở được WebApp: ${String(err)}`);
+          if (!isBenignError(err)) {
+            showToast(`Không mở được WebApp: ${cleanErrorMessage(err)}`);
+          }
         });
       }
       return true;
@@ -556,7 +644,9 @@ export async function handleMessageAction(
           await telegramApi.startBot(conv.accountId, conv.peerId);
           showToast(`Đã gửi lệnh /start tới ${conv.title}.`);
         } catch (err) {
-          showToast(`Không khởi chạy được bot: ${String(err)}`);
+          if (!isBenignError(err)) {
+            showToast(`Không khởi chạy được bot: ${cleanErrorMessage(err)}`);
+          }
         }
       }
       return true;
@@ -570,6 +660,12 @@ export async function handleMessageAction(
       const cid = target.dataset.convId || state.selectedConvId || "";
       const mid = target.dataset.msgId || "";
       if (!cid || !mid) return true;
+      const hadHeaderMenus = state.accountMenuOpen || state.soundMenuOpen || state.themeMenuOpen;
+      const hadReactPop = Boolean(state.expandedReactionMsgId);
+      state.accountMenuOpen = false;
+      state.soundMenuOpen = false;
+      state.themeMenuOpen = false;
+      state.expandedReactionMsgId = null;
       const rect = target.getBoundingClientRect();
       state.contextMenu = {
         kind: "message",
@@ -578,7 +674,7 @@ export async function handleMessageAction(
         convId: cid,
         msgId: mid,
       };
-      scheduleRender({ contextMenu: true });
+      scheduleRender({ contextMenu: true, header: hadHeaderMenus, chatMessages: hadReactPop });
       return true;
     }
     case "start-edit-msg": {
@@ -599,6 +695,13 @@ export async function handleMessageAction(
       if (!state.selectedConvId) return true;
       state.editingMsgByConv[state.selectedConvId] = null;
       state.draftByConv[state.selectedConvId] = "";
+      {
+        const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+        if (ta) {
+          ta.value = "";
+          syncComposerControls(ta);
+        }
+      }
       scheduleRender({ composer: true });
       return true;
     case "pin-msg":
@@ -608,33 +711,45 @@ export async function handleMessageAction(
       const mid = target.dataset.msgId || "";
       const isUnpin = action === "unpin-msg";
       if (!conv || !mid) return true;
-      if (conv.platform === "telegram") {
-        telegramApi.pinMessage(conv.accountId, conv.peerId, mid, isUnpin).catch((err) => {
-          showToast(`Không thể ghim tin nhắn: ${String(err)}`);
-        });
-      } else {
-        const existing = state.pinnedByConv[conv.id] || [];
-        let next = existing;
-        if (isUnpin) {
-          next = existing.filter((p) => p.id !== mid);
-        } else {
-          const msg = (state.messagesByConv[conv.id] || []).find((m) => m.id === mid);
-          if (msg) {
-            next = [
-              {
-                id: msg.id,
-                senderName: msg.isSelf ? "Bạn" : msg.senderName || conv.title,
-                text: msg.text || (msg.mediaType ? `[${msg.mediaType}]` : ""),
-                timestamp: msg.timestamp,
-              },
-              ...existing.filter((p) => p.id !== mid),
-            ];
-          }
-        }
-        await bridgeCall("conv_set_pinned_messages", { convId: conv.id, messages: next });
-        showToast(isUnpin ? "Đã bỏ ghim tin nhắn." : "Đã ghim tin nhắn.");
+      const opKey = `${action}:${conv.id}:${mid}`;
+      if (pendingMsgOps.has(opKey)) {
+        scheduleRender({ contextMenu: true });
+        return true;
       }
+      pendingMsgOps.add(opKey);
       scheduleRender({ contextMenu: true });
+      try {
+        if (conv.platform === "telegram") {
+          await telegramApi.pinMessage(conv.accountId, conv.peerId, mid, isUnpin);
+        } else {
+          const existing = state.pinnedByConv[conv.id] || [];
+          let next = existing;
+          if (isUnpin) {
+            next = existing.filter((p) => p.id !== mid);
+          } else {
+            const msg = (state.messagesByConv[conv.id] || []).find((m) => m.id === mid);
+            if (msg) {
+              next = [
+                {
+                  id: msg.id,
+                  senderName: msg.isSelf ? "Bạn" : msg.senderName || conv.title,
+                  text: msg.text || (msg.mediaType ? `[${msg.mediaType}]` : ""),
+                  timestamp: msg.timestamp,
+                },
+                ...existing.filter((p) => p.id !== mid),
+              ];
+            }
+          }
+          await bridgeCall("conv_set_pinned_messages", { convId: conv.id, messages: next });
+          showToast(isUnpin ? "Đã bỏ ghim tin nhắn." : "Đã ghim tin nhắn.");
+        }
+      } catch (err) {
+        if (!isBenignError(err)) {
+          showToast(`Không thể ${isUnpin ? "bỏ ghim" : "ghim"} tin nhắn: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        window.setTimeout(() => pendingMsgOps.delete(opKey), 300);
+      }
       return true;
     }
     case "delete-msg": {
@@ -645,6 +760,12 @@ export async function handleMessageAction(
       const senderId = target.dataset.senderId || "";
       const forAll = target.dataset.forAll === "1";
       if (!conv || !mid) return true;
+      const opKey = `delete:${conv.id}:${mid}`;
+      if (pendingMsgOps.has(opKey)) {
+        scheduleRender({ contextMenu: true });
+        return true;
+      }
+      pendingMsgOps.add(opKey);
       scheduleRender({ contextMenu: true });
       try {
         if (conv.platform === "telegram") {
@@ -660,11 +781,19 @@ export async function handleMessageAction(
           showToast(forAll ? "Đã thu hồi tin nhắn Zalo." : "Đã xóa tin nhắn phía bạn.");
         }
       } catch (err) {
-        showToast(`Xóa tin nhắn thất bại: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Xóa tin nhắn thất bại: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        window.setTimeout(() => pendingMsgOps.delete(opKey), 300);
       }
       return true;
     }
     case "open-forward": {
+      const hadHeaderMenus = state.accountMenuOpen || state.soundMenuOpen || state.themeMenuOpen;
+      state.accountMenuOpen = false;
+      state.soundMenuOpen = false;
+      state.themeMenuOpen = false;
       state.contextMenu = null;
       const cid = target.dataset.convId || state.selectedConvId || "";
       const mid = target.dataset.msgId || "";
@@ -679,8 +808,8 @@ export async function handleMessageAction(
         selectedConvIds: [],
         sending: false,
       };
-      scheduleRender({ modal: true, contextMenu: true });
-      requestAnimationFrame(() => document.getElementById("forward-search-input")?.focus());
+      scheduleRender({ modal: true, contextMenu: true, header: hadHeaderMenus });
+      requestAnimationFrame(() => focusElementNoScroll("forward-search-input"));
       return true;
     }
     case "close-forward":
@@ -700,23 +829,28 @@ export async function handleMessageAction(
     case "confirm-forward":
       await handleConfirmForward();
       return true;
-    case "toggle-quick-reply":
-      state.quickReplyOpen = !state.quickReplyOpen;
+    case "toggle-quick-reply": {
+      const opening = !state.quickReplyOpen;
+      const hadDrawer = state.mediaDrawerOpen;
+      state.quickReplyOpen = opening;
       state.quickReplyAdding = false;
       state.botMenuOpen = false;
-      scheduleRender({ composer: true });
-      if (state.quickReplyOpen) {
-        requestAnimationFrame(() => document.getElementById("qr-filter-input")?.focus());
+      if (opening && hadDrawer) {
+        state.mediaDrawerOpen = false;
+        cancelMediaSearchTimers();
       }
+      scheduleRender({ composer: true, mediaDrawer: opening && hadDrawer });
       return true;
+    }
     case "toggle-add-quick-reply":
       state.quickReplyAdding = !state.quickReplyAdding;
       scheduleRender({ composer: true });
       if (state.quickReplyAdding) {
-        requestAnimationFrame(() => document.getElementById("qr-shortcut-input")?.focus());
+        requestAnimationFrame(() => focusElementNoScroll("qr-shortcut-input"));
       }
       return true;
     case "save-quick-reply": {
+      if (pendingQuickReplyOp) return true;
       const scEl = document.getElementById("qr-shortcut-input") as HTMLInputElement | null;
       const txEl = document.getElementById("qr-text-input") as HTMLTextAreaElement | null;
       const shortcut = (scEl?.value || "").trim();
@@ -725,6 +859,7 @@ export async function handleMessageAction(
         showToast("Vui lòng nhập nội dung tin nhắn mẫu.");
         return true;
       }
+      pendingQuickReplyOp = true;
       try {
         const res = await bridgeCall<{ quickReplies: QuickReplyItem[] }>("quick_replies_save", {
           shortcut,
@@ -735,7 +870,11 @@ export async function handleMessageAction(
         scheduleRender({ composer: true });
         showToast("Đã lưu mẫu tin nhắn nhanh.");
       } catch (err) {
-        showToast(`Lưu mẫu thất bại: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Lưu mẫu thất bại: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        pendingQuickReplyOp = false;
       }
       return true;
     }
@@ -753,14 +892,20 @@ export async function handleMessageAction(
       return true;
     }
     case "delete-quick-reply": {
+      if (pendingQuickReplyOp) return true;
       const qrId = target.dataset.qrId || "";
       if (!qrId) return true;
+      pendingQuickReplyOp = true;
       try {
         const res = await bridgeCall<{ quickReplies: QuickReplyItem[] }>("quick_replies_delete", { id: qrId });
         state.quickReplies = res.quickReplies || [];
         scheduleRender({ composer: true });
       } catch (err) {
-        showToast(`Không xóa được mẫu: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Không xóa được mẫu: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        pendingQuickReplyOp = false;
       }
       return true;
     }

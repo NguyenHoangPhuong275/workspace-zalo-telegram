@@ -37,8 +37,15 @@ export function formatMessagePreview(text, mediaType) {
 }
 
 export function errorMessage(err, fallback = "") {
-  if (err && typeof err === "object" && typeof err.message === "string" && err.message) {
-    return err.message;
+  if (typeof err === "string") return err || fallback;
+  if (err && typeof err === "object") {
+    const msg = err.message || err.error_message || err.error || err.msg || err.description;
+    if (typeof msg === "string" && msg) return msg;
+    try {
+      const serialized = JSON.stringify(err);
+      if (serialized && serialized !== "{}") return serialized;
+    } catch {}
+    return fallback || "Lỗi không xác định.";
   }
   return err !== undefined && err !== null ? String(err) : fallback;
 }
@@ -913,6 +920,33 @@ export class UnifiedStore {
     return this._sortedConvsCache.slice();
   }
 
+  listAccountConversations(accountId) {
+    const convIds = this._convIdsByAccount.get(accountId);
+    if (!convIds || convIds.size === 0) return [];
+    const out = [];
+    for (const cid of convIds) {
+      const conv = this.state.conversations[cid];
+      if (conv) out.push(conv);
+    }
+    return out;
+  }
+
+  _refreshConvPreviewAfterRemoval(convId, list) {
+    const conv = this.state.conversations[convId];
+    if (!conv) return;
+    const prevLastMessageAt = conv.lastMessageAt;
+    if (list.length > 0) {
+      const last = list[list.length - 1];
+      conv.lastMessageText = formatMessagePreview(last.text, last.mediaType);
+      conv.lastMessageAt = last.timestamp || conv.lastMessageAt;
+      conv.lastMessageSender = last.isSelf ? "Bạn" : last.senderName || "";
+    } else {
+      conv.lastMessageText = "";
+      conv.lastMessageSender = "";
+    }
+    this._invalidateConvSortIfNeeded(conv, conv.pinned, prevLastMessageAt);
+  }
+
   setConversationTags(convId, tags) {
     const conv = this.state.conversations[convId];
     if (!conv) return null;
@@ -1315,6 +1349,13 @@ export class UnifiedStore {
       }
       if (!hasMatch) continue;
 
+      const lastBefore = list[list.length - 1];
+      const removedLast = Boolean(
+        lastBefore &&
+          (idSet.has(String(lastBefore.id)) ||
+            (lastBefore.cliMsgId && idSet.has(String(lastBefore.cliMsgId))))
+      );
+
       const next = [];
       for (const m of list) {
         if (idSet.has(String(m.id)) || (m.cliMsgId && idSet.has(String(m.cliMsgId)))) {
@@ -1327,6 +1368,17 @@ export class UnifiedStore {
         this.state.messages[cid] = next;
         if (next.length === 0) {
           this._msgConvIdsByAccount.get(accountId)?.delete(cid);
+        }
+        if (removedLast) {
+          this._refreshConvPreviewAfterRemoval(cid, next);
+        }
+        const pinned = this.state.pinnedMessages[cid];
+        if (Array.isArray(pinned) && pinned.length > 0) {
+          const filteredPinned = pinned.filter((p) => !idSet.has(String(p.id)));
+          if (filteredPinned.length !== pinned.length) {
+            if (filteredPinned.length === 0) delete this.state.pinnedMessages[cid];
+            else this.state.pinnedMessages[cid] = filteredPinned;
+          }
         }
         affected.push(cid);
       }
@@ -1382,7 +1434,13 @@ export class UnifiedStore {
       senderAvatar,
       isSelf,
       isEdited: Boolean(msg.isEdited || prev?.isEdited),
-      text: msg.text !== undefined ? msg.text : prev?.text || "",
+      text: msg.isFullEdit
+        ? msg.text !== undefined
+          ? msg.text
+          : ""
+        : msg.text
+          ? msg.text
+          : prev?.text || "",
       entities,
       mediaType: msg.mediaType !== undefined ? msg.mediaType : prev?.mediaType || null,
       mediaUrl,
@@ -1583,7 +1641,11 @@ export class UnifiedStore {
     if (!Array.isArray(list) || !convIndex) return false;
     const target = convIndex.byId.get(String(msgId));
     if (!target) return false;
+    const wasLast = list.length > 0 && list[list.length - 1] === target;
     this._removeMessageObject(convId, list, target);
+    if (wasLast) {
+      this._refreshConvPreviewAfterRemoval(convId, list);
+    }
     this.scheduleSave();
     return true;
   }

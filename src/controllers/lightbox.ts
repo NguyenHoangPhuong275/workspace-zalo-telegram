@@ -11,8 +11,23 @@ import type { LightboxItem } from "../types";
 import { isImageMedia } from "../utils";
 
 let panRafId: number | null = null;
+let hdLoadTimer: number | null = null;
 let lbInteractionsBound = false;
 let suppressScrimClickUntil = 0;
+
+function clearHdLoadTimer() {
+  if (hdLoadTimer !== null) {
+    window.clearTimeout(hdLoadTimer);
+    hdLoadTimer = null;
+  }
+}
+
+function cancelPanRaf() {
+  if (panRafId !== null) {
+    cancelAnimationFrame(panRafId);
+    panRafId = null;
+  }
+}
 
 export function consumeLightboxDragSuppress(): boolean {
   if (suppressScrimClickUntil > 0 && Date.now() <= suppressScrimClickUntil) {
@@ -64,6 +79,7 @@ export function syncLightboxImageDims() {
 }
 
 export function requestHdForCurrentLightboxItem() {
+  clearHdLoadTimer();
   const lb = state.lightbox;
   if (!lb.open || lb.items.length === 0) return;
   const cur = lb.items[lb.index];
@@ -72,7 +88,18 @@ export function requestHdForCurrentLightboxItem() {
   if (cur.platform === "telegram" && cur.msgId && !cur.msgId.includes(".") && !hasHd) {
     lb.loadingHd = true;
     scheduleRender({ lightbox: true });
+    const reqConvId = cur.convId;
+    const reqMsgId = cur.msgId;
+    hdLoadTimer = window.setTimeout(() => {
+      hdLoadTimer = null;
+      const active = state.lightbox.items[state.lightbox.index];
+      if (state.lightbox.open && state.lightbox.loadingHd && active?.convId === reqConvId && active?.msgId === reqMsgId) {
+        state.lightbox.loadingHd = false;
+        scheduleRender({ lightbox: true });
+      }
+    }, 12000);
     telegramApi.fetchFullMedia(cur.accountId, cur.peerId, cur.msgId).catch(() => {
+      clearHdLoadTimer();
       if (state.lightbox.open) {
         state.lightbox.loadingHd = false;
         scheduleRender({ lightbox: true });
@@ -99,6 +126,7 @@ export function handleLightboxFullMediaReady(convId: string, msgId: string, full
     }
   }
   if (!hitCurrent) return;
+  clearHdLoadTimer();
 
   const img = document.getElementById("lightbox-img") as HTMLImageElement | null;
   if (!img) {
@@ -142,6 +170,17 @@ export function handleLightboxFullMediaReady(convId: string, msgId: string, full
 }
 
 export function openLightbox(url: string, convId?: string, msgId?: string) {
+  // Blur any focused background input so keypresses while viewing media never leak to composer/search
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+  const hadHeaderMenus = state.accountMenuOpen || state.soundMenuOpen || state.themeMenuOpen;
+  const hadCtx = Boolean(state.contextMenu);
+  state.accountMenuOpen = false;
+  state.soundMenuOpen = false;
+  state.themeMenuOpen = false;
+  state.contextMenu = null;
+
   const cid = convId || state.selectedConvId || "";
   const conv = cid ? conversationById(cid) : undefined;
   const items: LightboxItem[] = [];
@@ -204,10 +243,12 @@ export function openLightbox(url: string, convId?: string, msgId?: string) {
     naturalHeight: 0,
   };
   requestHdForCurrentLightboxItem();
-  scheduleRender({ lightbox: true });
+  scheduleRender({ lightbox: true, header: hadHeaderMenus, contextMenu: hadCtx });
 }
 
 export function closeLightbox() {
+  cancelPanRaf();
+  clearHdLoadTimer();
   state.lightbox.open = false;
   state.lightbox.items = [];
   state.lightbox.zoom = 1;
@@ -223,6 +264,8 @@ export function navigateLightbox(delta: number) {
   if (!lb.open || lb.items.length <= 1) return;
   const next = Math.max(0, Math.min(lb.items.length - 1, lb.index + delta));
   if (next === lb.index) return;
+  cancelPanRaf();
+  clearHdLoadTimer();
   lb.index = next;
   lb.zoom = 1;
   lb.rotation = 0;
@@ -262,11 +305,20 @@ export async function downloadCurrentLightboxImage() {
   if (!src) return;
   try {
     const resp = await fetch(src);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const blob = await resp.blob();
+    const mime = blob.type.toLowerCase();
+    const ext = mime.includes("png")
+      ? "png"
+      : mime.includes("webp")
+        ? "webp"
+        : mime.includes("gif")
+          ? "gif"
+          : "jpg";
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = objUrl;
-    a.download = `photo_${cur.msgId || Date.now()}.jpg`;
+    a.download = `photo_${cur.msgId || Date.now()}.${ext}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -293,7 +345,10 @@ export function bindLightboxInteractions() {
     (ev) => {
       if (!state.lightbox.open) return;
       ev.preventDefault();
-      const delta = ev.deltaY < 0 ? 0.25 : -0.25;
+      if (ev.deltaY === 0) return;
+      const absY = Math.abs(ev.deltaY);
+      const step = absY < 40 ? Math.max(0.06, absY * 0.008) : 0.25;
+      const delta = ev.deltaY < 0 ? step : -step;
       zoomLightbox(state.lightbox.zoom + delta);
     },
     { passive: false }
@@ -308,7 +363,7 @@ export function bindLightboxInteractions() {
   });
 
   lbHost.addEventListener("mousedown", (ev) => {
-    if (!state.lightbox.open || state.lightbox.zoom <= 1) return;
+    if (ev.button !== 0 || !state.lightbox.open || state.lightbox.zoom <= 1) return;
     const raw = ev.target as HTMLElement | null;
     if (raw?.id !== "lightbox-img" && raw?.id !== "lightbox-stage") return;
     ev.preventDefault();
@@ -322,7 +377,7 @@ export function bindLightboxInteractions() {
     stage?.classList.add("dragging");
 
     const onMove = (moveEv: MouseEvent) => {
-      if (!state.lightbox.open) {
+      if (!state.lightbox.open || state.lightbox.zoom <= 1) {
         cleanupDrag();
         return;
       }

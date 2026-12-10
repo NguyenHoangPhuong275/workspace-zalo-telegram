@@ -11,12 +11,43 @@ import {
   state,
 } from "../state";
 import type { MediaDrawerTab, ZaloStickerItem } from "../types";
+import { cleanErrorMessage, isBenignError } from "../utils";
 
 const requestedLibAccounts = new Set<string>();
 const requestedStickerSets = new Set<string>();
 
 let gifSearchTimer: number | null = null;
+let gifSearchGuardTimer: number | null = null;
 let zaloStickerTimer: number | null = null;
+let lastRequestedGifQuery = "";
+let zaloStickerSearchSeq = 0;
+let sendingMedia = false;
+
+export function getLastRequestedGifQuery(): string {
+  return lastRequestedGifQuery;
+}
+
+export function clearGifSearchGuard() {
+  if (gifSearchGuardTimer !== null) {
+    window.clearTimeout(gifSearchGuardTimer);
+    gifSearchGuardTimer = null;
+  }
+}
+
+export function cancelMediaSearchTimers() {
+  if (gifSearchTimer !== null) {
+    window.clearTimeout(gifSearchTimer);
+    gifSearchTimer = null;
+  }
+  clearGifSearchGuard();
+  if (zaloStickerTimer !== null) {
+    window.clearTimeout(zaloStickerTimer);
+    zaloStickerTimer = null;
+  }
+  zaloStickerSearchSeq++;
+  state.gifSearchLoading = false;
+  state.zaloStickerLoading = false;
+}
 
 export function ensureLibraryRequested(accountId: string | null, force = false) {
   if (!accountId) return;
@@ -32,9 +63,22 @@ export function clearAccountMediaTracking(accountId: string) {
 export function triggerGifSearch(query: string) {
   const tgAccId = activeTelegramAccountId();
   if (!tgAccId) return;
+  const normalized = query.trim();
+  lastRequestedGifQuery = normalized;
   state.gifSearchLoading = true;
   scheduleRender({ mediaDrawer: true });
-  telegramApi.searchGifs(tgAccId, query).catch(() => {
+  clearGifSearchGuard();
+  gifSearchGuardTimer = window.setTimeout(() => {
+    gifSearchGuardTimer = null;
+    if (state.gifSearchLoading && lastRequestedGifQuery === normalized) {
+      state.gifSearchLoading = false;
+      if (state.mediaDrawerOpen && state.mediaDrawerTab === "gif") {
+        scheduleRender({ mediaDrawer: true });
+      }
+    }
+  }, 8000);
+  telegramApi.searchGifs(tgAccId, normalized).catch(() => {
+    clearGifSearchGuard();
     state.gifSearchLoading = false;
     scheduleRender({ mediaDrawer: true });
   });
@@ -48,15 +92,18 @@ export function scheduleGifSearch(query: string) {
     const q = state.gifSearchQuery.trim();
     if (q) triggerGifSearch(q);
     else {
+      clearGifSearchGuard();
+      lastRequestedGifQuery = "";
       state.gifSearchLoading = false;
       scheduleRender({ mediaDrawer: true });
     }
   }, 380);
 }
 
-export async function triggerZaloStickerSearch(keyword: string) {
+export async function triggerZaloStickerSearch(keyword: string, isExplicit = true) {
   const conv = activeConversation();
   if (!conv || conv.platform !== "zalo") return;
+  const reqSeq = ++zaloStickerSearchSeq;
   state.zaloStickerLoading = true;
   scheduleRender({ mediaDrawer: true });
   try {
@@ -64,12 +111,17 @@ export async function triggerZaloStickerSearch(keyword: string) {
       accountId: conv.accountId,
       keyword: keyword || "vui",
     });
+    if (reqSeq !== zaloStickerSearchSeq || activeConversation()?.platform !== "zalo") return;
     state.zaloStickers = res.stickers || [];
   } catch (err) {
-    showToast(`Không tải được nhãn dán Zalo: ${String(err)}`);
+    if (isExplicit && reqSeq === zaloStickerSearchSeq && !isBenignError(err)) {
+      showToast(`Không tải được nhãn dán Zalo: ${cleanErrorMessage(err)}`);
+    }
   } finally {
-    state.zaloStickerLoading = false;
-    scheduleRender({ mediaDrawer: true });
+    if (reqSeq === zaloStickerSearchSeq) {
+      state.zaloStickerLoading = false;
+      scheduleRender({ mediaDrawer: true });
+    }
   }
 }
 
@@ -78,21 +130,25 @@ export function scheduleZaloStickerSearch(query: string) {
   if (zaloStickerTimer !== null) window.clearTimeout(zaloStickerTimer);
   zaloStickerTimer = window.setTimeout(() => {
     zaloStickerTimer = null;
-    triggerZaloStickerSearch(state.zaloStickerQuery.trim() || "vui");
+    triggerZaloStickerSearch(state.zaloStickerQuery.trim() || "vui", true);
   }, 380);
 }
 
 export function openMediaDrawer(tab: MediaDrawerTab) {
   if (state.mediaDrawerOpen && state.mediaDrawerTab === tab) {
     state.mediaDrawerOpen = false;
+    cancelMediaSearchTimers();
     scheduleRender({ mediaDrawer: true, composer: true });
     return;
   }
   state.mediaDrawerOpen = true;
   state.mediaDrawerTab = tab;
+  state.botMenuOpen = false;
+  state.quickReplyOpen = false;
+  state.quickReplyAdding = false;
   const activeConv = activeConversation();
   if (tab === "sticker" && activeConv?.platform === "zalo" && state.zaloStickers.length === 0) {
-    triggerZaloStickerSearch(state.zaloStickerQuery || "vui");
+    triggerZaloStickerSearch(state.zaloStickerQuery || "vui", false);
   }
   const tgAccId = activeTelegramAccountId();
   if (tgAccId) {
@@ -134,7 +190,7 @@ export function insertEmojiIntoDraft(emoji: string) {
     state.draftByConv[convId] = next;
     input.value = next;
     const cursor = start + emoji.length;
-    input.focus();
+    input.focus({ preventScroll: true });
     try {
       input.setSelectionRange(cursor, cursor);
     } catch {}
@@ -147,7 +203,7 @@ export function insertEmojiIntoDraft(emoji: string) {
 
 export async function handleSendTelegramMedia(kind: "sticker" | "gif", mediaId: string) {
   const conv = activeConversation();
-  if (!conv || !mediaId) return;
+  if (!conv || !mediaId || sendingMedia) return;
   if (conv.platform !== "telegram") {
     showToast(
       kind === "sticker"
@@ -156,9 +212,11 @@ export async function handleSendTelegramMedia(kind: "sticker" | "gif", mediaId: 
     );
     return;
   }
+  sendingMedia = true;
   const reply = state.replyByConv[conv.id] || null;
   state.replyByConv[conv.id] = null;
   state.mediaDrawerOpen = false;
+  cancelMediaSearchTimers();
   scheduleRender({ mediaDrawer: true, composer: Boolean(reply) });
   try {
     if (kind === "sticker") {
@@ -168,7 +226,11 @@ export async function handleSendTelegramMedia(kind: "sticker" | "gif", mediaId: 
     }
     soundEngine.play("media");
   } catch (err) {
-    showToast(`Gửi ${kind === "sticker" ? "nhãn dán" : "GIF"} thất bại: ${String(err)}`);
+    if (!isBenignError(err)) {
+      showToast(`Gửi ${kind === "sticker" ? "nhãn dán" : "GIF"} thất bại: ${cleanErrorMessage(err)}`);
+    }
+  } finally {
+    sendingMedia = false;
   }
 }
 
@@ -180,11 +242,15 @@ export async function handleMediaAction(action: string, target: HTMLElement): Pr
     case "switch-drawer-tab": {
       const tab = (target.dataset.tab as MediaDrawerTab) || "emoji";
       state.mediaDrawerTab = tab;
+      const activeConv = activeConversation();
+      if (tab === "sticker" && activeConv?.platform === "zalo" && state.zaloStickers.length === 0) {
+        triggerZaloStickerSearch(state.zaloStickerQuery || "vui", false);
+      }
       const tgAccId = activeTelegramAccountId();
       if (tgAccId && tab !== "emoji") ensureLibraryRequested(tgAccId, false);
       if (tab === "gif") {
         const lib = getLibraryForAccount(tgAccId);
-        if ((!lib || lib.savedGifs.length === 0) && state.gifSearchResults.length === 0) {
+        if ((!lib || lib.savedGifs.length === 0) && state.gifSearchResults.length === 0 && !state.gifSearchLoading) {
           triggerGifSearch(state.gifSearchQuery || "funny");
         }
       }
@@ -195,7 +261,7 @@ export async function handleMediaAction(action: string, target: HTMLElement): Pr
       const tgAccId = activeTelegramAccountId();
       if (tgAccId) {
         ensureLibraryRequested(tgAccId, true);
-        showToast("Đang đồng bộ lại thư viện Sticker, GIF & Cảm xúc từ Telegram...");
+        showToast("Đang đồng bộ lại thư viện Sticker, GIF & Cảm xúc...");
       }
       return true;
     }
@@ -229,7 +295,7 @@ export async function handleMediaAction(action: string, target: HTMLElement): Pr
       return true;
     case "send-zalo-sticker": {
       const conv = activeConversation();
-      if (!conv || conv.platform !== "zalo") return true;
+      if (!conv || conv.platform !== "zalo" || sendingMedia) return true;
       const sticker = {
         id: Number(target.dataset.stickerId || 0),
         cateId: Number(target.dataset.cateId || 0),
@@ -237,13 +303,19 @@ export async function handleMediaAction(action: string, target: HTMLElement): Pr
         url: target.dataset.url || "",
       };
       if (!sticker.id) return true;
+      sendingMedia = true;
       state.mediaDrawerOpen = false;
+      cancelMediaSearchTimers();
       scheduleRender({ mediaDrawer: true, composer: true });
       try {
         await bridgeCall("zalo_send_sticker", { convId: conv.id, sticker });
         soundEngine.play("media");
       } catch (err) {
-        showToast(`Gửi nhãn dán Zalo thất bại: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Gửi nhãn dán Zalo thất bại: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        sendingMedia = false;
       }
       return true;
     }

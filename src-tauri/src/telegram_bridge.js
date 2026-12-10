@@ -107,7 +107,80 @@
   }
 
   function errorText(err, fallback) {
-    return String((err && err.message) || err || fallback || '');
+    if (typeof err === 'string') return err || String(fallback || '');
+    if (err && typeof err === 'object') {
+      const msg = err.message || err.error_message || err.error || err.msg || err.description;
+      if (typeof msg === 'string' && msg) return msg;
+      try {
+        const serialized = JSON.stringify(err);
+        if (serialized && serialized !== '{}') return serialized;
+      } catch (_) {}
+      return String(fallback || '');
+    }
+    return err !== undefined && err !== null ? String(err) : String(fallback || '');
+  }
+
+  function parseTelegramMsgId(raw) {
+    if (raw === undefined || raw === null) return 0;
+    const s = String(raw).trim();
+    if (!s || s.includes('.')) return 0;
+    const n = Number(s);
+    return Number.isInteger(n) && n > 0 ? n : 0;
+  }
+
+  const PERMANENT_MEDIA_ERR_RE =
+    /(LOCATION_INVALID|FILE_ID_INVALID|MEDIA_EMPTY|MSG_ID_INVALID|MESSAGE_ID_INVALID|CHANNEL_INVALID|PEER_ID_INVALID|WEBPAGE_MEDIA_EMPTY)/i;
+
+  function isPermanentMediaError(err) {
+    return PERMANENT_MEDIA_ERR_RE.test(errorText(err, ''));
+  }
+
+  function humanizeTelegramError(err, fallback) {
+    const raw = errorText(err, '');
+    if (!raw) return String(fallback || 'Đã xảy ra lỗi Telegram.');
+    if (/CHAT_WRITE_FORBIDDEN|CHAT_RESTRICTED|CHANNEL_PUBLIC_GROUP_NA/i.test(raw)) {
+      return 'Bạn không có quyền gửi tin nhắn vào hội thoại này.';
+    }
+    if (/USER_IS_BLOCKED|YOU_BLOCKED_USER/i.test(raw)) {
+      return 'Không thể gửi tin vì cuộc trò chuyện đang bị chặn.';
+    }
+    if (/PEER_FLOOD/i.test(raw)) {
+      return 'Telegram đang tạm giới hạn gửi tin nhắn cho tài khoản lạ.';
+    }
+    if (/SLOWMODE_WAIT/i.test(raw)) {
+      return 'Nhóm đang bật chế độ gửi chậm, vui lòng thử lại sau giây lát.';
+    }
+    if (/FLOOD_WAIT/i.test(raw)) {
+      return 'Thao tác quá nhanh, vui lòng thử lại sau vài giây.';
+    }
+    if (/MESSAGE_TOO_LONG/i.test(raw)) {
+      return 'Nội dung tin nhắn vượt quá giới hạn độ dài của Telegram.';
+    }
+    if (/MESSAGE_EDIT_TIME_EXPIRED/i.test(raw)) {
+      return 'Tin nhắn đã quá thời hạn cho phép chỉnh sửa.';
+    }
+    if (/MESSAGE_AUTHOR_REQUIRED|CHAT_ADMIN_REQUIRED|RIGHT_FORBIDDEN/i.test(raw)) {
+      return 'Bạn không có quyền thực hiện thao tác này.';
+    }
+    if (/MESSAGE_ID_INVALID|MSG_ID_INVALID/i.test(raw)) {
+      return 'Tin nhắn không còn tồn tại.';
+    }
+    if (/CHAT_FORWARDS_RESTRICTED/i.test(raw)) {
+      return 'Hội thoại nguồn không cho phép chuyển tiếp tin nhắn này.';
+    }
+    if (/PINNED_DIALOGS_TOO_MUCH/i.test(raw)) {
+      return 'Đã đạt giới hạn số hội thoại được ghim trên Telegram.';
+    }
+    if (/CHAT_SEND_.*FORBIDDEN/i.test(raw)) {
+      return 'Hội thoại này không cho phép gửi loại nội dung này.';
+    }
+    if (/USERNAME_NOT_OCCUPIED|USERNAME_INVALID/i.test(raw)) {
+      return 'Không tìm thấy tài khoản Telegram với username này.';
+    }
+    if (/REACTION_INVALID|REACTIONS_UNAVAILABLE|REACTION_EMPTY/i.test(raw)) {
+      return 'Hội thoại này không hỗ trợ cảm xúc này.';
+    }
+    return raw;
   }
 
   function sleepMs(ms) {
@@ -317,7 +390,7 @@
   }
 
   function cacheChat(c) {
-    cacheEntity(chatsById, LIMITS.CHATS, c, null);
+    return cacheEntity(chatsById, LIMITS.CHATS, c, null);
   }
 
   function cacheEntitiesAny(src, fn) {
@@ -451,6 +524,14 @@
     }
     return null;
   }
+
+  const REACTION_FALLBACK_MAP = {
+    '😮': '😱',
+    '😠': '😡',
+    '😂': '🤣',
+    '😊': '😁',
+    '😍': '🥰',
+  };
 
   function normalizeTelegramReactionEmoji(emoji) {
     const stripped = String(emoji || '').replace(/\uFE0F/g, '').trim();
@@ -691,9 +772,8 @@
   }
 
   function makeReplyInfo(replyToId) {
-    if (!replyToId) return undefined;
-    const numReply = Number(replyToId);
-    return Number.isFinite(numReply) && numReply > 0 ? { type: 'message', replyToMsgId: numReply } : undefined;
+    const numReply = parseTelegramMsgId(replyToId);
+    return numReply > 0 ? { type: 'message', replyToMsgId: numReply } : undefined;
   }
 
   function evictDeletedMessageCaches(peerId, msgIds) {
@@ -861,12 +941,29 @@
       return { blob: res.dataBlob, mime: res.mimeType || res.dataBlob.type || fallbackMime };
     }
     if (typeof res === 'string' && res.startsWith('blob:')) {
-      const r = await fetch(res);
-      if (!r.ok) return { blob: null, mime: fallbackMime, rawUndefined: false };
-      const b = await r.blob();
-      return { blob: b, mime: b.type || fallbackMime };
+      try {
+        const r = await fetch(res);
+        if (!r.ok) return { blob: null, mime: fallbackMime, rawUndefined: false };
+        const b = await r.blob();
+        return { blob: b, mime: b.type || fallbackMime };
+      } catch (_) {
+        return { blob: null, mime: fallbackMime, rawUndefined: false };
+      }
     }
     return { blob: null, mime: fallbackMime, rawUndefined: res === undefined };
+  }
+
+  async function safeDownloadBlobFromWorker(workerUrl, fallbackMime) {
+    try {
+      return await downloadBlobFromWorker(workerUrl, fallbackMime);
+    } catch (err) {
+      return {
+        blob: null,
+        mime: fallbackMime,
+        rawUndefined: false,
+        permanentError: isPermanentMediaError(err),
+      };
+    }
   }
 
   /* ── Unified Priority Fetch Queues ────────────────────────────────────── */
@@ -997,7 +1094,7 @@
         avatarFetchQueue.unmark(peerId);
       }
     } catch (err) {
-      avatarFetchQueue.unmark(peerId);
+      if (!isPermanentMediaError(err)) avatarFetchQueue.unmark(peerId);
       if (DEBUG_ENABLED) debugLog(`fetchOneAvatar err peer=${peerId} ${err}`);
     }
   }
@@ -1026,7 +1123,7 @@
         msgMediaFetchQueue.unmark(dedupKey);
       }
     } catch (err) {
-      msgMediaFetchQueue.unmark(dedupKey);
+      if (!isPermanentMediaError(err)) msgMediaFetchQueue.unmark(dedupKey);
       if (DEBUG_ENABLED) debugLog(`fetchOneMsgMedia err url=${item.url} ${err}`);
     }
   }
@@ -1056,8 +1153,8 @@
       } else {
         libMediaFetchQueue.unmark(dedupKey);
       }
-    } catch (_) {
-      libMediaFetchQueue.unmark(dedupKey);
+    } catch (err) {
+      if (!isPermanentMediaError(err)) libMediaFetchQueue.unmark(dedupKey);
     }
   }
 
@@ -1280,8 +1377,13 @@
         const cid = tKeys[i];
         const trs = trsById[cid];
         if (!trs || typeof trs !== 'object') continue;
-        if (typeof trs.unreadCount === 'number') byId.set(cid, trs.unreadCount);
-        else if (trs['-1'] && typeof trs['-1'].unreadCount === 'number') byId.set(cid, trs['-1'].unreadCount);
+        const slot = typeof trs.unreadCount === 'number' || typeof trs.hasUnreadMark === 'boolean' ? trs : trs['-1'];
+        if (!slot || typeof slot !== 'object') continue;
+        const baseCount = typeof slot.unreadCount === 'number' ? slot.unreadCount : 0;
+        const effective = Math.max(baseCount, slot.hasUnreadMark ? 1 : 0);
+        if (typeof slot.unreadCount === 'number' || slot.hasUnreadMark === true) {
+          byId.set(cid, effective);
+        }
       }
     }
     return byId;
@@ -1511,12 +1613,13 @@
                 }
               }
               const rs = readByChat[peerId] && readByChat[peerId]['-1'];
-              const unread =
+              const baseUnread =
                 rs && typeof rs.unreadCount === 'number'
                   ? rs.unreadCount
                   : typeof c.unreadCount === 'number'
                     ? c.unreadCount
                     : 0;
+              const unread = Math.max(baseUnread, rs && rs.hasUnreadMark ? 1 : 0);
               const isArch = archivedSet.has(peerId) || c.folderId === 1;
               conversations.push(
                 buildDialogConversation(peerId, c, usersById.get(peerId), {
@@ -1553,7 +1656,9 @@
     ['recordvideo', 'recordVideo'],
     ['recordround', 'recordVideo'],
     ['recordaudio', 'recordAudio'],
+    ['recordvoice', 'recordAudio'],
     ['uploadaudio', 'uploadAudio'],
+    ['uploadvoice', 'uploadAudio'],
     ['uploadfile', 'uploadFile'],
     ['uploaddocument', 'uploadFile'],
     ['choosesticker', 'chooseSticker'],
@@ -1577,7 +1682,7 @@
     const nm = normalizeMsg(raw, isFullEdit);
     if (!nm) return;
     if (replaceLocalId !== undefined && replaceLocalId !== null) nm.replaceLocalId = String(replaceLocalId);
-    if (!nm.isSelf && lastTypingSenderByChat.get(nm.peerId) === nm.senderId) {
+    if (!nm.isSelf && !isFullEdit && lastTypingSenderByChat.get(nm.peerId) === nm.senderId) {
       lastTypingSenderByChat.delete(nm.peerId);
     }
     const c = chatsById.get(nm.peerId);
@@ -1652,9 +1757,17 @@
       case 'updateUsers':
         if (upd.users) cacheEntitiesAny(upd.users, cacheUser);
         break;
-      case 'updateChat':
-        if (upd.chat) cacheChat(Object.assign({ id: upd.id }, upd.chat));
+      case 'updateChat': {
+        if (upd.chat) {
+          const cid = String(upd.id || upd.chat.id || '');
+          const prevChat = cid ? chatsById.get(cid) : null;
+          const merged = cacheChat(Object.assign({ id: upd.id }, upd.chat));
+          if (merged && prevChat && typeof upd.chat.folderId === 'number' && prevChat.folderId !== merged.folderId) {
+            pushSync({ kind: 'chat_archived_updated', peerId: String(merged.id), isArchived: merged.folderId === 1 });
+          }
+        }
         break;
+      }
       case 'updateChats':
         if (upd.chats) cacheEntitiesAny(upd.chats, cacheChat);
         break;
@@ -1679,9 +1792,12 @@
       }
       case 'updateThreadReadState': {
         if (upd.chatId && upd.readState && (upd.threadId === undefined || upd.threadId === -1)) {
-          if (typeof upd.readState.unreadCount === 'number') {
-            pushSync({ kind: 'read_state', peerId: String(upd.chatId), unreadCount: upd.readState.unreadCount });
-          } else if (typeof upd.readState.hasUnreadMark === 'boolean') {
+          const hasCount = typeof upd.readState.unreadCount === 'number';
+          const hasMark = typeof upd.readState.hasUnreadMark === 'boolean';
+          if (hasCount) {
+            const effective = Math.max(upd.readState.unreadCount, upd.readState.hasUnreadMark ? 1 : 0);
+            pushSync({ kind: 'read_state', peerId: String(upd.chatId), unreadCount: effective });
+          } else if (hasMark) {
             pushSync({ kind: 'read_state', peerId: String(upd.chatId), unreadCount: upd.readState.hasUnreadMark ? 1 : 0 });
           }
         }
@@ -1771,7 +1887,7 @@
       case 'updateScheduledMessageSendFailed': {
         pushSendFailed(
           upd.chatId ? String(upd.chatId) : '',
-          String(upd.error || 'Telegram từ chối gửi tin nhắn vào hội thoại này.'),
+          humanizeTelegramError(upd.error, 'Telegram từ chối gửi tin nhắn vào hội thoại này.'),
           upd.localId !== undefined ? String(upd.localId) : ''
         );
         break;
@@ -1974,14 +2090,19 @@
   }
 
   async function hydrateFullMediaUrl(chat, cacheKey, numId) {
-    if (!Number.isFinite(numId) || numId <= 0) return null;
-    const fetched = await callWorker('fetchMessage', [{ chat, messageId: numId }]);
-    if (!fetched || !fetched.message) return null;
-    setBoundedMap(rawMessagesByKey, cacheKey, fetched.message, LIMITS.RAW_MSGS, null);
-    const parsed = extractMsgContent(fetched.message);
-    const url = parsed.fullMediaFetchUrl || parsed.mediaFetchUrl || null;
-    if (url) setBoundedMap(fullMediaUrlByMsgKey, cacheKey, url, LIMITS.FULL_MEDIA_URLS, null);
-    return url;
+    if (!Number.isInteger(numId) || numId <= 0) return null;
+    try {
+      const fetched = await callWorker('fetchMessage', [{ chat, messageId: numId }]);
+      if (!fetched || !fetched.message) return null;
+      setBoundedMap(rawMessagesByKey, cacheKey, fetched.message, LIMITS.RAW_MSGS, null);
+      const parsed = extractMsgContent(fetched.message);
+      const url = parsed.fullMediaFetchUrl || parsed.mediaFetchUrl || null;
+      if (url) setBoundedMap(fullMediaUrlByMsgKey, cacheKey, url, LIMITS.FULL_MEDIA_URLS, null);
+      return url;
+    } catch (err) {
+      if (DEBUG_ENABLED) debugLog(`hydrateFullMediaUrl err key=${cacheKey} ${errorText(err)}`);
+      return null;
+    }
   }
 
   async function sendCachedMediaAttachment(peerId, cacheMap, itemId, fieldName, replyToId, notFoundMsg, failMsg) {
@@ -1996,7 +2117,7 @@
       if (replyInfo) payload.replyInfo = replyInfo;
       await callWorker('sendMessage', [payload]);
     } catch (err) {
-      pushSendFailed(id, errorText(err, failMsg), '');
+      pushSendFailed(id, humanizeTelegramError(err, failMsg), '');
     }
   }
 
@@ -2036,12 +2157,18 @@
       const id = String(peerId);
       try {
         const chat = await ensureFullChat(id);
-        if (!chat) return;
-        const off = Number(offsetId || 0);
+        if (!chat) {
+          pushSync({ kind: 'older_history_batch', peerId: id, messages: [], hasMore: false });
+          return;
+        }
+        const off = parseTelegramMsgId(offsetId);
         const res = await callWorker('fetchMessages', [
           { chat, threadId: -1, offsetId: off > 0 ? off : undefined, limit: limit || 40 },
         ]);
-        if (!res) return;
+        if (!res) {
+          pushSync({ kind: 'older_history_batch', peerId: id, messages: [], hasMore: false });
+          return;
+        }
         const list = processHistoryMessages(id, res, 12, 0, false);
         if (DEBUG_ENABLED) debugLog(`fetchOlderHistory peer=${id} offset=${off} got=${list.length}`);
         pushSync({
@@ -2058,10 +2185,10 @@
 
     editMessage: async (peerId, messageId, newText) => {
       const id = String(peerId);
-      const numId = Number(messageId);
+      const numId = parseTelegramMsgId(messageId);
       try {
         const chat = await ensureFullChat(id);
-        if (!chat || !Number.isFinite(numId) || numId <= 0) {
+        if (!chat || !numId) {
           throw new Error('Không tìm thấy tin nhắn cần chỉnh sửa.');
         }
         const raw = rawMessagesByKey.get(`${id}:${messageId}`) || {
@@ -2073,26 +2200,49 @@
         await callWorker('editMessage', [{ chat, message: raw, text: String(newText || '') }]);
         pushActionFeedback(true, 'Đã cập nhật tin nhắn.');
       } catch (err) {
-        pushActionFeedback(false, 'Không sửa được tin nhắn: ' + errorText(err));
+        const rawErr = errorText(err, '');
+        if (/MESSAGE_NOT_MODIFIED/i.test(rawErr)) {
+          if (DEBUG_ENABLED) debugLog(`editMessage benign MESSAGE_NOT_MODIFIED peer=${id} msg=${messageId}`);
+          return;
+        }
+        pushActionFeedback(false, 'Không sửa được tin nhắn: ' + humanizeTelegramError(err));
       }
     },
 
     deleteMessages: async (peerId, messageIds, shouldDeleteForAll) => {
       const id = String(peerId);
+      const rawList = (Array.isArray(messageIds) ? messageIds : [messageIds]).map(String).filter(Boolean);
+      const ids = [];
+      const localOnlyIds = [];
+      for (let i = 0; i < rawList.length; i++) {
+        const parsed = parseTelegramMsgId(rawList[i]);
+        if (parsed > 0) ids.push(parsed);
+        else localOnlyIds.push(rawList[i]);
+      }
+      if (ids.length === 0) {
+        if (localOnlyIds.length > 0) {
+          evictDeletedMessageCaches(id, localOnlyIds);
+          pushSync({ kind: 'messages_deleted', peerId: id, msgIds: localOnlyIds });
+        }
+        return;
+      }
+      const strIds = ids.map(String).concat(localOnlyIds);
       try {
         const chat = await ensureFullChat(id);
         if (!chat) throw new Error('Không tìm thấy hội thoại.');
-        const ids = (Array.isArray(messageIds) ? messageIds : [messageIds])
-          .map(Number)
-          .filter((n) => Number.isFinite(n) && n > 0);
-        if (ids.length === 0) return;
         await callWorker('deleteMessages', [{ chat, messageIds: ids, shouldDeleteForAll: Boolean(shouldDeleteForAll) }]);
-        const strIds = ids.map(String);
         evictDeletedMessageCaches(id, strIds);
         pushSync({ kind: 'messages_deleted', peerId: id, msgIds: strIds });
         pushActionFeedback(true, 'Đã xóa tin nhắn.');
       } catch (err) {
-        pushActionFeedback(false, 'Không xóa được tin nhắn: ' + errorText(err));
+        const rawErr = errorText(err, '');
+        if (/MESSAGE_ID_INVALID|MSG_ID_INVALID/i.test(rawErr)) {
+          if (DEBUG_ENABLED) debugLog(`deleteMessages benign already-deleted peer=${id} ids=${strIds.join(',')}`);
+          evictDeletedMessageCaches(id, strIds);
+          pushSync({ kind: 'messages_deleted', peerId: id, msgIds: strIds });
+          return;
+        }
+        pushActionFeedback(false, 'Không xóa được tin nhắn: ' + humanizeTelegramError(err));
       }
     },
 
@@ -2108,10 +2258,12 @@
             const mid = String(rawId);
             const cached = rawMessagesByKey.get(`${fromId}:${mid}`);
             if (cached) return cached;
-            const numId = Number(mid);
-            if (Number.isFinite(numId) && numId > 0) {
-              const fetched = await callWorker('fetchMessage', [{ chat: fromChat, messageId: numId }]);
-              if (fetched && fetched.message) return fetched.message;
+            const numId = parseTelegramMsgId(mid);
+            if (numId > 0) {
+              try {
+                const fetched = await callWorker('fetchMessage', [{ chat: fromChat, messageId: numId }]);
+                if (fetched && fetched.message) return fetched.message;
+              } catch (_) {}
             }
             return null;
           })
@@ -2121,23 +2273,29 @@
         await callWorker('forwardMessages', [{ fromChat, toChat, toThreadId: -1, messages: rawList }]);
         pushActionFeedback(true, 'Đã chuyển tiếp tin nhắn.');
       } catch (err) {
-        pushActionFeedback(false, 'Không chuyển tiếp được tin nhắn: ' + errorText(err));
+        pushActionFeedback(false, 'Không chuyển tiếp được tin nhắn: ' + humanizeTelegramError(err));
       }
     },
 
     pinMessage: async (peerId, messageId, isUnpin) => {
       const id = String(peerId);
-      const numId = Number(messageId);
+      const numId = parseTelegramMsgId(messageId);
+      let chat = null;
       try {
-        const chat = await ensureFullChat(id);
-        if (!chat || !Number.isFinite(numId) || numId <= 0) throw new Error('Tin nhắn không hợp lệ.');
+        chat = await ensureFullChat(id);
+        if (!chat || !numId) throw new Error('Tin nhắn không hợp lệ.');
         await callWorker('pinMessage', [
           { chat, messageId: numId, isUnpin: Boolean(isUnpin), isOneSide: false, isSilent: false },
         ]);
-        await syncPinnedMessagesForChat(id, chat);
+        syncPinnedMessagesForChat(id, chat).catch(() => {});
         pushActionFeedback(true, isUnpin ? 'Đã bỏ ghim tin nhắn.' : 'Đã ghim tin nhắn.');
       } catch (err) {
-        pushActionFeedback(false, 'Không thể ghim/bỏ ghim tin nhắn: ' + errorText(err));
+        const rawErr = errorText(err, '');
+        if (/MESSAGE_NOT_MODIFIED/i.test(rawErr)) {
+          if (chat) syncPinnedMessagesForChat(id, chat).catch(() => {});
+          return;
+        }
+        pushActionFeedback(false, 'Không thể ghim/bỏ ghim tin nhắn: ' + humanizeTelegramError(err));
       }
     },
 
@@ -2151,46 +2309,68 @@
 
     toggleChatPinned: async (peerId, shouldBePinned) => {
       const id = String(peerId);
+      const nextPinned = Boolean(shouldBePinned);
       try {
         const chat = await ensureFullChat(id);
         if (!chat) throw new Error('Không tìm thấy hội thoại.');
-        await callWorker('toggleChatPinned', [{ chat, shouldBePinned: Boolean(shouldBePinned) }]);
-        pushSync({ kind: 'chat_pinned_updated', peerId: id, pinned: Boolean(shouldBePinned) });
-        pushActionFeedback(true, shouldBePinned ? 'Đã ghim hội thoại.' : 'Đã bỏ ghim hội thoại.');
+        await callWorker('toggleChatPinned', [{ chat, shouldBePinned: nextPinned }]);
+        const c = chatsById.get(id);
+        if (c) c.isPinned = nextPinned;
+        pushSync({ kind: 'chat_pinned_updated', peerId: id, pinned: nextPinned });
+        pushActionFeedback(true, nextPinned ? 'Đã ghim hội thoại.' : 'Đã bỏ ghim hội thoại.');
       } catch (err) {
-        pushActionFeedback(false, 'Không thể ghim hội thoại: ' + errorText(err));
+        if (/NOT_MODIFIED/i.test(errorText(err, ''))) {
+          const c = chatsById.get(id);
+          if (c) c.isPinned = nextPinned;
+          pushSync({ kind: 'chat_pinned_updated', peerId: id, pinned: nextPinned });
+          return;
+        }
+        pushActionFeedback(false, 'Không thể ghim hội thoại: ' + humanizeTelegramError(err));
       }
     },
 
     setChatMuted: async (peerId, mute) => {
       const id = String(peerId);
+      const nextMute = Boolean(mute);
+      const mutedUntil = nextMute ? 2147483647 : 0;
       try {
         const chat = await ensureFullChat(id);
         if (!chat) throw new Error('Không tìm thấy hội thoại.');
-        const mutedUntil = mute ? 2147483647 : 0;
         await callWorker('updateChatNotifySettings', [
           { chat, settings: { mutedUntil, shouldShowPreviews: true } },
         ]);
         setBoundedMap(notifyById, id, { mutedUntil }, LIMITS.NOTIFY, null);
-        pushSync({ kind: 'mute_state', peerId: id, isMuted: Boolean(mute) });
-        pushActionFeedback(true, mute ? 'Đã tắt thông báo hội thoại.' : 'Đã bật thông báo hội thoại.');
+        pushSync({ kind: 'mute_state', peerId: id, isMuted: nextMute });
+        pushActionFeedback(true, nextMute ? 'Đã tắt thông báo hội thoại.' : 'Đã bật thông báo hội thoại.');
       } catch (err) {
-        pushActionFeedback(false, 'Không thay đổi được cài đặt thông báo: ' + errorText(err));
+        if (/NOT_MODIFIED/i.test(errorText(err, ''))) {
+          setBoundedMap(notifyById, id, { mutedUntil }, LIMITS.NOTIFY, null);
+          pushSync({ kind: 'mute_state', peerId: id, isMuted: nextMute });
+          return;
+        }
+        pushActionFeedback(false, 'Không thay đổi được cài đặt thông báo: ' + humanizeTelegramError(err));
       }
     },
 
     toggleChatArchived: async (peerId, archived) => {
       const id = String(peerId);
+      const nextArchived = Boolean(archived);
       try {
         const chat = await ensureFullChat(id);
         if (!chat) throw new Error('Không tìm thấy hội thoại.');
-        await callWorker('toggleChatArchived', [{ chat, folderId: archived ? 1 : 0 }]);
+        await callWorker('toggleChatArchived', [{ chat, folderId: nextArchived ? 1 : 0 }]);
         const c = chatsById.get(id);
-        if (c) c.folderId = archived ? 1 : 0;
-        pushSync({ kind: 'chat_archived_updated', peerId: id, isArchived: Boolean(archived) });
-        pushActionFeedback(true, archived ? 'Đã chuyển vào Lưu trữ.' : 'Đã bỏ lưu trữ hội thoại.');
+        if (c) c.folderId = nextArchived ? 1 : 0;
+        pushSync({ kind: 'chat_archived_updated', peerId: id, isArchived: nextArchived });
+        pushActionFeedback(true, nextArchived ? 'Đã chuyển vào Lưu trữ.' : 'Đã bỏ lưu trữ hội thoại.');
       } catch (err) {
-        pushActionFeedback(false, 'Không thể lưu trữ hội thoại: ' + errorText(err));
+        if (/NOT_MODIFIED/i.test(errorText(err, ''))) {
+          const c = chatsById.get(id);
+          if (c) c.folderId = nextArchived ? 1 : 0;
+          pushSync({ kind: 'chat_archived_updated', peerId: id, isArchived: nextArchived });
+          return;
+        }
+        pushActionFeedback(false, 'Không thể lưu trữ hội thoại: ' + humanizeTelegramError(err));
       }
     },
 
@@ -2203,7 +2383,7 @@
           await callWorker('toggleDialogUnread', [{ chat, hasUnreadMark: true }]);
           pushSync({ kind: 'read_state', peerId: id, unreadCount: 1 });
         } else {
-          await callWorker('markMessageListRead', [{ chat, threadId: -1, maxId: 0 }]);
+          await callWorker('markMessageListRead', [{ chat, threadId: -1, maxId: 0 }]).catch(() => {});
           await callWorker('toggleDialogUnread', [{ chat, hasUnreadMark: false }]).catch(() => {});
           pushSync({ kind: 'read_state', peerId: id, unreadCount: 0 });
         }
@@ -2216,7 +2396,10 @@
       const fType = String(filterType || 'text');
       try {
         const chat = await ensureFullChat(id);
-        if (!chat) return;
+        if (!chat) {
+          pushSync({ kind: 'chat_search_messages_results', peerId: id, query: q, filterType: fType, totalCount: 0, messages: [] });
+          return;
+        }
         const res = await callWorker('searchMessagesInChat', [
           { peer: chat, type: fType, query: q, threadId: -1, limit: 40 },
         ]);
@@ -2247,7 +2430,20 @@
       const id = String(peerId);
       try {
         const chat = await ensureFullChat(id);
-        if (!chat) return;
+        if (!chat) {
+          pushSync({
+            kind: 'chat_info_ready',
+            peerId: id,
+            about: '',
+            membersCount: 0,
+            inviteLink: '',
+            members: [],
+            sharedMedia: [],
+            sharedFiles: [],
+            sharedLinks: [],
+          });
+          return;
+        }
         const isPrivate = !id.startsWith('-');
         const u = usersById.get(id);
         const tasks = [
@@ -2323,6 +2519,17 @@
         });
       } catch (err) {
         if (DEBUG_ENABLED) debugLog(`fetchChatInfo err peer=${id} ${err}`);
+        pushSync({
+          kind: 'chat_info_ready',
+          peerId: id,
+          about: '',
+          membersCount: 0,
+          inviteLink: '',
+          members: [],
+          sharedMedia: [],
+          sharedFiles: [],
+          sharedLinks: [],
+        });
       }
     },
 
@@ -2331,8 +2538,9 @@
     sendTyping: async (peerId) => {
       try {
         const id = String(peerId);
+        if (!id || (selfUserId && id === selfUserId)) return;
         const chat = resolveChatForWorker(id);
-        if (!workerRef || !apiFullyReady || needsFullAccessHash(id, chat)) return;
+        if (!workerRef || !apiFullyReady || needsFullAccessHash(id, chat) || !canPostToChat(chat)) return;
         await callWorker('sendMessageAction', [{ peer: chat, threadId: -1, action: { type: 'typing' } }]);
       } catch (_) {}
     },
@@ -2342,21 +2550,21 @@
     fetchFullMedia: async (peerId, msgId) => {
       const id = String(peerId || '');
       const mid = String(msgId || '');
-      if (!id || !mid) return;
+      const numId = parseTelegramMsgId(mid);
+      if (!id || !numId) return null;
       const cacheKey = `${id}:${mid}`;
 
       const existingUrl = fullMediaUploadedByKey.get(cacheKey);
       if (existingUrl) {
         pushSync({ kind: 'full_media_ready', peerId: id, msgId: mid, fullMediaUrl: existingUrl });
-        return;
+        return existingUrl;
       }
-      if (fullMediaInFlight.has(cacheKey) || fullMediaPermanentFail.has(cacheKey)) return;
+      if (fullMediaInFlight.has(cacheKey) || fullMediaPermanentFail.has(cacheKey)) return null;
       fullMediaInFlight.add(cacheKey);
 
       try {
         const chat = await ensureFullChat(id);
-        if (!chat) return;
-        const numId = Number(mid);
+        if (!chat) return null;
 
         let fullUrl = fullMediaUrlByMsgKey.get(cacheKey) || null;
         if (!fullUrl) {
@@ -2375,26 +2583,30 @@
         }
         if (!fullUrl) {
           addBoundedSet(fullMediaPermanentFail, cacheKey, LIMITS.FULL_MEDIA_FAILED);
-          return;
+          return null;
         }
 
-        let dl = await downloadBlobFromWorker(fullUrl, 'image/jpeg');
+        let dl = await safeDownloadBlobFromWorker(fullUrl, 'image/jpeg');
         if ((!dl.blob || !dl.blob.size) && !hydrated) {
           const refreshedUrl = await hydrateFullMediaUrl(chat, cacheKey, numId);
           hydrated = true;
           if (refreshedUrl) fullUrl = refreshedUrl;
-          dl = await downloadBlobFromWorker(fullUrl, 'image/jpeg');
+          if (fullUrl) dl = await safeDownloadBlobFromWorker(fullUrl, 'image/jpeg');
         }
         if ((!dl.blob || !dl.blob.size) && fullUrl.includes('?size=x')) {
-          dl = await downloadBlobFromWorker(fullUrl.replace('?size=x', ''), 'image/jpeg');
+          dl = await safeDownloadBlobFromWorker(fullUrl.replace('?size=x', ''), 'image/jpeg');
+        } else if ((!dl.blob || !dl.blob.size) && fullUrl.startsWith('photo') && !fullUrl.includes('?')) {
+          dl = await safeDownloadBlobFromWorker(fullUrl + '?size=x', 'image/jpeg');
         }
         if (!dl.blob || !dl.blob.size) {
-          if (!dl.rawUndefined && hydrated) addBoundedSet(fullMediaPermanentFail, cacheKey, LIMITS.FULL_MEDIA_FAILED);
-          return;
+          if (dl.permanentError || (!dl.rawUndefined && hydrated)) {
+            addBoundedSet(fullMediaPermanentFail, cacheKey, LIMITS.FULL_MEDIA_FAILED);
+          }
+          return null;
         }
         if (dl.blob.size > LIMITS.FULL_MEDIA_BYTES || !isPlayableOrImageMime(dl.mime)) {
           addBoundedSet(fullMediaPermanentFail, cacheKey, LIMITS.FULL_MEDIA_FAILED);
-          return;
+          return null;
         }
 
         const key = `mhd_${SAFE_ACCOUNT_ID}_${safeKeyPart(id)}_${safeKeyPart(mid)}.${extFromMime(dl.mime)}`;
@@ -2403,9 +2615,12 @@
           setBoundedMap(fullMediaUploadedByKey, cacheKey, url, LIMITS.FULL_MEDIA_UPLOADED, null);
           if (DEBUG_ENABLED) debugLog(`fetchFullMedia OK peer=${id} msg=${mid} bytes=${dl.blob.size}`);
           pushSync({ kind: 'full_media_ready', peerId: id, msgId: mid, fullMediaUrl: url });
+          return url;
         }
+        return null;
       } catch (err) {
-        if (DEBUG_ENABLED) debugLog(`fetchFullMedia err peer=${id} msg=${mid} ${err}`);
+        if (DEBUG_ENABLED) debugLog(`fetchFullMedia err peer=${id} msg=${mid} ${errorText(err)}`);
+        return null;
       } finally {
         fullMediaInFlight.delete(cacheKey);
       }
@@ -2415,7 +2630,7 @@
 
     clickInlineButton: async (peerId, messageId, buttonType, dataOrUrl) => {
       const id = String(peerId);
-      const msgNum = Number(messageId);
+      const msgNum = parseTelegramMsgId(messageId);
       try {
         const chat = await ensureFullChat(id);
         if (!chat) throw new Error('Không tìm thấy hội thoại Telegram.');
@@ -2430,7 +2645,10 @@
           pushCallbackAnswer(id, messageId, { url: (res && res.url) || String(dataOrUrl || '') });
           return;
         }
-        if (!Number.isFinite(msgNum) || msgNum <= 0) return;
+        if (!msgNum) {
+          pushCallbackAnswer(id, messageId, {});
+          return;
+        }
         const ans = await callWorker('answerCallbackButton', [
           {
             chatId: chat.id,
@@ -2443,21 +2661,36 @@
         if (DEBUG_ENABLED) debugLog(`callbackAnswer peer=${id} msg=${msgNum} res=${JSON.stringify(ans || {})}`);
         pushCallbackAnswer(id, messageId, ans || {});
       } catch (err) {
-        pushCallbackAnswer(id, messageId, { error: errorText(err, 'Không thực hiện được thao tác nút bot.') });
+        const rawErr = errorText(err, '');
+        if (/BOT_RESPONSE_TIMEOUT|MESSAGE_NOT_MODIFIED/i.test(rawErr)) {
+          if (DEBUG_ENABLED) debugLog(`callbackAnswer benign peer=${id} msg=${msgNum} err=${rawErr}`);
+          pushCallbackAnswer(id, messageId, {});
+          return;
+        }
+        const errText = /QUERY_ID_INVALID/i.test(rawErr)
+          ? 'Nút thao tác này đã hết hạn.'
+          : humanizeTelegramError(err, 'Không thực hiện được thao tác nút bot.');
+        pushCallbackAnswer(id, messageId, { error: errText });
       }
     },
 
     openBotMenuWebView: async (peerId, url) => {
       const id = String(peerId);
+      const fallbackUrl = String(url || '').trim();
       try {
         const chat = await ensureFullChat(id);
         if (!chat) throw new Error('Không tìm thấy bot.');
         const res = await callWorker('requestWebView', [
-          { peer: chat, bot: buildBotPeerObject(id, chat), url: String(url || ''), isFromBotMenu: true },
+          { peer: chat, bot: buildBotPeerObject(id, chat), url: fallbackUrl, isFromBotMenu: true },
         ]);
-        pushCallbackAnswer(id, '', { url: (res && res.url) || String(url || '') });
+        pushCallbackAnswer(id, '', { url: (res && res.url) || fallbackUrl });
       } catch (err) {
-        pushCallbackAnswer(id, '', { url: String(url || ''), error: errorText(err, 'Không mở được WebApp bot.') });
+        if (fallbackUrl) {
+          if (DEBUG_ENABLED) debugLog(`openBotMenuWebView fallback peer=${id} err=${errorText(err)}`);
+          pushCallbackAnswer(id, '', { url: fallbackUrl });
+          return;
+        }
+        pushCallbackAnswer(id, '', { error: humanizeTelegramError(err, 'Không mở được WebApp bot.') });
       }
     },
 
@@ -2479,7 +2712,7 @@
             await callWorker('sendMessage', [{ chat: fallbackChat, text: cmd }]);
           }
         } catch (err2) {
-          pushSendFailed(id, errorText(err2, errorText(err, 'Không khởi chạy được bot.')), '');
+          pushSendFailed(id, humanizeTelegramError(err2, humanizeTelegramError(err, 'Không khởi chạy được bot.')), '');
         }
       }
     },
@@ -2488,6 +2721,7 @@
       try {
         const clean = String(username || '').replace(/^@+/, '').trim();
         if (!clean) return;
+        if (!workerRef || !apiFullyReady) await waitForApiReady(14000);
         const resolved = await callWorker('getChatByUsername', [clean]);
         if (!resolved || (!resolved.chat && !resolved.user)) {
           pushCallbackAnswer('', '', { error: `Không tìm thấy tài khoản @${clean} trên Telegram.` });
@@ -2503,7 +2737,12 @@
         if (!conv.username) conv.username = clean;
         pushSync({ kind: 'username_resolved', startParam: String(startParam || ''), conversation: conv });
       } catch (err) {
-        pushCallbackAnswer('', '', { error: errorText(err, 'Không tra cứu được @username.') });
+        const clean = String(username || '').replace(/^@+/, '').trim();
+        const rawErr = errorText(err, '');
+        const msg = /USERNAME_NOT_OCCUPIED|USERNAME_INVALID/i.test(rawErr)
+          ? `Không tìm thấy tài khoản @${clean} trên Telegram.`
+          : humanizeTelegramError(err, 'Không tra cứu được @username.');
+        pushCallbackAnswer('', '', { error: msg });
       }
     },
 
@@ -2539,7 +2778,7 @@
         }
         await callWorker('sendMessage', [payload], withCb);
       } catch (err) {
-        pushSendFailed(id, errorText(err, 'Không gửi được tin nhắn Telegram.'), '');
+        pushSendFailed(id, humanizeTelegramError(err, 'Không gửi được tin nhắn Telegram.'), '');
       } finally {
         if (createdBlobUrl) {
           setTimeout(() => { try { URL.revokeObjectURL(createdBlobUrl); } catch (_) {} }, 15000);
@@ -2549,28 +2788,58 @@
 
     sendReaction: async (peerId, msgId, emoji, remove) => {
       const id = String(peerId);
+      const mid = String(msgId || '');
+      const numId = parseTelegramMsgId(mid);
+      const emoticon = normalizeTelegramReactionEmoji(emoji);
+      const isRemoving = Boolean(remove) || !emoticon;
+      let chat = null;
       try {
-        const chat = await ensureFullChat(id);
-        if (!chat) return;
-        const numId = Number(msgId);
-        if (!Number.isFinite(numId) || numId <= 0 || String(msgId).includes('.')) return;
-        const emoticon = normalizeTelegramReactionEmoji(emoji);
-        const reactions = remove || !emoticon ? [] : [{ type: 'emoji', emoticon }];
+        chat = await ensureFullChat(id);
+        if (!chat || !numId) {
+          pushSync({ kind: 'reaction_failed', peerId: id, msgId: mid, silent: true });
+          return;
+        }
+        const reactions = isRemoving ? [] : [{ type: 'emoji', emoticon }];
         if (DEBUG_ENABLED) {
           debugLog(`sendReaction call peer=${id} isMin=${Boolean(chat.isMin)} hasHash=${Boolean(chat.accessHash)} msg=${numId} emoticon=${emoticon}`);
         }
         await callWorker('sendReaction', [{ chat, messageId: numId, reactions, shouldAddToRecent: true }]);
         if (DEBUG_ENABLED) debugLog(`sendReaction OK peer=${id} msg=${numId} emoticon=${emoticon}`);
       } catch (err) {
-        const errMsg = errorText(err, 'Không thả được cảm xúc Telegram.');
-        if (DEBUG_ENABLED) debugLog(`sendReaction failed peer=${id} msg=${msgId} err=${errMsg}`);
-        pushSync({ kind: 'reaction_failed', peerId: id, msgId: String(msgId), error: errMsg });
+        const rawErr = errorText(err, '');
+        if (/MESSAGE_NOT_MODIFIED/i.test(rawErr) || (isRemoving && /REACTION_EMPTY/i.test(rawErr))) {
+          if (DEBUG_ENABLED) debugLog(`sendReaction benign peer=${id} msg=${mid} err=${rawErr}`);
+          return;
+        }
+        if (!isRemoving && chat && numId && /REACTION_INVALID/i.test(rawErr)) {
+          const fallbackEmoticon = REACTION_FALLBACK_MAP[emoticon];
+          if (fallbackEmoticon && fallbackEmoticon !== emoticon) {
+            try {
+              await callWorker('sendReaction', [
+                { chat, messageId: numId, reactions: [{ type: 'emoji', emoticon: fallbackEmoticon }], shouldAddToRecent: true },
+              ]);
+              if (DEBUG_ENABLED) debugLog(`sendReaction fallback OK peer=${id} msg=${numId} ${emoticon}->${fallbackEmoticon}`);
+              return;
+            } catch (fallbackErr) {
+              err = fallbackErr;
+            }
+          }
+        }
+        const finalRaw = errorText(err, '');
+        if (/MESSAGE_ID_INVALID|MSG_ID_INVALID/i.test(finalRaw)) {
+          pushSync({ kind: 'reaction_failed', peerId: id, msgId: mid, silent: true });
+          return;
+        }
+        const errMsg = humanizeTelegramError(err, 'Không thả được cảm xúc Telegram.');
+        if (DEBUG_ENABLED) debugLog(`sendReaction failed peer=${id} msg=${mid} err=${finalRaw}`);
+        pushSync({ kind: 'reaction_failed', peerId: id, msgId: mid, error: errMsg });
       }
     },
 
     markRead: async (peerId) => {
       try {
         const id = String(peerId);
+        if (!workerRef || !apiFullyReady) return;
         const chat = resolveChatForWorker(id);
         if (needsFullAccessHash(id, chat)) return;
         await callWorker('markMessageListRead', [{ chat, threadId: -1, maxId: 0 }]);
@@ -2663,8 +2932,8 @@
     },
 
     searchGifs: async (query) => {
+      const q = String(query || '').trim();
       try {
-        const q = String(query || '').trim();
         const res = await callWorker('searchGifs', [{ query: q, offset: '' }]);
         const list = [];
         if (res && Array.isArray(res.gifs)) {
@@ -2677,6 +2946,7 @@
         pushSync({ kind: 'gif_search_results', query: q, gifs: list });
       } catch (err) {
         if (DEBUG_ENABLED) debugLog(`searchGifs err=${err}`);
+        pushSync({ kind: 'gif_search_results', query: q, gifs: [] });
       }
     },
 

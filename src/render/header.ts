@@ -24,17 +24,23 @@ function computeUnreadCounts() {
 }
 
 export function renderHeaderBrandHtml(): string {
+  const total = state.accounts.length;
   const onlineCount = state.accounts.filter((a) => a.status === "online").length;
+  const statusText =
+    total === 0
+      ? "Chưa kết nối"
+      : onlineCount === total
+        ? `${onlineCount} trực tuyến`
+        : onlineCount > 0
+          ? `${onlineCount}/${total} trực tuyến`
+          : "Ngoại tuyến";
+
   return `
     <div class="brand-cluster">
-      <div class="brand-mark">ZT</div>
-      <div class="brand-text">
-        <span class="brand-title">Chat Hub</span>
-        <span class="brand-status-pill ${onlineCount > 0 ? "online" : ""}" title="${onlineCount}/${state.accounts.length} tài khoản trực tuyến">
-          <span class="dot ${onlineCount > 0 ? "online" : "offline"}"></span>
-          <span>${onlineCount}/${state.accounts.length}</span>
-        </span>
-      </div>
+      <span class="brand-mark" aria-hidden="true">ZT</span>
+      <span class="brand-title">Chat Hub</span>
+      <span class="brand-sep" aria-hidden="true">·</span>
+      <span class="brand-status ${onlineCount > 0 ? "online" : ""}" title="${onlineCount}/${total} tài khoản trực tuyến">${statusText}</span>
     </div>
   `;
 }
@@ -48,44 +54,41 @@ export function renderSpaceRailHtml(): string {
 
   return `
     <nav class="space-rail-top" aria-label="Không gian hộp thư">
-      <button class="space-btn all ${isAll ? "active" : ""}" data-action="set-rail-view" data-view="all" title="Tất cả hội thoại">
+      <button class="space-btn all ${isAll ? "active" : ""}" data-action="set-rail-view" data-view="all" title="Tất cả hội thoại" aria-label="Tất cả hội thoại">
         <span class="space-notch"></span>
         <span class="space-icon">${ICONS.inbox}</span>
-        <span class="space-label">Tất cả</span>
         ${totalUnread > 0 ? `<span class="space-badge" data-badge-key="all">${formatBadge(totalUnread)}</span>` : ""}
       </button>
 
-      <button class="space-btn zalo ${isZalo ? "active" : ""}" data-action="set-rail-view" data-view="zalo" title="Hội thoại Zalo">
+      <button class="space-btn zalo ${isZalo ? "active" : ""}" data-action="set-rail-view" data-view="zalo" title="Hội thoại Zalo" aria-label="Hội thoại Zalo">
         <span class="space-notch"></span>
-        <span class="space-icon platform-dot zalo">${ICONS.zaloMark}</span>
-        <span class="space-label">Zalo</span>
+        <span class="space-icon">${ICONS.zaloMark}</span>
         ${zaloUnread > 0 ? `<span class="space-badge zalo" data-badge-key="zalo">${formatBadge(zaloUnread)}</span>` : ""}
       </button>
 
-      <button class="space-btn telegram ${isTg ? "active" : ""}" data-action="set-rail-view" data-view="telegram" title="Hội thoại Telegram">
+      <button class="space-btn telegram ${isTg ? "active" : ""}" data-action="set-rail-view" data-view="telegram" title="Hội thoại Telegram" aria-label="Hội thoại Telegram">
         <span class="space-notch"></span>
-        <span class="space-icon platform-dot telegram">${ICONS.telegramMark}</span>
-        <span class="space-label">Tele</span>
+        <span class="space-icon">${ICONS.telegramMark}</span>
         ${tgUnread > 0 ? `<span class="space-badge telegram" data-badge-key="telegram">${formatBadge(tgUnread)}</span>` : ""}
       </button>
 
-      <button class="space-btn unread ${isUnread ? "active" : ""}" data-action="set-rail-view" data-view="unread" title="Hội thoại chưa đọc">
+      <button class="space-btn unread ${isUnread ? "active" : ""}" data-action="set-rail-view" data-view="unread" title="Hội thoại chưa đọc" aria-label="Hội thoại chưa đọc">
         <span class="space-notch"></span>
         <span class="space-icon">${ICONS.unread}</span>
-        <span class="space-label">Chưa đọc</span>
         ${totalUnread > 0 ? `<span class="space-badge" data-badge-key="unread">${formatBadge(totalUnread)}</span>` : ""}
       </button>
     </nav>
 
     <div class="space-rail-bottom">
       <div class="space-divider"></div>
-      <button class="space-util-btn" data-action="open-new-chat" title="Bắt đầu cuộc trò chuyện mới (SĐT Zalo / @username Telegram)">
+      <button class="space-util-btn" data-action="open-new-chat" title="Bắt đầu cuộc trò chuyện mới (SĐT Zalo / @username Telegram)" aria-label="Cuộc trò chuyện mới">
         ${ICONS.compose}
       </button>
       <button
         class="space-util-btn ${state.sidebarCollapsed ? "active" : ""}"
         data-action="toggle-sidebar"
-        title="${state.sidebarCollapsed ? "Hiện danh sách hội thoại (Ctrl+\\)" : "Chế độ tập trung / Thu gọn cột trái (Ctrl+\\)"}"
+        title="${state.sidebarCollapsed ? "Hiện danh sách hội thoại (Ctrl+\\)" : "Thu gọn danh sách hội thoại (Ctrl+\\)"}"
+        aria-label="${state.sidebarCollapsed ? "Hiện danh sách hội thoại" : "Thu gọn danh sách hội thoại"}"
       >
         ${ICONS.sidebarToggle}
       </button>
@@ -276,29 +279,31 @@ export function renderHeaderRightHtml(): string {
   const soundEnabled = soundEngine.getSettings().enabled;
 
   return `
-    <div class="header-tool-group">
-      <div class="theme-dropdown-wrap" id="theme-dropdown-wrap">
-        <button
-          class="header-icon-trigger ${state.themeMenuOpen ? "open" : ""}"
-          data-action="toggle-theme-menu"
-          title="Đổi giao diện (Obsidian / Midnight / Daylight)"
-        >
-          ${themeIcon}
-        </button>
-        ${renderThemeMenuHtml()}
-      </div>
-
-      <div class="sound-dropdown-wrap" id="sound-dropdown-wrap">
-        <button
-          class="header-icon-trigger ${state.soundMenuOpen ? "open" : ""} ${soundEnabled ? "" : "muted"}"
-          data-action="toggle-sound-menu"
-          title="Cài đặt hiệu ứng âm thanh"
-        >
-          ${soundEnabled ? ICONS.volumeOn : ICONS.volumeOff}
-        </button>
-        ${renderSoundMenuHtml()}
-      </div>
+    <div class="theme-dropdown-wrap" id="theme-dropdown-wrap">
+      <button
+        class="header-icon-trigger ${state.themeMenuOpen ? "open" : ""}"
+        data-action="toggle-theme-menu"
+        title="Đổi giao diện (Obsidian / Midnight / Daylight)"
+        aria-label="Đổi giao diện"
+      >
+        ${themeIcon}
+      </button>
+      ${renderThemeMenuHtml()}
     </div>
+
+    <div class="sound-dropdown-wrap" id="sound-dropdown-wrap">
+      <button
+        class="header-icon-trigger ${state.soundMenuOpen ? "open" : ""} ${soundEnabled ? "" : "muted"}"
+        data-action="toggle-sound-menu"
+        title="Cài đặt hiệu ứng âm thanh"
+        aria-label="Cài đặt hiệu ứng âm thanh"
+      >
+        ${soundEnabled ? ICONS.volumeOn : ICONS.volumeOff}
+      </button>
+      ${renderSoundMenuHtml()}
+    </div>
+
+    <span class="header-sep" aria-hidden="true"></span>
 
     <div class="account-dropdown-wrap" id="account-dropdown-wrap">
       <button

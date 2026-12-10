@@ -8,7 +8,6 @@ import {
 } from "../render/chat";
 import { renderContextMenuHtml } from "../render/context-menu";
 import {
-  getConversationHeading,
   renderConversationListHtml,
   renderFilterPillsHtml,
 } from "../render/conversations";
@@ -52,6 +51,13 @@ const COMPOSER_FOCUS_IDS = [
   "qr-text-input",
 ] as const;
 const MEDIA_DRAWER_FOCUS_IDS = ["gif-search-input", "zalo-sticker-search-input"] as const;
+const MODAL_FOCUS_IDS = [
+  "forward-search-input",
+  "new-chat-query-input",
+  "input-account-label",
+  "input-zalo-cookie",
+  "input-zalo-imei",
+] as const;
 
 export function mountAppShell() {
   const root = document.getElementById("app");
@@ -60,35 +66,36 @@ export function mountAppShell() {
     <div class="hub-shell">
       <header class="app-header">
         <div class="header-left" id="region-header-brand"></div>
-        <div class="header-search-wrap">
-          <span class="search-icon">${ICONS.search}</span>
-          <input
-            id="search-input"
-            class="header-search-input"
-            type="text"
-            placeholder="Tìm hội thoại, tin nhắn, @username, thẻ..."
-          />
-          <button
-            id="btn-clear-search"
-            class="search-clear-btn"
-            style="display:none;"
-            title="Xóa tìm kiếm"
-            data-action="clear-search"
-          >${ICONS.close}</button>
-          <kbd class="search-kbd" id="search-kbd-hint">Ctrl+K</kbd>
-        </div>
         <div class="header-right" id="region-header-right"></div>
       </header>
       <div class="hub-body" id="hub-body">
         <aside class="space-rail" id="region-rail"></aside>
         <section class="conv-column" id="conv-column">
           <div class="conv-header">
-            <div class="conv-header-top">
-              <div class="conv-title-group">
-                <span class="conv-heading" id="conv-heading">Tất cả hội thoại</span>
-                <span class="conv-count-label" id="conv-count-label">0</span>
+            <div class="conv-search-bar">
+              <div class="conv-search-wrap">
+                <span class="search-icon">${ICONS.search}</span>
+                <input
+                  id="search-input"
+                  class="conv-search-input"
+                  type="text"
+                  placeholder="Tìm hội thoại, @username..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button
+                  id="btn-clear-search"
+                  class="search-clear-btn"
+                  style="display:none;"
+                  title="Xóa tìm kiếm"
+                  data-action="clear-search"
+                >${ICONS.close}</button>
               </div>
-              <button class="icon-btn" title="Bắt đầu cuộc trò chuyện mới (SĐT Zalo / @username Telegram)" data-action="open-new-chat">${ICONS.compose}</button>
+              <button
+                class="icon-btn conv-compose-btn"
+                title="Cuộc trò chuyện mới (SĐT Zalo / @username Telegram)"
+                data-action="open-new-chat"
+              >${ICONS.compose}</button>
             </div>
             <div class="filter-pills" id="region-filter-pills"></div>
           </div>
@@ -127,6 +134,10 @@ export function mountAppShell() {
   convList?.addEventListener(
     "scroll",
     () => {
+      if (state.contextMenu) {
+        state.contextMenu = null;
+        scheduleRender({ contextMenu: true });
+      }
       if (convScrollRaf !== null) return;
       convScrollRaf = requestAnimationFrame(() => {
         convScrollRaf = null;
@@ -145,6 +156,10 @@ export function mountAppShell() {
   scroller?.addEventListener(
     "scroll",
     () => {
+      if (state.contextMenu) {
+        state.contextMenu = null;
+        scheduleRender({ contextMenu: true });
+      }
       if (msgScrollRaf !== null) return;
       msgScrollRaf = requestAnimationFrame(() => {
         msgScrollRaf = null;
@@ -164,6 +179,10 @@ export function mountAppShell() {
 
   const chatPane = document.getElementById("chat-pane");
   let dragDepth = 0;
+  const resetDropOverlay = () => {
+    dragDepth = 0;
+    document.getElementById("chat-drop-overlay")?.classList.remove("visible");
+  };
   chatPane?.addEventListener("dragenter", (ev) => {
     if (!activeConversation() || !ev.dataTransfer?.types?.includes("Files")) return;
     ev.preventDefault();
@@ -174,17 +193,18 @@ export function mountAppShell() {
     if (!activeConversation() || !ev.dataTransfer?.types?.includes("Files")) return;
     ev.preventDefault();
   });
-  chatPane?.addEventListener("dragleave", () => {
+  chatPane?.addEventListener("dragleave", (ev) => {
     dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) document.getElementById("chat-drop-overlay")?.classList.remove("visible");
+    if (dragDepth === 0 || ev.relatedTarget === null) resetDropOverlay();
   });
   chatPane?.addEventListener("drop", async (ev) => {
     ev.preventDefault();
-    dragDepth = 0;
-    document.getElementById("chat-drop-overlay")?.classList.remove("visible");
+    resetDropOverlay();
     const file = ev.dataTransfer?.files?.[0];
     if (file) await stageFileForActiveConv(file);
   });
+  window.addEventListener("dragend", resetDropOverlay);
+  window.addEventListener("blur", resetDropOverlay);
 }
 
 export function flushRender(flags: RenderFlags) {
@@ -203,23 +223,15 @@ export function flushRender(flags: RenderFlags) {
     }
   }
 
-  const filtered = flags.convHeader || flags.convList ? filteredConversations() : null;
-
-  if (flags.convHeader && filtered) {
-    const heading = getConversationHeading();
-    const hEl = document.getElementById("conv-heading");
-    if (hEl && hEl.textContent !== heading) hEl.textContent = heading;
-    const cEl = document.getElementById("conv-count-label");
-    if (cEl && cEl.textContent !== String(filtered.length)) cEl.textContent = String(filtered.length);
+  if (flags.convHeader) {
     setRegionHtml("filterPills", document.getElementById("region-filter-pills"), renderFilterPillsHtml());
   }
 
-  if (flags.convList && filtered) {
+  if (flags.convList) {
     const convListEl = document.getElementById("conv-list");
     if (convListEl) {
       const prevTop = convListEl.scrollTop;
-      const cEl = document.getElementById("conv-count-label");
-      if (cEl && cEl.textContent !== String(filtered.length)) cEl.textContent = String(filtered.length);
+      const filtered = filteredConversations();
       if (setRegionHtml("convList", convListEl, renderConversationListHtml(filtered))) {
         convListEl.scrollTop = prevTop;
       }
@@ -293,6 +305,12 @@ export function flushRender(flags: RenderFlags) {
     const compEl = document.getElementById("region-composer");
     if (compEl) {
       if (activeConv) {
+        const prevQrShortcut = state.quickReplyAdding
+          ? (document.getElementById("qr-shortcut-input") as HTMLInputElement | null)?.value ?? ""
+          : "";
+        const prevQrText = state.quickReplyAdding
+          ? (document.getElementById("qr-text-input") as HTMLTextAreaElement | null)?.value ?? ""
+          : "";
         renderRegionPreservingFocus(
           "composer",
           compEl,
@@ -301,6 +319,12 @@ export function flushRender(flags: RenderFlags) {
           () => {
             const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
             if (ta) syncComposerControls(ta);
+            if (state.quickReplyAdding) {
+              const sc = document.getElementById("qr-shortcut-input") as HTMLInputElement | null;
+              if (sc && !sc.value && prevQrShortcut) sc.value = prevQrShortcut;
+              const tx = document.getElementById("qr-text-input") as HTMLTextAreaElement | null;
+              if (tx && !tx.value && prevQrText) tx.value = prevQrText;
+            }
           }
         );
       } else {
@@ -322,7 +346,8 @@ export function flushRender(flags: RenderFlags) {
     renderRegionPreservingFocus(
       "modal",
       document.getElementById("region-modal"),
-      renderModalHtml()
+      renderModalHtml(),
+      MODAL_FOCUS_IDS
     );
   }
 

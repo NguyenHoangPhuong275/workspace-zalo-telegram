@@ -9,23 +9,44 @@ import {
   upsertAccountLocal,
 } from "../state";
 import type { AppTheme, Platform, PublicAccount, RailView } from "../types";
+import { cleanErrorMessage, isBenignError } from "../utils";
 import { markConvColumnEnter } from "./motion";
 
+const busyAccountActions = new Set<string>();
+
+function resetInvalidFolderForCurrentView() {
+  if (!state.selectedFolderKey.startsWith("folder:")) return;
+  const parts = state.selectedFolderKey.split(":");
+  const fAccId = parts[1] || "";
+  if (
+    state.railView === "zalo" ||
+    (state.selectedAccountId && state.selectedAccountId !== fAccId) ||
+    !accountById(fAccId)
+  ) {
+    state.selectedFolderKey = "all";
+  }
+}
+
 export function openAddModal(platform: Platform = "zalo") {
+  const hadCtx = Boolean(state.contextMenu);
   state.accountMenuOpen = false;
+  state.soundMenuOpen = false;
+  state.themeMenuOpen = false;
+  state.contextMenu = null;
   state.modal.open = true;
   state.modal.platform = platform;
   state.modal.error = null;
   state.modal.flow = null;
   state.modal.busy = false;
-  scheduleRender({ header: true, modal: true });
+  scheduleRender({ header: true, modal: true, contextMenu: hadCtx });
 }
 
 export async function cancelActiveModalFlow() {
   if (state.modal.flow?.flowId && state.modal.flow.state !== "success") {
+    const flowId = state.modal.flow.flowId;
     try {
       const res = await bridgeCall<{ closeWebviewId?: string }>("auth_cancel", {
-        flowId: state.modal.flow.flowId,
+        flowId,
       });
       if (res?.closeWebviewId) {
         telegramApi.closeWebview(res.closeWebviewId).catch(() => {});
@@ -44,7 +65,9 @@ export async function closeAddModal() {
 }
 
 export async function startTelegramQr() {
+  if (state.modal.busy) return;
   await cancelActiveModalFlow();
+  if (!state.modal.open) return;
   state.modal.busy = true;
   state.modal.error = null;
   state.modal.flow = {
@@ -58,18 +81,27 @@ export async function startTelegramQr() {
     const res = await bridgeCall<{ flowId: string; accountId: string }>("telegram_start_qr", {
       label: state.modal.label,
     });
+    if (!state.modal.open) {
+      bridgeCall("auth_cancel", { flowId: res.flowId }).catch(() => {});
+      return;
+    }
     if (state.modal.flow) state.modal.flow.flowId = res.flowId;
     await telegramApi.ensureWebview(res.accountId);
   } catch (err) {
-    state.modal.error = String(err);
-    state.modal.flow = null;
+    if (state.modal.open && !isBenignError(err)) {
+      state.modal.error = cleanErrorMessage(err, "Không tạo được mã QR Telegram.");
+      state.modal.flow = null;
+    }
   } finally {
     state.modal.busy = false;
-    scheduleRender({ modal: true });
+    if (state.modal.open) scheduleRender({ modal: true });
   }
 }
 
 export async function startZaloQr() {
+  if (state.modal.busy) return;
+  await cancelActiveModalFlow();
+  if (!state.modal.open) return;
   state.modal.busy = true;
   state.modal.error = null;
   state.modal.flow = {
@@ -81,25 +113,39 @@ export async function startZaloQr() {
   scheduleRender({ modal: true });
   try {
     const res = await bridgeCall<{ flowId: string }>("zalo_start_qr", { label: state.modal.label });
+    if (!state.modal.open) {
+      bridgeCall("auth_cancel", { flowId: res.flowId }).catch(() => {});
+      return;
+    }
     if (state.modal.flow && !state.modal.flow.flowId) state.modal.flow.flowId = res.flowId;
   } catch (err) {
-    state.modal.error = String(err);
-    state.modal.flow = null;
+    if (state.modal.open && !isBenignError(err)) {
+      state.modal.error = cleanErrorMessage(err, "Không tạo được mã QR Zalo.");
+      state.modal.flow = null;
+    }
   } finally {
     state.modal.busy = false;
-    scheduleRender({ modal: true });
+    if (state.modal.open) scheduleRender({ modal: true });
   }
 }
 
 export async function submitZaloCredentials() {
+  if (state.modal.busy) return;
+  const cookie = state.modal.zaloCookie.trim();
+  const imei = state.modal.zaloImei.trim();
+  if (!cookie || !imei) {
+    state.modal.error = "Vui lòng nhập đầy đủ Cookie JSON và IMEI.";
+    scheduleRender({ modal: true });
+    return;
+  }
   state.modal.busy = true;
   state.modal.error = null;
   scheduleRender({ modal: true });
   try {
     const res = await bridgeCall<{ account: PublicAccount }>("zalo_login_credentials", {
       label: state.modal.label,
-      cookie: state.modal.zaloCookie,
-      imei: state.modal.zaloImei,
+      cookie,
+      imei,
     });
     if (res.account) upsertAccountLocal(res.account);
     state.modal.open = false;
@@ -108,8 +154,9 @@ export async function submitZaloCredentials() {
     scheduleRender({ header: true, modal: true });
     showToast(`Đã thêm tài khoản Zalo: ${res.account?.displayName || ""}`);
   } catch (err) {
-    state.modal.error = String(err);
-    scheduleRender({ modal: true });
+    if (state.modal.open && !isBenignError(err)) {
+      state.modal.error = cleanErrorMessage(err, "Không kết nối được tài khoản Zalo.");
+    }
   } finally {
     state.modal.busy = false;
     scheduleRender({ modal: true });
@@ -156,24 +203,33 @@ export async function handleAccountAction(
     case "zalo-submit-creds":
       await submitZaloCredentials();
       return true;
-    case "toggle-account-menu":
+    case "toggle-account-menu": {
+      const hadCtx = Boolean(state.contextMenu);
+      state.contextMenu = null;
       state.accountMenuOpen = !state.accountMenuOpen;
       state.soundMenuOpen = false;
       state.themeMenuOpen = false;
-      scheduleRender({ header: true });
+      scheduleRender({ header: true, contextMenu: hadCtx });
       return true;
-    case "toggle-sound-menu":
+    }
+    case "toggle-sound-menu": {
+      const hadCtx = Boolean(state.contextMenu);
+      state.contextMenu = null;
       state.soundMenuOpen = !state.soundMenuOpen;
       state.accountMenuOpen = false;
       state.themeMenuOpen = false;
-      scheduleRender({ header: true });
+      scheduleRender({ header: true, contextMenu: hadCtx });
       return true;
-    case "toggle-theme-menu":
+    }
+    case "toggle-theme-menu": {
+      const hadCtx = Boolean(state.contextMenu);
+      state.contextMenu = null;
       state.themeMenuOpen = !state.themeMenuOpen;
       state.accountMenuOpen = false;
       state.soundMenuOpen = false;
-      scheduleRender({ header: true });
+      scheduleRender({ header: true, contextMenu: hadCtx });
       return true;
+    }
     case "set-theme": {
       const nextTheme = (target.dataset.theme as AppTheme) || "obsidian";
       applyAppTheme(nextTheme, true, true);
@@ -221,6 +277,7 @@ export async function handleAccountAction(
       state.selectedAccountId = null;
       state.accountMenuOpen = false;
       state.convRenderLimit = 120;
+      resetInvalidFolderForCurrentView();
       scheduleRender({ header: true, convHeader: true, convList: true });
       return true;
     case "set-rail-view":
@@ -228,6 +285,11 @@ export async function handleAccountAction(
       state.accountMenuOpen = false;
       state.convRenderLimit = 120;
       state.railView = (target.dataset.view as RailView) || "all";
+      if (state.railView === "zalo") {
+        state.remoteSearchResults = [];
+        state.remoteSearchLoading = false;
+      }
+      resetInvalidFolderForCurrentView();
       scheduleRender({ header: true, convHeader: true, convList: true });
       return true;
     case "select-account": {
@@ -235,6 +297,7 @@ export async function handleAccountAction(
       state.selectedAccountId = state.selectedAccountId === id ? null : id;
       state.accountMenuOpen = false;
       state.convRenderLimit = 120;
+      resetInvalidFolderForCurrentView();
       scheduleRender({ header: true, convHeader: true, convList: true });
       return true;
     }
@@ -242,12 +305,17 @@ export async function handleAccountAction(
       ev.stopPropagation();
       const accountId = target.dataset.accountId;
       if (!accountId) return true;
+      const opKey = `sync:${accountId}`;
+      if (busyAccountActions.has(opKey)) return true;
       const acc = accountById(accountId);
       if (acc?.mode === "webview") {
+        busyAccountActions.add(opKey);
+        window.setTimeout(() => busyAccountActions.delete(opKey), 2500);
         telegramApi.syncAccount(accountId).catch(() => {});
         showToast(`Đang đồng bộ hội thoại ${acc.label}...`);
         return true;
       }
+      busyAccountActions.add(opKey);
       try {
         if (acc?.status === "online") {
           showToast(`Đang đồng bộ ${acc.label}...`);
@@ -258,7 +326,11 @@ export async function handleAccountAction(
           await bridgeCall("account_reconnect", { accountId });
         }
       } catch (err) {
-        showToast(`Thất bại: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Thất bại: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        busyAccountActions.delete(opKey);
       }
       return true;
     }
@@ -266,11 +338,18 @@ export async function handleAccountAction(
       ev.stopPropagation();
       const accountId = target.dataset.accountId;
       if (!accountId) return true;
+      const opKey = `remove:${accountId}`;
+      if (busyAccountActions.has(opKey)) return true;
+      busyAccountActions.add(opKey);
       try {
         await bridgeCall("account_remove", { accountId });
         showToast("Đã gỡ tài khoản.");
       } catch (err) {
-        showToast(`Không thể gỡ tài khoản: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Không thể gỡ tài khoản: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        busyAccountActions.delete(opKey);
       }
       return true;
     }

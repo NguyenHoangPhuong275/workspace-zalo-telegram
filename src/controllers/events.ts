@@ -2,14 +2,22 @@ import { telegramApi } from "../api";
 import { syncComposerControls } from "../render/chat";
 import { soundEngine } from "../sound";
 import { activeConversation, scheduleRender, state } from "../state";
-import { closeAddModal, handleAccountAction, setSidebarCollapsed } from "./account-flows";
 import {
+  closeAddModal,
+  handleAccountAction,
+  setSidebarCollapsed,
+  submitZaloCredentials,
+} from "./account-flows";
+import {
+  cancelInChatSearchTimer,
+  clearGlobalSearch,
   handleConvAction,
   handleGlobalSearchInput,
   handleSubmitNewChat,
+  saveActiveTags,
   scheduleInChatSearch,
 } from "./conv-actions";
-import { jumpToMessage } from "./dom-helpers";
+import { focusElementNoScroll, jumpToMessage } from "./dom-helpers";
 import {
   bindLightboxInteractions,
   closeLightbox,
@@ -19,13 +27,26 @@ import {
   resetLightboxView,
   zoomLightbox,
 } from "./lightbox";
-import { handleMediaAction, scheduleGifSearch, scheduleZaloStickerSearch } from "./media";
+import {
+  cancelMediaSearchTimers,
+  handleMediaAction,
+  scheduleGifSearch,
+  scheduleZaloStickerSearch,
+} from "./media";
 import {
   handleMessageAction,
   notifyComposerTyping,
   sendCurrentMessage,
   stageFileForActiveConv,
 } from "./message-actions";
+
+const lastOnlinePingByAccount = new Map<string, number>();
+
+function hasBlockingModalOpen(): boolean {
+  return Boolean(
+    state.botAlert || state.forwardModal.open || state.newChatModal.open || state.modal.open
+  );
+}
 
 function dismissPopoversOnOutsideClick(rawTarget: HTMLElement | null) {
   if (
@@ -77,6 +98,7 @@ function dismissPopoversOnOutsideClick(rawTarget: HTMLElement | null) {
     !rawTarget?.closest('[data-action="open-drawer"]')
   ) {
     state.mediaDrawerOpen = false;
+    cancelMediaSearchTimers();
     scheduleRender({ mediaDrawer: true, composer: true });
   }
 
@@ -152,6 +174,10 @@ async function handleEscapeKey(): Promise<boolean> {
     scheduleRender({ modal: true });
     return true;
   }
+  if (state.modal.open) {
+    await closeAddModal();
+    return true;
+  }
   if (state.quickReplyOpen) {
     state.quickReplyOpen = false;
     state.quickReplyAdding = false;
@@ -163,26 +189,50 @@ async function handleEscapeKey(): Promise<boolean> {
     scheduleRender({ composer: true });
     return true;
   }
+  if (state.mediaDrawerOpen) {
+    state.mediaDrawerOpen = false;
+    cancelMediaSearchTimers();
+    scheduleRender({ mediaDrawer: true, composer: true });
+    return true;
+  }
+  if (state.editingTags) {
+    state.editingTags = false;
+    scheduleRender({ chatHeader: true });
+    return true;
+  }
   if (state.inChatSearchOpen) {
+    cancelInChatSearchTimer();
     state.inChatSearchOpen = false;
     state.inChatSearchQuery = "";
     state.inChatSearchResults = [];
+    state.inChatSearchIndex = 0;
+    state.inChatSearchLoading = false;
     scheduleRender({ chatHeader: true });
     return true;
   }
   if (state.selectedConvId && state.editingMsgByConv[state.selectedConvId]) {
     state.editingMsgByConv[state.selectedConvId] = null;
     state.draftByConv[state.selectedConvId] = "";
+    const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.value = "";
+      syncComposerControls(ta);
+    }
     scheduleRender({ composer: true });
     return true;
   }
-  if (state.mediaDrawerOpen) {
-    state.mediaDrawerOpen = false;
-    scheduleRender({ mediaDrawer: true, composer: true });
+  if (state.selectedConvId && state.replyByConv[state.selectedConvId]) {
+    state.replyByConv[state.selectedConvId] = null;
+    scheduleRender({ composer: true });
     return true;
   }
-  if (state.modal.open) {
-    await closeAddModal();
+  const activeEl = document.activeElement as HTMLElement | null;
+  if (activeEl?.id === "search-input") {
+    if (state.searchQuery) {
+      clearGlobalSearch(false);
+    } else {
+      activeEl.blur();
+    }
     return true;
   }
   return false;
@@ -242,14 +292,43 @@ function handleInputEvent(el: HTMLInputElement | HTMLTextAreaElement) {
   }
 }
 
+function blurPointerClickedControl(target: HTMLElement, ev: MouseEvent) {
+  // Only blur after real pointer clicks (ev.detail > 0), preserving keyboard Tab/Enter focus navigation
+  if (ev.detail === 0) return;
+  const active = document.activeElement as HTMLElement | null;
+  if (!active || active === document.body) return;
+  const tag = active.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if (active === target || target.contains(active)) {
+    active.blur();
+  }
+}
+
 export function bindEvents() {
   bindLightboxInteractions();
+
+  const unlockAudio = () => soundEngine.unlock();
+  document.addEventListener("pointerdown", unlockAudio, { once: true, passive: true });
+  document.addEventListener("keydown", unlockAudio, { once: true, passive: true });
+
+  window.addEventListener("resize", () => {
+    if (state.contextMenu) {
+      state.contextMenu = null;
+      scheduleRender({ contextMenu: true });
+    }
+  });
 
   document.addEventListener("contextmenu", (ev) => {
     const rawTarget = ev.target as HTMLElement | null;
     const msgEl = rawTarget?.closest<HTMLElement>("[data-ctx-msg-id]");
     if (msgEl && msgEl.dataset.ctxConvId && msgEl.dataset.ctxMsgId) {
       ev.preventDefault();
+      const hadHeaderMenus = state.accountMenuOpen || state.soundMenuOpen || state.themeMenuOpen;
+      const hadReactPop = Boolean(state.expandedReactionMsgId);
+      state.accountMenuOpen = false;
+      state.soundMenuOpen = false;
+      state.themeMenuOpen = false;
+      state.expandedReactionMsgId = null;
       state.contextMenu = {
         kind: "message",
         x: ev.clientX,
@@ -257,26 +336,35 @@ export function bindEvents() {
         convId: msgEl.dataset.ctxConvId,
         msgId: msgEl.dataset.ctxMsgId,
       };
-      scheduleRender({ contextMenu: true });
+      scheduleRender({ contextMenu: true, header: hadHeaderMenus, chatMessages: hadReactPop });
       return;
     }
     const convEl = rawTarget?.closest<HTMLElement>(".conv-item[data-conv-id]");
     if (convEl && convEl.dataset.convId) {
       ev.preventDefault();
+      const hadHeaderMenus = state.accountMenuOpen || state.soundMenuOpen || state.themeMenuOpen;
+      state.accountMenuOpen = false;
+      state.soundMenuOpen = false;
+      state.themeMenuOpen = false;
       state.contextMenu = {
         kind: "conversation",
         x: ev.clientX,
         y: ev.clientY,
         convId: convEl.dataset.convId,
       };
-      scheduleRender({ contextMenu: true });
+      scheduleRender({ contextMenu: true, header: hadHeaderMenus });
     }
   });
 
   window.addEventListener("focus", () => {
+    if (document.visibilityState !== "visible") return;
+    const now = Date.now();
     for (let i = 0; i < state.accounts.length; i++) {
       const acc = state.accounts[i];
       if (acc.platform === "telegram" && acc.status === "online") {
+        const lastPing = lastOnlinePingByAccount.get(acc.id) || 0;
+        if (now - lastPing < 30_000) continue;
+        lastOnlinePingByAccount.set(acc.id, now);
         telegramApi.setOnline(acc.id, true).catch(() => {});
       }
     }
@@ -296,17 +384,23 @@ export function bindEvents() {
     const action = target.dataset.action || "";
     if (!action) return;
 
-    if (await handleAccountAction(action, target, ev)) return;
-    if (await handleConvAction(action, target)) return;
-    if (await handleMessageAction(action, target, ev)) return;
-    if (await handleMediaAction(action, target)) return;
-    await handleLightboxAction(action, target);
+    try {
+      if (await handleAccountAction(action, target, ev)) return;
+      if (await handleConvAction(action, target)) return;
+      if (await handleMessageAction(action, target, ev)) return;
+      if (await handleMediaAction(action, target)) return;
+      await handleLightboxAction(action, target);
+    } finally {
+      blurPointerClickedControl(target, ev);
+    }
   });
 
   document.addEventListener("change", async (ev) => {
     const input = ev.target as HTMLInputElement | null;
     if (input?.id === "composer-file-input" && input.files?.[0]) {
       await stageFileForActiveConv(input.files[0]);
+    } else if (input?.id === "sound-volume-slider") {
+      scheduleRender({ header: true });
     }
   });
 
@@ -333,25 +427,12 @@ export function bindEvents() {
   });
 
   document.addEventListener("keydown", async (ev) => {
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
-      ev.preventDefault();
-      if (state.sidebarCollapsed) setSidebarCollapsed(false);
-      document.getElementById("search-input")?.focus();
-      return;
-    }
-    if ((ev.ctrlKey || ev.metaKey) && ev.key === "\\") {
-      ev.preventDefault();
-      setSidebarCollapsed(!state.sidebarCollapsed);
-      return;
-    }
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f" && activeConversation()) {
-      ev.preventDefault();
-      state.inChatSearchOpen = true;
-      scheduleRender({ chatHeader: true });
-      requestAnimationFrame(() => document.getElementById("inchat-search-input")?.focus());
-      return;
-    }
     if (state.lightbox.open) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeLightbox();
+        return;
+      }
       if (ev.key === "ArrowLeft") {
         ev.preventDefault();
         navigateLightbox(-1);
@@ -377,13 +458,52 @@ export function bindEvents() {
         resetLightboxView();
         return;
       }
+      return;
     }
+
     if (ev.key === "Escape") {
       if (await handleEscapeKey()) {
         ev.preventDefault();
         return;
       }
     }
+
+    if (state.botAlert && ev.key === "Enter") {
+      ev.preventDefault();
+      state.botAlert = null;
+      scheduleRender({ modal: true });
+      return;
+    }
+
+    if (!hasBlockingModalOpen()) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+        ev.preventDefault();
+        if (state.sidebarCollapsed) {
+          setSidebarCollapsed(false);
+          requestAnimationFrame(() => focusElementNoScroll("search-input", true));
+        } else {
+          focusElementNoScroll("search-input", true);
+        }
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "\\") {
+        ev.preventDefault();
+        setSidebarCollapsed(!state.sidebarCollapsed);
+        return;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f" && activeConversation()) {
+        ev.preventDefault();
+        state.inChatSearchOpen = true;
+        scheduleRender({ chatHeader: true });
+        requestAnimationFrame(() => {
+          if (state.inChatSearchOpen) focusElementNoScroll("inchat-search-input", true);
+        });
+        return;
+      }
+    }
+
+    if (ev.isComposing || ev.keyCode === 229) return;
+
     const el = ev.target as HTMLElement | null;
     if (el?.id === "composer-input" && ev.key === "Enter" && !ev.shiftKey) {
       ev.preventDefault();
@@ -391,6 +511,15 @@ export function bindEvents() {
     } else if (el?.id === "new-chat-query-input" && ev.key === "Enter") {
       ev.preventDefault();
       await handleSubmitNewChat();
+    } else if (el?.id === "tag-input" && ev.key === "Enter") {
+      ev.preventDefault();
+      await saveActiveTags();
+    } else if (el?.id === "input-zalo-imei" && ev.key === "Enter") {
+      ev.preventDefault();
+      await submitZaloCredentials();
+    } else if (el?.id === "qr-shortcut-input" && ev.key === "Enter") {
+      ev.preventDefault();
+      focusElementNoScroll("qr-text-input");
     } else if (el?.id === "inchat-search-input" && ev.key === "Enter") {
       ev.preventDefault();
       if (state.inChatSearchResults.length > 0) {

@@ -88,10 +88,11 @@ pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), St
     .profile_identifier(SHELL_PROFILE_ID)
     .on_page_load(move |_wv, payload| {
         if let PageLoadEvent::Finished = payload.event() {
-            shown_on_load.store(true, Ordering::Release);
-            if let Some(win) = app_for_shell_load.get_window(MAIN_WINDOW_LABEL) {
-                let _ = win.show();
-                let _ = win.set_focus();
+            if !shown_on_load.swap(true, Ordering::AcqRel) {
+                if let Some(win) = app_for_shell_load.get_window(MAIN_WINDOW_LABEL) {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
             }
         }
     });
@@ -187,7 +188,7 @@ pub fn ensure_telegram_webview(
             } else {
                 if matches!(url.scheme(), "http" | "https") {
                     open_http_external(url);
-                } else {
+                } else if is_debug_enabled() {
                     eprintln!("[tg-wv:{acc_for_nav}] blocked scheme {}", url.scheme());
                 }
                 false

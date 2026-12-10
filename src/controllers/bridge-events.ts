@@ -28,17 +28,21 @@ import type {
   TelegramSearchResult,
   TypingEventPayload,
 } from "../types";
-import { isTempLocalId } from "../utils";
-import { selectConversation } from "./conv-actions";
+import { cleanErrorMessage, isBenignError, isTempLocalId } from "../utils";
+import { clearRemoteSearchGuard, selectConversation } from "./conv-actions";
 import {
   applyTypingEvent,
   clearTypingForConv,
   clearTypingForMissingConvs,
   jumpToMessage,
 } from "./dom-helpers";
-import { handleLightboxFullMediaReady } from "./lightbox";
-import { clearAccountMediaTracking } from "./media";
-import { handleTelegramLinkOrUrl } from "./message-actions";
+import { closeLightbox, handleLightboxFullMediaReady } from "./lightbox";
+import {
+  clearAccountMediaTracking,
+  clearGifSearchGuard,
+  getLastRequestedGifQuery,
+} from "./media";
+import { clearPendingInlineButton, handleTelegramLinkOrUrl } from "./message-actions";
 import { markMessageEnter } from "./motion";
 
 let convListThrottleTimer: number | null = null;
@@ -78,17 +82,24 @@ function scheduleThrottledConvListRender() {
 
 function pruneOrphanedConvCaches(validConvIds: Set<string>) {
   clearTypingForMissingConvs(validConvIds);
-  for (const cid of Object.keys(state.messagesByConv)) {
-    if (!validConvIds.has(cid)) delete state.messagesByConv[cid];
-  }
-  for (const cid of Object.keys(state.chatInfoByConv)) {
-    if (!validConvIds.has(cid)) delete state.chatInfoByConv[cid];
-  }
-  for (const cid of Object.keys(state.pinnedByConv)) {
-    if (!validConvIds.has(cid)) delete state.pinnedByConv[cid];
-  }
-  for (const cid of Object.keys(state.pinnedIndexByConv)) {
-    if (!validConvIds.has(cid)) delete state.pinnedIndexByConv[cid];
+  const maps: Record<string, unknown>[] = [
+    state.messagesByConv,
+    state.chatInfoByConv,
+    state.pinnedByConv,
+    state.pinnedIndexByConv,
+    state.draftByConv,
+    state.replyByConv,
+    state.attachmentByConv,
+    state.editingMsgByConv,
+    state.loadingOlderByConv,
+    state.hasMoreOlderByConv,
+    state.replyKeyboardCollapsedByConv,
+  ];
+  for (let i = 0; i < maps.length; i++) {
+    const rec = maps[i];
+    for (const cid of Object.keys(rec)) {
+      if (!validConvIds.has(cid)) delete rec[cid];
+    }
   }
 }
 
@@ -100,7 +111,10 @@ export function handleBridgePush(push: BridgePushEvent) {
       if (!state.modal.flow?.flowId || state.modal.flow.flowId === payload.flowId) {
         state.modal.flow = payload;
         if (payload.state === "error") {
-          state.modal.error = payload.error || payload.message || "Lỗi xác thực.";
+          state.modal.error = cleanErrorMessage(
+            payload.error || payload.message,
+            "Lỗi xác thực."
+          );
         }
         if (payload.state === "success" && payload.account) {
           upsertAccountLocal(payload.account);
@@ -143,9 +157,17 @@ export function handleBridgePush(push: BridgePushEvent) {
       refreshedOnSyncAccounts.delete(p.accountId);
       clearAccountMediaTracking(p.accountId);
       if (state.selectedAccountId === p.accountId) state.selectedAccountId = null;
+      if (state.selectedFolderKey.startsWith(`folder:${p.accountId}:`)) {
+        state.selectedFolderKey = "all";
+      }
 
       const validIds = new Set(state.conversations.map((c) => c.id));
       pruneOrphanedConvCaches(validIds);
+
+      if (state.lightbox.open) {
+        const cur = state.lightbox.items[state.lightbox.index];
+        if (cur?.accountId === p.accountId) closeLightbox();
+      }
 
       telegramApi.closeWebview(p.accountId).catch(() => {});
       let chatCleared = false;
@@ -201,11 +223,11 @@ export function handleBridgePush(push: BridgePushEvent) {
       }
       if (state.selectedConvId === p.convId) {
         state.loadingMessages = false;
-        state.pendingInlineBtnKey = null;
+        clearPendingInlineButton();
         scheduleRender({
           chatMessages: true,
           composer: true,
-          scrollToBottom: !p.olderLoaded && (hadNone || !state.showScrollFab),
+          scrollToBottom: !p.olderLoaded && hadNone,
         });
       }
       break;
@@ -249,7 +271,7 @@ export function handleBridgePush(push: BridgePushEvent) {
     }
     case "chat_search_messages_results": {
       const p = push.payload as { convId: string; query: string; messages: ChatMessage[] };
-      if (!p || p.convId !== state.selectedConvId) break;
+      if (!state.inChatSearchOpen || !p || p.convId !== state.selectedConvId) break;
       if (p.query.trim().toLowerCase() !== state.inChatSearchQuery.trim().toLowerCase()) break;
       state.inChatSearchLoading = false;
       const mergedMap = new Map<string, ChatMessage>();
@@ -258,8 +280,13 @@ export function handleBridgePush(push: BridgePushEvent) {
         if (!mergedMap.has(m.id)) mergedMap.set(m.id, m);
       }
       state.inChatSearchResults = Array.from(mergedMap.values()).sort((a, b) => b.timestamp - a.timestamp);
-      state.inChatSearchIndex = 0;
-      if (state.inChatSearchResults.length > 0) jumpToMessage(state.inChatSearchResults[0].id);
+      const firstVisibleIdx = state.inChatSearchResults.findIndex((m) =>
+        Boolean(document.getElementById(`msg-row-${m.id}`))
+      );
+      state.inChatSearchIndex = firstVisibleIdx >= 0 ? firstVisibleIdx : 0;
+      if (firstVisibleIdx >= 0) {
+        jumpToMessage(state.inChatSearchResults[firstVisibleIdx].id, true);
+      }
       scheduleRender({ chatHeader: true });
       break;
     }
@@ -276,8 +303,13 @@ export function handleBridgePush(push: BridgePushEvent) {
     }
     case "action_feedback": {
       const p = push.payload as { ok?: boolean; message?: string };
-      if (p?.ok === false) soundEngine.play("alert");
-      if (p?.message) showToast(p.message);
+      if (p?.ok === false) {
+        if (isBenignError(p.message)) break;
+        soundEngine.play("alert");
+        if (p.message) showToast(cleanErrorMessage(p.message));
+      } else if (p?.message) {
+        showToast(p.message);
+      }
       break;
     }
     case "callback_answer": {
@@ -288,11 +320,13 @@ export function handleBridgePush(push: BridgePushEvent) {
         url?: string;
         error?: string;
       };
-      state.pendingInlineBtnKey = null;
+      clearPendingInlineButton();
       scheduleRender({ chatMessages: true });
       if (p?.error) {
-        soundEngine.play("alert");
-        showToast(p.error);
+        if (!isBenignError(p.error)) {
+          soundEngine.play("alert");
+          showToast(cleanErrorMessage(p.error));
+        }
       } else if (p?.alert && p.message) {
         soundEngine.play("alert");
         const conv = activeConversation();
@@ -351,6 +385,9 @@ export function handleBridgePush(push: BridgePushEvent) {
     case "gif_search_results": {
       const p = push.payload as { accountId: string; query: string; gifs: TelegramGifItem[] };
       if (!p) break;
+      const expectedQ = getLastRequestedGifQuery();
+      if (expectedQ && (p.query || "").trim().toLowerCase() !== expectedQ.toLowerCase()) break;
+      clearGifSearchGuard();
       const cache = state.librariesByAccount[p.accountId]?.mediaUrlByKey || {};
       state.gifSearchResults = (p.gifs || []).map((g) => ({
         ...g,
@@ -369,7 +406,9 @@ export function handleBridgePush(push: BridgePushEvent) {
         results: Omit<TelegramSearchResult, "accountId">[];
       };
       if (!p) break;
-      if (p.query.trim().toLowerCase() !== state.searchQuery.trim().toLowerCase()) break;
+      const curQ = state.searchQuery.trim().toLowerCase();
+      if (curQ.length < 2 || state.railView === "zalo" || p.query.trim().toLowerCase() !== curQ) break;
+      clearRemoteSearchGuard();
       state.remoteSearchResults = (p.results || []).map((r) => ({
         ...r,
         accountId: p.accountId,
@@ -387,12 +426,14 @@ export function handleBridgePush(push: BridgePushEvent) {
       break;
     case "send_failed": {
       const p = push.payload as { error?: string };
-      showToast(`Không gửi được tin: ${p?.error || "Lỗi gửi tin Telegram"}`);
+      if (isBenignError(p?.error)) break;
+      showToast(`Không gửi được tin: ${cleanErrorMessage(p?.error, "Lỗi gửi tin Telegram")}`);
       break;
     }
     case "reaction_failed": {
       const p = push.payload as { error?: string };
-      showToast(`Không thả được cảm xúc: ${p?.error || "Cảm xúc không hợp lệ cho hội thoại này"}`);
+      if (isBenignError(p?.error)) break;
+      showToast(cleanErrorMessage(p?.error, "Cảm xúc không hợp lệ cho hội thoại này"));
       break;
     }
     case "message_new": {
@@ -412,11 +453,19 @@ export function handleBridgePush(push: BridgePushEvent) {
       }
       if (p.conversation) {
         if (state.selectedConvId === p.conversation.id && p.conversation.unreadCount > 0) {
+          const clearedUnread = p.conversation.unreadCount;
           bridgeCall("mark_read", { convId: p.conversation.id }).catch(() => {});
           if (p.conversation.platform === "telegram") {
             telegramApi.markRead(p.conversation.accountId, p.conversation.peerId).catch(() => {});
           }
           p.conversation.unreadCount = 0;
+          const acc = accountById(p.conversation.accountId);
+          if (acc && acc.unreadTotal > 0) {
+            upsertAccountLocal({
+              ...acc,
+              unreadTotal: Math.max(0, acc.unreadTotal - clearedUnread),
+            });
+          }
         }
         upsertConversationLocal(p.conversation);
       }

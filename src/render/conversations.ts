@@ -4,15 +4,6 @@ import type { Conversation, TelegramSearchResult } from "../types";
 import { escapeHtml, formatBadge, formatShortTime } from "../utils";
 import { renderAvatar } from "./avatar";
 
-export function getConversationHeading(): string {
-  const activeAcc = state.selectedAccountId ? accountById(state.selectedAccountId) : null;
-  if (activeAcc) return activeAcc.label;
-  if (state.railView === "zalo") return "Hội thoại Zalo";
-  if (state.railView === "telegram") return "Hội thoại Telegram";
-  if (state.railView === "unread") return "Tin chưa đọc";
-  return "Tất cả hội thoại";
-}
-
 export function renderFilterPillsHtml(): string {
   const folderEntries: { key: string; label: string }[] = [];
   if (state.railView !== "zalo") {
@@ -70,7 +61,7 @@ export function renderFilterPillsHtml(): string {
   `;
 }
 
-function renderConversationItem(c: Conversation, hasMultipleAccounts: boolean, hasQuery: boolean): string {
+function renderConversationItem(c: Conversation, showAccountTag: boolean, hasQuery: boolean): string {
   const acc = accountById(c.accountId);
   const isActive = state.selectedConvId === c.id;
   const typingText = formatTypingText(state.typingByConv[c.id], c.threadType !== "user");
@@ -92,7 +83,7 @@ function renderConversationItem(c: Conversation, hasMultipleAccounts: boolean, h
         : "";
 
   const metaBadges = [
-    hasMultipleAccounts ? `<span class="account-tag">${escapeHtml(acc?.label || c.platform)}</span>` : "",
+    showAccountTag ? `<span class="account-tag">${escapeHtml(acc?.label || c.platform)}</span>` : "",
     c.isBot ? `<span class="bot-tag">BOT</span>` : "",
     c.isArchived ? `<span class="archive-tag">Lưu trữ</span>` : "",
     hasQuery && c.username ? `<span class="handle-tag">@${escapeHtml(c.username)}</span>` : "",
@@ -157,7 +148,12 @@ export function renderConversationListHtml(list: Conversation[]): string {
   const query = state.searchQuery.trim();
   const hasQuery = Boolean(query);
   const visibleList = hasQuery ? list.slice(0, 200) : list.slice(0, state.convRenderLimit);
-  const hasMultipleAccounts = state.accounts.length > 1;
+  let zaloAccountCount = 0;
+  let tgAccountCount = 0;
+  for (let i = 0; i < state.accounts.length; i++) {
+    if (state.accounts[i].platform === "zalo") zaloAccountCount++;
+    else tgAccountCount++;
+  }
   const localIds = new Set(visibleList.map((c) => c.id));
   const remoteMatches =
     query.length >= 2 && state.railView !== "zalo"
@@ -165,7 +161,10 @@ export function renderConversationListHtml(list: Conversation[]): string {
       : [];
 
   const localHtml = visibleList
-    .map((c) => renderConversationItem(c, hasMultipleAccounts, hasQuery))
+    .map((c) => {
+      const showAccountTag = c.platform === "zalo" ? zaloAccountCount > 1 : tgAccountCount > 1;
+      return renderConversationItem(c, showAccountTag, hasQuery);
+    })
     .join("");
 
   let remoteHtml = "";

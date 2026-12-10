@@ -35,23 +35,69 @@ export function scrollMessagesToBottom(smooth = false) {
   });
 }
 
-export function jumpToMessage(msgId: string) {
-  if (!msgId) return;
+export function jumpToMessage(msgId: string, silent = false): boolean {
+  if (!msgId) return false;
   const row = document.getElementById(`msg-row-${msgId}`);
   if (!row) {
-    showToast("Tin nhắn nằm ngoài khung hiện tại — bấm Tải thêm tin nhắn cũ hơn.");
-    return;
+    if (!silent) {
+      showToast("Tin nhắn nằm ngoài khung hiện tại — bấm Tải thêm tin nhắn cũ hơn.");
+    }
+    return false;
   }
   row.scrollIntoView({ behavior: "smooth", block: "center" });
   triggerTransientClass(row, "msg-highlight", 1250);
+  return true;
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+function isTextEditableElement(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement {
+  if (!el) return false;
+  if (el.tagName === "TEXTAREA") return true;
+  if (el.tagName === "INPUT") {
+    const type = ((el as HTMLInputElement).type || "text").toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+  return false;
+}
+
+export function focusElementNoScroll(id: string, selectAll = false) {
+  const el = document.getElementById(id);
+  if (!isTextEditableElement(el) || el.disabled) return;
+  el.focus({ preventScroll: true });
+  if (selectAll && typeof el.select === "function") {
+    try {
+      el.select();
+    } catch {}
+  } else if (typeof el.setSelectionRange === "function") {
+    const end = el.value.length;
+    try {
+      el.setSelectionRange(end, end);
+    } catch {}
+  }
 }
 
 export function focusComposerWithValue(value: string) {
   requestAnimationFrame(() => {
     const ta = document.getElementById("composer-input") as HTMLTextAreaElement | null;
-    if (!ta) return;
+    if (!ta || ta.disabled) return;
     ta.value = value;
-    ta.focus();
+    ta.focus({ preventScroll: true });
+    const end = value.length;
+    try {
+      ta.setSelectionRange(end, end);
+    } catch {}
     syncComposerControls(ta);
   });
 }
@@ -59,13 +105,11 @@ export function focusComposerWithValue(value: string) {
 export function syncSearchBarChrome(hasValue: boolean) {
   const clearBtn = document.getElementById("btn-clear-search");
   if (clearBtn) clearBtn.style.display = hasValue ? "inline-flex" : "none";
-  const kbdHint = document.getElementById("search-kbd-hint");
-  if (kbdHint) kbdHint.style.display = hasValue ? "none" : "";
 }
 
 /**
- * Updates a DOM region via setRegionHtml while preserving focus and caret position
- * for active text inputs inside that region.
+ * Updates a DOM region via setRegionHtml while preserving focus and selection
+ * ONLY for active text-editable inputs that already held focus inside that region.
  */
 export function renderRegionPreservingFocus(
   key: string,
@@ -75,16 +119,17 @@ export function renderRegionPreservingFocus(
   onChanged?: () => void
 ): boolean {
   if (!el) return false;
-  const activeEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+  const activeEl = document.activeElement;
   const activeId = activeEl?.id || "";
   const shouldRestore = Boolean(
     activeId &&
-      activeEl &&
+      isTextEditableElement(activeEl) &&
       el.contains(activeEl) &&
       (!allowedInputIds || allowedInputIds.includes(activeId))
   );
-  const selStart =
-    shouldRestore && activeEl && "selectionStart" in activeEl ? activeEl.selectionStart : null;
+  const selStart = shouldRestore ? (activeEl as HTMLInputElement | HTMLTextAreaElement).selectionStart : null;
+  const selEnd = shouldRestore ? (activeEl as HTMLInputElement | HTMLTextAreaElement).selectionEnd : null;
+  const selDir = shouldRestore ? (activeEl as HTMLInputElement | HTMLTextAreaElement).selectionDirection : null;
 
   const changed = setRegionHtml(key, el, html);
   if (!changed) return false;
@@ -92,12 +137,12 @@ export function renderRegionPreservingFocus(
   onChanged?.();
 
   if (shouldRestore) {
-    const restored = document.getElementById(activeId) as HTMLInputElement | HTMLTextAreaElement | null;
-    if (restored) {
-      restored.focus();
+    const restored = document.getElementById(activeId);
+    if (isTextEditableElement(restored) && !restored.disabled) {
+      restored.focus({ preventScroll: true });
       if (selStart !== null && typeof restored.setSelectionRange === "function") {
         try {
-          restored.setSelectionRange(selStart, selStart);
+          restored.setSelectionRange(selStart, selEnd ?? selStart, selDir || "none");
         } catch {}
       }
     }
@@ -202,6 +247,27 @@ export function clearTypingForConv(convId: string) {
     delete state.typingByConv[convId];
     patchTypingInPlace(convId);
   }
+}
+
+export function pruneExpiredTypingForConv(convId: string) {
+  const list = state.typingByConv[convId];
+  if (!list || list.length === 0) return;
+  const now = Date.now();
+  const next = list.filter((e) => e.expiresAt > now);
+  if (next.length === list.length) return;
+  if (next.length > 0) {
+    state.typingByConv[convId] = next;
+  } else {
+    delete state.typingByConv[convId];
+    const prefix = `${convId}::`;
+    for (const [key, timerId] of typingTimers) {
+      if (key.startsWith(prefix)) {
+        window.clearTimeout(timerId);
+        typingTimers.delete(key);
+      }
+    }
+  }
+  patchTypingInPlace(convId);
 }
 
 export function clearTypingForMissingConvs(validConvIds: Set<string>) {

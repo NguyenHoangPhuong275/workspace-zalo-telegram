@@ -9,6 +9,7 @@ import {
   setConversationsLocal,
   showToast,
   state,
+  upsertAccountLocal,
   upsertConversationLocal,
 } from "../state";
 import type {
@@ -20,18 +21,38 @@ import type {
   InfoDrawerTab,
   Platform,
 } from "../types";
-import { parseTelegramDeepLink } from "../utils";
+import { cleanErrorMessage, isBenignError, parseTelegramDeepLink } from "../utils";
 import {
+  focusElementNoScroll,
   jumpToMessage,
+  pruneExpiredTypingForConv,
   scrollMessagesToBottom,
   setPendingPrependAnchorHeight,
   syncSearchBarChrome,
 } from "./dom-helpers";
+import { cancelMediaSearchTimers } from "./media";
+import { clearPendingInlineButton, resetTypingThrottle } from "./message-actions";
 import { markConvColumnEnter, markInfoDrawerEnter, markStageSwitch } from "./motion";
 
 let selectConvSeq = 0;
 let chatSearchTimer: number | null = null;
+let remoteSearchGuardTimer: number | null = null;
 let inChatSearchTimer: number | null = null;
+const pendingConvOps = new Set<string>();
+
+export function clearRemoteSearchGuard() {
+  if (remoteSearchGuardTimer !== null) {
+    window.clearTimeout(remoteSearchGuardTimer);
+    remoteSearchGuardTimer = null;
+  }
+}
+
+export function cancelInChatSearchTimer() {
+  if (inChatSearchTimer !== null) {
+    window.clearTimeout(inChatSearchTimer);
+    inChatSearchTimer = null;
+  }
+}
 
 export async function loadInitialState() {
   try {
@@ -63,48 +84,74 @@ export async function loadInitialState() {
       });
     }
   } catch (err) {
-    showToast(`Lỗi tải dữ liệu bridge: ${String(err)}`);
+    if (!isBenignError(err)) {
+      showToast(`Lỗi tải dữ liệu: ${cleanErrorMessage(err)}`);
+    }
   }
 }
 
 export function fetchChatInfoForConv(conv: Conversation) {
+  const targetConvId = conv.id;
   state.loadingChatInfo = true;
   scheduleRender({ infoDrawer: true });
+  const clearLoading = () => {
+    if (state.selectedConvId === targetConvId) {
+      state.loadingChatInfo = false;
+      scheduleRender({ infoDrawer: true });
+    }
+  };
   if (conv.platform === "telegram") {
-    telegramApi.fetchChatInfo(conv.accountId, conv.peerId).catch(() => {
-      state.loadingChatInfo = false;
-      scheduleRender({ infoDrawer: true });
-    });
+    telegramApi.fetchChatInfo(conv.accountId, conv.peerId).catch(clearLoading);
   } else {
-    bridgeCall<ChatInfoData>("zalo_fetch_chat_info", { convId: conv.id }).catch(() => {
-      state.loadingChatInfo = false;
-      scheduleRender({ infoDrawer: true });
-    });
+    bridgeCall<ChatInfoData>("zalo_fetch_chat_info", { convId: conv.id }).catch(clearLoading);
   }
 }
 
 export async function selectConversation(convId: string) {
   const prevConvId = state.selectedConvId;
+  const isSwitch = prevConvId !== convId;
   const reqSeq = ++selectConvSeq;
-  if (prevConvId !== convId) {
+  if (isSwitch) {
     markStageSwitch();
+    setPendingPrependAnchorHeight(null);
+    resetTypingThrottle();
   }
 
+  cancelInChatSearchTimer();
+  clearPendingInlineButton();
+  if (state.mediaDrawerOpen) cancelMediaSearchTimers();
+  pruneExpiredTypingForConv(convId);
+
+  const hadNone = !(state.messagesByConv[convId]?.length);
   state.selectedConvId = convId;
   state.editingTags = false;
   state.mediaDrawerOpen = false;
   state.botMenuOpen = false;
   state.quickReplyOpen = false;
+  state.quickReplyAdding = false;
   state.contextMenu = null;
   state.inChatSearchOpen = false;
   state.inChatSearchQuery = "";
   state.inChatSearchResults = [];
   state.inChatSearchIndex = 0;
+  state.inChatSearchLoading = false;
   state.expandedReactionMsgId = null;
-  state.pendingInlineBtnKey = null;
   state.showScrollFab = false;
   state.loadingMessages = true;
+
+  // Optimistically clear unread badge immediately on click for crisp feedback
+  const initialConv = conversationById(convId);
+  const initialUnread = initialConv?.unreadCount || 0;
+  if (initialConv && initialUnread > 0) {
+    upsertConversationLocal({ ...initialConv, unreadCount: 0 });
+    const acc = accountById(initialConv.accountId);
+    if (acc && acc.unreadTotal > 0) {
+      upsertAccountLocal({ ...acc, unreadTotal: Math.max(0, acc.unreadTotal - initialUnread) });
+    }
+  }
+
   scheduleRender({
+    header: initialUnread > 0,
     convList: true,
     chatHeader: true,
     chatMessages: true,
@@ -112,7 +159,7 @@ export async function selectConversation(convId: string) {
     mediaDrawer: true,
     infoDrawer: true,
     contextMenu: true,
-    scrollToBottom: true,
+    scrollToBottom: isSwitch || hadNone,
   });
 
   try {
@@ -121,7 +168,10 @@ export async function selectConversation(convId: string) {
       refresh: true,
       limit: 50,
     });
-    state.messagesByConv[convId] = res.messages || [];
+    const incoming = res.messages || [];
+    if (incoming.length > 0 || !(state.messagesByConv[convId]?.length)) {
+      state.messagesByConv[convId] = incoming;
+    }
     if (reqSeq !== selectConvSeq || state.selectedConvId !== convId) return;
 
     const conv = conversationById(convId);
@@ -134,22 +184,31 @@ export async function selectConversation(convId: string) {
     if (conv && state.infoDrawerOpen) {
       fetchChatInfoForConv(conv);
     }
-    if (conv && conv.unreadCount > 0) {
-      const readRes = await bridgeCall<{ conversation: Conversation | null }>("mark_read", { convId });
-      if (readRes.conversation) upsertConversationLocal(readRes.conversation);
+    if (conv && (initialUnread > 0 || conv.unreadCount > 0)) {
+      bridgeCall<{ conversation: Conversation | null }>("mark_read", { convId })
+        .then((readRes) => {
+          if (readRes?.conversation) {
+            upsertConversationLocal(readRes.conversation);
+            scheduleRender({ header: true, convList: true });
+          }
+        })
+        .catch(() => {});
       if (conv.platform === "telegram") {
         telegramApi.markRead(conv.accountId, conv.peerId).catch(() => {});
       }
-      scheduleRender({ header: true, convList: true });
     }
   } catch (err) {
-    if (reqSeq === selectConvSeq) {
-      showToast(`Không tải được lịch sử tin nhắn: ${String(err)}`);
+    if (reqSeq === selectConvSeq && !isBenignError(err)) {
+      showToast(`Không tải được lịch sử tin nhắn: ${cleanErrorMessage(err)}`);
     }
   } finally {
     if (reqSeq === selectConvSeq && state.selectedConvId === convId) {
       state.loadingMessages = false;
-      scheduleRender({ chatMessages: true, composer: true, scrollToBottom: true });
+      scheduleRender({
+        chatMessages: true,
+        composer: true,
+        scrollToBottom: isSwitch || hadNone,
+      });
     }
   }
 }
@@ -157,8 +216,9 @@ export async function selectConversation(convId: string) {
 export function loadOlderHistoryForActiveConv() {
   const conv = activeConversation();
   if (!conv || conv.platform !== "telegram") return;
-  if (state.loadingOlderByConv[conv.id] || state.hasMoreOlderByConv[conv.id] === false) return;
-  const msgs = state.messagesByConv[conv.id] || [];
+  const targetConvId = conv.id;
+  if (state.loadingOlderByConv[targetConvId] || state.hasMoreOlderByConv[targetConvId] === false) return;
+  const msgs = state.messagesByConv[targetConvId] || [];
   let oldestNum = Infinity;
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
@@ -168,18 +228,20 @@ export function loadOlderHistoryForActiveConv() {
   if (!Number.isFinite(oldestNum)) return;
   const scroller = document.getElementById("messages-scroll");
   setPendingPrependAnchorHeight(scroller ? scroller.scrollHeight : null);
-  state.loadingOlderByConv[conv.id] = true;
+  state.loadingOlderByConv[targetConvId] = true;
   scheduleRender({ chatMessages: true });
   telegramApi.fetchOlderHistory(conv.accountId, conv.peerId, String(oldestNum), 40).catch(() => {
-    state.loadingOlderByConv[conv.id] = false;
-    setPendingPrependAnchorHeight(null);
-    scheduleRender({ chatMessages: true });
+    state.loadingOlderByConv[targetConvId] = false;
+    if (state.selectedConvId === targetConvId) {
+      setPendingPrependAnchorHeight(null);
+      scheduleRender({ chatMessages: true });
+    }
   });
 }
 
 export function runInChatSearch(query: string) {
   const conv = activeConversation();
-  if (!conv) return;
+  if (!conv || !state.inChatSearchOpen) return;
   const q = query.trim();
   if (!q) {
     state.inChatSearchResults = [];
@@ -194,7 +256,7 @@ export function runInChatSearch(query: string) {
     .reverse();
   state.inChatSearchResults = localHits;
   state.inChatSearchIndex = 0;
-  if (localHits.length > 0) jumpToMessage(localHits[0].id);
+  if (localHits.length > 0) jumpToMessage(localHits[0].id, true);
 
   if (conv.platform === "telegram" && q.length >= 2) {
     state.inChatSearchLoading = true;
@@ -211,10 +273,12 @@ export function runInChatSearch(query: string) {
 
 export function scheduleInChatSearch(query: string) {
   state.inChatSearchQuery = query;
-  if (inChatSearchTimer !== null) window.clearTimeout(inChatSearchTimer);
+  cancelInChatSearchTimer();
   inChatSearchTimer = window.setTimeout(() => {
     inChatSearchTimer = null;
-    runInChatSearch(state.inChatSearchQuery);
+    if (state.inChatSearchOpen) {
+      runInChatSearch(state.inChatSearchQuery);
+    }
   }, 280);
 }
 
@@ -231,6 +295,7 @@ export function handleGlobalSearchInput(value: string) {
     window.clearTimeout(chatSearchTimer);
     chatSearchTimer = null;
   }
+  clearRemoteSearchGuard();
   if (q.length < 2) {
     state.remoteSearchResults = [];
     state.remoteSearchLoading = false;
@@ -246,7 +311,22 @@ export function handleGlobalSearchInput(value: string) {
     state.remoteSearchLoading = true;
     chatSearchTimer = window.setTimeout(() => {
       chatSearchTimer = null;
-      telegramApi.searchChats(tgAccId, state.searchQuery.trim()).catch(() => {
+      const latestQ = state.searchQuery.trim();
+      if (latestQ.length < 2 || state.railView === "zalo") {
+        state.remoteSearchLoading = false;
+        scheduleRender({ convList: true });
+        return;
+      }
+      clearRemoteSearchGuard();
+      remoteSearchGuardTimer = window.setTimeout(() => {
+        remoteSearchGuardTimer = null;
+        if (state.remoteSearchLoading) {
+          state.remoteSearchLoading = false;
+          scheduleRender({ convList: true });
+        }
+      }, 8000);
+      telegramApi.searchChats(tgAccId, latestQ).catch(() => {
+        clearRemoteSearchGuard();
         state.remoteSearchLoading = false;
         scheduleRender({ convList: true });
       });
@@ -255,7 +335,7 @@ export function handleGlobalSearchInput(value: string) {
   scheduleRender({ convList: true });
 }
 
-export function clearGlobalSearch() {
+export function clearGlobalSearch(keepFocus = false) {
   state.searchQuery = "";
   state.remoteSearchResults = [];
   state.remoteSearchLoading = false;
@@ -263,13 +343,42 @@ export function clearGlobalSearch() {
     window.clearTimeout(chatSearchTimer);
     chatSearchTimer = null;
   }
+  clearRemoteSearchGuard();
   const si = document.getElementById("search-input") as HTMLInputElement | null;
   if (si) {
     si.value = "";
-    si.focus();
+    if (keepFocus) si.focus({ preventScroll: true });
+    else if (document.activeElement === si) si.blur();
   }
   syncSearchBarChrome(false);
   scheduleRender({ convList: true });
+}
+
+export async function saveActiveTags() {
+  const convId = state.selectedConvId;
+  if (!convId) return;
+  const opKey = `save-tags:${convId}`;
+  if (pendingConvOps.has(opKey)) return;
+  pendingConvOps.add(opKey);
+  const tags = state.tagDraft
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  try {
+    const res = await bridgeCall<{ conversation: Conversation }>("set_conversation_tags", {
+      convId,
+      tags,
+    });
+    if (res.conversation) upsertConversationLocal(res.conversation);
+    state.editingTags = false;
+    scheduleRender({ convList: true, chatHeader: true });
+  } catch (err) {
+    if (!isBenignError(err)) {
+      showToast(`Lỗi lưu thẻ: ${cleanErrorMessage(err)}`);
+    }
+  } finally {
+    pendingConvOps.delete(opKey);
+  }
 }
 
 export async function handleSubmitNewChat() {
@@ -308,7 +417,9 @@ export async function handleSubmitNewChat() {
       }
     }
   } catch (err) {
-    state.newChatModal.error = String(err);
+    if (!isBenignError(err)) {
+      state.newChatModal.error = cleanErrorMessage(err, "Không tìm thấy người dùng.");
+    }
   } finally {
     state.newChatModal.busy = false;
     scheduleRender({ modal: true, convList: true });
@@ -318,7 +429,7 @@ export async function handleSubmitNewChat() {
 export async function handleConvAction(action: string, target: HTMLElement): Promise<boolean> {
   switch (action) {
     case "clear-search":
-      clearGlobalSearch();
+      clearGlobalSearch(false);
       return true;
     case "set-subfilter":
       state.subFilter = (target.dataset.filter as ConvSubFilter) || "all";
@@ -331,10 +442,13 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
     case "open-search-result": {
       const accountId = target.dataset.accountId || "";
       const peerId = target.dataset.peerId || "";
+      const opKey = `open-search:${accountId}:${peerId}`;
+      if (pendingConvOps.has(opKey)) return true;
       const match = state.remoteSearchResults.find(
         (r) => r.accountId === accountId && r.peerId === peerId
       );
       if (!match) return true;
+      pendingConvOps.add(opKey);
       try {
         const res = await bridgeCall<{ conversation: Conversation }>("upsert_conversation", {
           accountId: match.accountId,
@@ -354,7 +468,11 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
           await selectConversation(res.conversation.id);
         }
       } catch (err) {
-        showToast(`Không mở được hội thoại: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Không mở được hội thoại: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        pendingConvOps.delete(opKey);
       }
       return true;
     }
@@ -368,37 +486,29 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       state.editingTags = true;
       state.tagDraft = (activeConversation()?.tags || []).join(", ");
       scheduleRender({ chatHeader: true });
-      requestAnimationFrame(() => document.getElementById("tag-input")?.focus());
+      requestAnimationFrame(() => {
+        if (state.editingTags) focusElementNoScroll("tag-input");
+      });
       return true;
     case "cancel-tags":
       state.editingTags = false;
       scheduleRender({ chatHeader: true });
       return true;
-    case "save-tags": {
-      if (!state.selectedConvId) return true;
-      const tags = state.tagDraft
-        .split(",")
-        .map((t) => t.trim())
-        .filter(Boolean);
-      try {
-        const res = await bridgeCall<{ conversation: Conversation }>("set_conversation_tags", {
-          convId: state.selectedConvId,
-          tags,
-        });
-        if (res.conversation) upsertConversationLocal(res.conversation);
-        state.editingTags = false;
-        scheduleRender({ convList: true, chatHeader: true });
-      } catch (err) {
-        showToast(`Lỗi lưu thẻ: ${String(err)}`);
-      }
+    case "save-tags":
+      await saveActiveTags();
       return true;
-    }
     case "select-folder":
       state.selectedFolderKey = target.dataset.folderKey || "all";
       state.convRenderLimit = 120;
       scheduleRender({ convHeader: true, convList: true });
       return true;
-    case "open-new-chat":
+    case "open-new-chat": {
+      const hadHeaderMenus = state.accountMenuOpen || state.soundMenuOpen || state.themeMenuOpen;
+      const hadCtx = Boolean(state.contextMenu);
+      state.accountMenuOpen = false;
+      state.soundMenuOpen = false;
+      state.themeMenuOpen = false;
+      state.contextMenu = null;
       state.newChatModal = {
         open: true,
         platform: state.railView === "zalo" ? "zalo" : "telegram",
@@ -406,9 +516,12 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
         busy: false,
         error: null,
       };
-      scheduleRender({ modal: true });
-      requestAnimationFrame(() => document.getElementById("new-chat-query-input")?.focus());
+      scheduleRender({ modal: true, header: hadHeaderMenus, contextMenu: hadCtx });
+      requestAnimationFrame(() => {
+        if (state.newChatModal.open) focusElementNoScroll("new-chat-query-input");
+      });
       return true;
+    }
     case "close-new-chat":
       state.newChatModal.open = false;
       scheduleRender({ modal: true });
@@ -424,6 +537,7 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
     case "toggle-inchat-search":
       state.inChatSearchOpen = !state.inChatSearchOpen;
       if (!state.inChatSearchOpen) {
+        cancelInChatSearchTimer();
         state.inChatSearchQuery = "";
         state.inChatSearchResults = [];
         state.inChatSearchIndex = 0;
@@ -431,7 +545,9 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       }
       scheduleRender({ chatHeader: true });
       if (state.inChatSearchOpen) {
-        requestAnimationFrame(() => document.getElementById("inchat-search-input")?.focus());
+        requestAnimationFrame(() => {
+          if (state.inChatSearchOpen) focusElementNoScroll("inchat-search-input");
+        });
       }
       return true;
     case "inchat-search-prev": {
@@ -500,6 +616,12 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       const cid = target.dataset.convId || state.selectedConvId || "";
       const conv = conversationById(cid);
       if (!conv) return true;
+      const opKey = `pin:${conv.id}`;
+      if (pendingConvOps.has(opKey)) {
+        scheduleRender({ contextMenu: true });
+        return true;
+      }
+      pendingConvOps.add(opKey);
       const nextPin = !conv.pinned;
       scheduleRender({ contextMenu: true });
       try {
@@ -510,7 +632,11 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
           showToast(nextPin ? "Đã ghim hội thoại Zalo." : "Đã bỏ ghim hội thoại Zalo.");
         }
       } catch (err) {
-        showToast(`Thao tác ghim thất bại: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Thao tác ghim thất bại: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        window.setTimeout(() => pendingConvOps.delete(opKey), 300);
       }
       return true;
     }
@@ -519,6 +645,12 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       const cid = target.dataset.convId || state.selectedConvId || "";
       const conv = conversationById(cid);
       if (!conv) return true;
+      const opKey = `mute:${conv.id}`;
+      if (pendingConvOps.has(opKey)) {
+        scheduleRender({ contextMenu: true });
+        return true;
+      }
+      pendingConvOps.add(opKey);
       const nextMute = !conv.isMuted;
       scheduleRender({ contextMenu: true });
       try {
@@ -529,7 +661,11 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
           showToast(nextMute ? "Đã tắt thông báo Zalo." : "Đã bật thông báo Zalo.");
         }
       } catch (err) {
-        showToast(`Thay đổi thông báo thất bại: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Thay đổi thông báo thất bại: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        window.setTimeout(() => pendingConvOps.delete(opKey), 300);
       }
       return true;
     }
@@ -538,6 +674,12 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       const cid = target.dataset.convId || "";
       const conv = conversationById(cid);
       if (!conv) return true;
+      const opKey = `unread:${conv.id}`;
+      if (pendingConvOps.has(opKey)) {
+        scheduleRender({ contextMenu: true });
+        return true;
+      }
+      pendingConvOps.add(opKey);
       const nextUnread = conv.unreadCount === 0;
       scheduleRender({ contextMenu: true });
       try {
@@ -548,7 +690,11 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
         }
         showToast(nextUnread ? "Đã đánh dấu chưa đọc." : "Đã đánh dấu đã đọc.");
       } catch (err) {
-        showToast(`Cập nhật trạng thái đọc thất bại: ${String(err)}`);
+        if (!isBenignError(err)) {
+          showToast(`Cập nhật trạng thái đọc thất bại: ${cleanErrorMessage(err)}`);
+        }
+      } finally {
+        window.setTimeout(() => pendingConvOps.delete(opKey), 300);
       }
       return true;
     }
@@ -557,10 +703,23 @@ export async function handleConvAction(action: string, target: HTMLElement): Pro
       const cid = target.dataset.convId || state.selectedConvId || "";
       const conv = conversationById(cid);
       if (!conv || conv.platform !== "telegram") return true;
+      const opKey = `archive:${conv.id}`;
+      if (pendingConvOps.has(opKey)) {
+        scheduleRender({ contextMenu: true });
+        return true;
+      }
+      pendingConvOps.add(opKey);
       scheduleRender({ contextMenu: true });
-      telegramApi.toggleChatArchived(conv.accountId, conv.peerId, !conv.isArchived).catch((err) => {
-        showToast(`Không thể lưu trữ hội thoại: ${String(err)}`);
-      });
+      telegramApi
+        .toggleChatArchived(conv.accountId, conv.peerId, !conv.isArchived)
+        .catch((err) => {
+          if (!isBenignError(err)) {
+            showToast(`Không thể lưu trữ hội thoại: ${cleanErrorMessage(err)}`);
+          }
+        })
+        .finally(() => {
+          window.setTimeout(() => pendingConvOps.delete(opKey), 300);
+        });
       return true;
     }
     case "conv-open-info": {

@@ -206,8 +206,8 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
           </div>
           <div class="chat-header-sub">
             ${subStatusHtml}
-            <span>·</span>
-            <span>${conv.platform === "zalo" ? "Zalo" : "Telegram"} (${escapeHtml(acc?.label || conv.accountId)})</span>
+            <span class="chat-header-dot" aria-hidden="true">·</span>
+            <span class="chat-header-account">${conv.platform === "zalo" ? "Zalo" : "Telegram"} (${escapeHtml(acc?.label || conv.accountId)})</span>
             ${(conv.tags || []).map((t) => `<span class="user-tag">${escapeHtml(t)}</span>`).join("")}
           </div>
         </div>

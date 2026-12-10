@@ -305,3 +305,56 @@ export function isTempLocalId(id: string): boolean {
   const s = String(id || "");
   return s.includes(".") || s.startsWith("local_");
 }
+
+const BENIGN_ERROR_RE =
+  /MESSAGE_NOT_MODIFIED|MESSAGE_ID_INVALID|MSG_ID_INVALID|CHAT_NOT_MODIFIED|USER_ALREADY_PARTICIPANT|ACTION_CANCELLED|AbortError|\bcancell?ed\b/i;
+
+export function isBenignError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err || "");
+  return BENIGN_ERROR_RE.test(raw);
+}
+
+export function cleanErrorMessage(err: unknown, fallback = "Thao tác không thành công"): string {
+  let msg = err instanceof Error ? err.message : String(err || "");
+  msg = msg
+    .replace(/^(?:Error|InvokeError|TypeError|RPCError)\s*:\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!msg) return fallback;
+
+  const floodMatch = msg.match(/FLOOD_WAIT_(\d+)/i);
+  if (floodMatch) {
+    return `Thao tác quá nhanh, vui lòng thử lại sau ${floodMatch[1]} giây.`;
+  }
+  if (/CHAT_WRITE_FORBIDDEN|CHAT_SEND_PLAIN_FORBIDDEN/i.test(msg)) {
+    return "Không có quyền gửi tin nhắn trong hội thoại này.";
+  }
+  if (/CHAT_SEND_MEDIA_FORBIDDEN|CHAT_SEND_STICKERS_FORBIDDEN|CHAT_SEND_GIFS_FORBIDDEN/i.test(msg)) {
+    return "Hội thoại này không cho phép gửi nội dung đa phương tiện.";
+  }
+  if (/CHAT_ADMIN_REQUIRED/i.test(msg)) {
+    return "Cần quyền quản trị viên để thực hiện thao tác này.";
+  }
+  if (/MESSAGE_TOO_LONG/i.test(msg)) {
+    return "Nội dung tin nhắn vượt quá độ dài cho phép.";
+  }
+  if (/REACTION_INVALID|REACTIONS_TOO_MANY/i.test(msg)) {
+    return "Cảm xúc này không được hỗ trợ trong hội thoại hiện tại.";
+  }
+  if (/USERNAME_NOT_OCCUPIED|USERNAME_INVALID/i.test(msg)) {
+    return "Không tìm thấy tài khoản @username này.";
+  }
+  if (/USER_PRIVACY_RESTRICTED/i.test(msg)) {
+    return "Người dùng đang giới hạn quyền riêng tư.";
+  }
+  if (/PEER_ID_INVALID/i.test(msg)) {
+    return "Hội thoại không còn hợp lệ hoặc chưa được đồng bộ.";
+  }
+  if (/Failed to fetch|NetworkError|ECONNREFUSED|ETIMEDOUT/i.test(msg)) {
+    return "Mất kết nối tạm thời, vui lòng thử lại.";
+  }
+  if (msg.length > 140) {
+    return `${msg.slice(0, 137)}...`;
+  }
+  return msg;
+}

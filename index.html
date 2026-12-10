@@ -13,23 +13,26 @@
       } catch (e) {}
     </script>
     <style>
+      * {
+        box-sizing: border-box;
+      }
       html, body, #app {
         margin: 0;
         padding: 0;
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: #08090d;
-        color: #f1f3f7;
+        background: #0d0f13;
+        color: #eceff4;
         font-family: "Segoe UI Variable Text", "Inter", "Segoe UI", system-ui, sans-serif;
         font-size: 13.5px;
       }
       html[data-theme="midnight"], html[data-theme="midnight"] body {
-        background: #090e18;
-        color: #eef4ff;
+        background: #0a0f18;
+        color: #ebf1fc;
       }
       html[data-theme="daylight"], html[data-theme="daylight"] body {
-        background: #eaedf4;
+        background: #f3f5f8;
         color: #111827;
       }
       .boot-shell {
@@ -39,102 +42,135 @@
         height: 100%;
       }
       .boot-header {
-        height: 48px;
+        height: 40px;
         flex-shrink: 0;
         padding: 0 12px 0 14px;
+        background: #0d0f13;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 16px;
+        gap: 12px;
+      }
+      html[data-theme="midnight"] .boot-header {
+        background: #0a0f18;
+        border-bottom-color: rgba(148, 184, 255, 0.085);
+      }
+      html[data-theme="daylight"] .boot-header {
+        background: #f3f5f8;
+        border-bottom-color: rgba(15, 23, 42, 0.08);
       }
       .boot-brand {
         display: flex;
         align-items: center;
-        gap: 9px;
-      }
-      .boot-title {
-        font-weight: 700;
-        font-size: 14px;
-        letter-spacing: -0.015em;
+        gap: 8px;
       }
       .boot-mark {
-        width: 28px;
-        height: 28px;
-        border-radius: 9px;
-        background: linear-gradient(135deg, #2563eb 0%, #2ea6ff 100%);
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        background: #181b22;
+        border: 1px solid rgba(255, 255, 255, 0.12);
         display: grid;
         place-items: center;
         font-family: "Cascadia Code", Consolas, monospace;
-        font-weight: 800;
-        font-size: 11px;
-        color: #ffffff;
-        box-shadow: 0 2px 10px rgba(37, 99, 235, 0.34);
+        font-weight: 700;
+        font-size: 10px;
+        color: #eceff4;
+      }
+      html[data-theme="midnight"] .boot-mark {
+        background: #151e30;
+        border-color: rgba(148, 184, 255, 0.14);
+        color: #ebf1fc;
+      }
+      html[data-theme="daylight"] .boot-mark {
+        background: #ffffff;
+        border-color: rgba(15, 23, 42, 0.13);
+        color: #111827;
+      }
+      .boot-title {
+        font-weight: 600;
+        font-size: 13px;
+        letter-spacing: -0.015em;
       }
       .boot-actions {
         display: flex;
-        gap: 8px;
+        align-items: center;
+        gap: 6px;
       }
       .boot-body {
         flex: 1;
         display: grid;
-        grid-template-columns: 66px 322px 1fr;
-        gap: 8px;
-        padding: 0 8px 8px 0;
+        grid-template-columns: 56px 312px 1fr;
         min-height: 0;
       }
       .boot-rail {
+        background: #0d0f13;
+        border-right: 1px solid rgba(255, 255, 255, 0.07);
         display: flex;
         flex-direction: column;
         align-items: center;
         padding-top: 8px;
-        gap: 10px;
+        gap: 6px;
+      }
+      html[data-theme="midnight"] .boot-rail {
+        background: #0a0f18;
+        border-right-color: rgba(148, 184, 255, 0.085);
+      }
+      html[data-theme="daylight"] .boot-rail {
+        background: #f3f5f8;
+        border-right-color: rgba(15, 23, 42, 0.08);
       }
       .boot-rail-dot {
-        width: 40px;
-        height: 40px;
-        border-radius: 12px;
-        background: rgba(255, 255, 255, 0.045);
+        width: 38px;
+        height: 38px;
+        border-radius: 9px;
+        background: rgba(255, 255, 255, 0.04);
         animation: bootPulse 1.6s ease-in-out infinite;
       }
-      .boot-card {
-        border-radius: 14px;
-        background: #111319;
-        border: 1px solid rgba(255, 255, 255, 0.065);
-      }
-      html[data-theme="midnight"] .boot-card {
-        background: #101726;
-        border-color: rgba(148, 184, 255, 0.09);
-      }
-      html[data-theme="daylight"] .boot-card {
-        background: #ffffff;
-        border-color: rgba(15, 23, 42, 0.08);
-      }
       .boot-sidebar {
-        padding: 14px 12px;
+        background: #111318;
+        border-right: 1px solid rgba(255, 255, 255, 0.07);
+        padding: 10px;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 8px;
       }
-      .boot-sidebar-title {
-        font-weight: 700;
-        font-size: 14.5px;
-        letter-spacing: -0.02em;
+      html[data-theme="midnight"] .boot-sidebar {
+        background: #0e1420;
+        border-right-color: rgba(148, 184, 255, 0.085);
+      }
+      html[data-theme="daylight"] .boot-sidebar {
+        background: #ffffff;
+        border-right-color: rgba(15, 23, 42, 0.08);
+      }
+      .boot-canvas {
+        background: #0e1015;
+      }
+      html[data-theme="midnight"] .boot-canvas {
+        background: #0b101b;
+      }
+      html[data-theme="daylight"] .boot-canvas {
+        background: #f7f8fa;
       }
       .boot-bar {
-        height: 32px;
-        border-radius: 10px;
+        height: 28px;
+        border-radius: 7px;
         background: rgba(255, 255, 255, 0.045);
         animation: bootPulse 1.6s ease-in-out infinite;
       }
       .boot-bar-search {
-        width: 320px;
-        max-width: 40%;
+        height: 32px;
+      }
+      .boot-bar-tabs {
+        height: 28px;
       }
       .boot-bar-pill {
-        width: 118px;
+        width: 106px;
+        height: 26px;
       }
       .boot-bar-row {
-        height: 60px;
+        height: 54px;
       }
       html[data-theme="midnight"] .boot-bar,
       html[data-theme="midnight"] .boot-rail-dot {
@@ -145,7 +181,7 @@
         background: rgba(15, 23, 42, 0.055);
       }
       @keyframes bootPulse {
-        0%, 100% { opacity: 0.65; }
+        0%, 100% { opacity: 0.6; }
         50% { opacity: 1; }
       }
       @media (prefers-reduced-motion: reduce) {
@@ -163,7 +199,6 @@
             <div class="boot-mark">ZT</div>
             <div class="boot-title">Chat Hub</div>
           </div>
-          <div class="boot-bar boot-bar-search"></div>
           <div class="boot-actions">
             <div class="boot-bar boot-bar-pill"></div>
             <div class="boot-bar boot-bar-pill"></div>
@@ -176,14 +211,14 @@
             <div class="boot-rail-dot"></div>
             <div class="boot-rail-dot"></div>
           </div>
-          <div class="boot-card boot-sidebar">
-            <div class="boot-sidebar-title">Tất cả hội thoại</div>
-            <div class="boot-bar"></div>
+          <div class="boot-sidebar">
+            <div class="boot-bar boot-bar-search"></div>
+            <div class="boot-bar boot-bar-tabs"></div>
             <div class="boot-bar boot-bar-row"></div>
             <div class="boot-bar boot-bar-row"></div>
             <div class="boot-bar boot-bar-row"></div>
           </div>
-          <div class="boot-card"></div>
+          <div class="boot-canvas"></div>
         </div>
       </div>
     </div>

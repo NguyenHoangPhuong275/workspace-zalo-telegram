@@ -117,6 +117,9 @@ pub fn serve_media_file(
     }
 
     let total = meta.len();
+    if total == 0 {
+        return ztmedia_response(404, b"not_found".to_vec(), "text/plain");
+    }
     if let Some((start, end)) = parse_byte_range(range_header, total) {
         let want = end - start + 1;
         if let Ok(want_usize) = usize::try_from(want) {
@@ -255,9 +258,15 @@ fn prune_media_cache_with_limits(
         if !meta.is_file() {
             continue;
         }
+        let name = entry.file_name();
+        let name_bytes = name.as_encoded_bytes();
+        if name_bytes.ends_with(b".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
         let size = meta.len();
         total_bytes = total_bytes.saturating_add(size);
-        if !entry.file_name().as_encoded_bytes().starts_with(b"av_") {
+        if !name_bytes.starts_with(b"av_") {
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             evictable.push((entry.path(), size, modified));
         }
@@ -413,6 +422,12 @@ mod tests {
         let missing = serve_media_file(&dir.join("missing.mp4"), "video/mp4", None);
         assert_eq!(missing.status(), 404);
         assert_eq!(missing.headers()["cache-control"], "no-store");
+
+        let empty_file = dir.join("empty.jpg");
+        std::fs::write(&empty_file, b"").unwrap();
+        let empty_res = serve_media_file(&empty_file, "image/jpeg", None);
+        assert_eq!(empty_res.status(), 404);
+        assert_eq!(empty_res.headers()["cache-control"], "no-store");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

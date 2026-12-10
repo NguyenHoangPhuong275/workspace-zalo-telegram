@@ -124,12 +124,15 @@ export class TelegramSyncController {
   toggleOptimisticReaction(convId, msgId, emoji, remove) {
     const res = this.store.toggleReaction(convId, msgId, remove ? "" : emoji, true, "", true);
     if (res?.messages) {
-      setBoundedMapEntry(
-        this.reactionRollbackMap,
-        `${convId}:${msgId}`,
-        res.previousReactions,
-        MAX_ROLLBACK_ENTRIES
-      );
+      const key = `${convId}:${msgId}`;
+      if (!this.reactionRollbackMap.has(key)) {
+        setBoundedMapEntry(
+          this.reactionRollbackMap,
+          key,
+          res.previousReactions,
+          MAX_ROLLBACK_ENTRIES
+        );
+      }
       this.emitEvent("messages_updated", { convId, messages: res.messages });
     }
     return { ok: true };
@@ -433,8 +436,23 @@ export class TelegramSyncController {
       case "messages_deleted": {
         const peerId = String(data.peerId || "");
         const msgIds = toArray(data.msgIds);
-        for (const cid of this.store.deleteMessages(accountId, peerId, msgIds)) {
+        const pinnedLenBefore = new Map();
+        const checkIds = peerId
+          ? [this.store.makeConvId(accountId, peerId)]
+          : this.store.listAccountConversations(accountId).map((c) => c.id);
+        for (const cid of checkIds) {
+          pinnedLenBefore.set(cid, this.store.getPinnedMessages(cid).length);
+        }
+        const affected = this.store.deleteMessages(accountId, peerId, msgIds);
+        for (const cid of affected) {
           this.emitEvent("messages_updated", { convId: cid, messages: this.store.getMessages(cid) });
+          const nextPinned = this.store.getPinnedMessages(cid);
+          if ((pinnedLenBefore.get(cid) || 0) !== nextPinned.length) {
+            this.emitEvent("pinned_messages_updated", { convId: cid, pinned: nextPinned });
+          }
+        }
+        if (affected.length > 0) {
+          this._emitConversationsUpdated();
         }
         return { ok: true };
       }
@@ -454,6 +472,7 @@ export class TelegramSyncController {
         const localId = String(data.localId || "");
         if (convId && localId && this.store.removeMessage(convId, localId)) {
           this.emitEvent("messages_updated", { convId, messages: this.store.getMessages(convId) });
+          this._emitConversationsUpdated();
         }
         this.emitEvent("send_failed", {
           accountId,
@@ -620,6 +639,9 @@ export class TelegramSyncController {
       this.reactionRollbackMap.delete(key);
       const updated = this.store.setMessageReactions(convId, msgId, prev || []);
       if (updated) this.emitEvent("messages_updated", { convId, messages: updated });
+    }
+    if (data.silent) {
+      return { ok: true };
     }
     this.emitEvent("reaction_failed", {
       accountId,

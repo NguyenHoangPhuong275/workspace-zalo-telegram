@@ -6,10 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import vm from "node:vm";
 import { ThreadType } from "zca-js";
 import {
   UnifiedStore,
   canonicalEmoji,
+  errorMessage,
   normalizeEpochMs,
   sanitizeConversationPatch,
   setBoundedMapEntry,
@@ -1265,4 +1267,335 @@ test("ZaloAdapter resolves group typing via nameByUid, collects shared items in 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("errorMessage, partial message updates, deletion preview/pin sync, and silent reaction rollback work cleanly", () => {
+  assert.equal(errorMessage({ error_message: "MESSAGE_NOT_MODIFIED" }), "MESSAGE_NOT_MODIFIED");
+  assert.equal(errorMessage({ error: "CHAT_WRITE_FORBIDDEN" }), "CHAT_WRITE_FORBIDDEN");
+  assert.equal(errorMessage({}, "Fallback"), "Fallback");
+
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const tg = new TelegramSyncController(store, (event, payload) => events.push({ event, payload }));
+    const { account } = tg.addWebviewAccount("Audit TG");
+    const convId = store.makeConvId(account.id, "42");
+
+    store.appendMessage({
+      id: "10",
+      accountId: account.id,
+      platform: "telegram",
+      peerId: "42",
+      senderId: "42",
+      senderName: "Bot",
+      isSelf: false,
+      text: "Original bot text",
+      timestamp: 1700001000000,
+    });
+    store.appendMessage({
+      id: "11",
+      accountId: account.id,
+      platform: "telegram",
+      peerId: "42",
+      senderId: "42",
+      senderName: "Bot",
+      isSelf: false,
+      text: "Latest message",
+      timestamp: 1700001010000,
+    });
+    store.setPinnedMessages(convId, [{ id: "11", senderName: "Bot", text: "Latest message", timestamp: 1700001010000 }]);
+
+    // Partial update (isFullEdit: false) carrying only inlineButtons with empty text preserves previous text
+    store.appendMessage({
+      id: "10",
+      accountId: account.id,
+      platform: "telegram",
+      peerId: "42",
+      senderId: "42",
+      isSelf: false,
+      isFullEdit: false,
+      text: "",
+      inlineButtons: [[{ type: "callback", text: "OK", data: "ok" }]],
+      timestamp: 1700001000000,
+    });
+    assert.equal(store.getMessages(convId)[0].text, "Original bot text");
+    assert.equal(store.getMessages(convId)[0].inlineButtons.length, 1);
+
+    // Rapid double optimistic toggle preserves initial pre-optimistic rollback snapshot
+    tg.toggleOptimisticReaction(convId, "10", "❤️", false);
+    tg.toggleOptimisticReaction(convId, "10", "🔥", false);
+    assert.deepEqual(tg.reactionRollbackMap.get(`${convId}:10`), []);
+
+    // Silent reaction_failed rolls back cleanly WITHOUT emitting noisy reaction_failed toast event
+    const beforeCount = events.filter((e) => e.event === "reaction_failed").length;
+    tg.handleWebviewSync(account.id, { kind: "reaction_failed", peerId: "42", msgId: "10", silent: true });
+    assert.deepEqual(store.getMessages(convId)[0].reactions, []);
+    assert.equal(events.filter((e) => e.event === "reaction_failed").length, beforeCount);
+
+    // Deleting the latest pinned message refreshes conversation preview and clears ghost pin
+    tg.handleWebviewSync(account.id, { kind: "messages_deleted", peerId: "42", msgIds: ["11"] });
+    assert.equal(store.getConversation(convId).lastMessageText, "Original bot text");
+    assert.deepEqual(store.getPinnedMessages(convId), []);
+    assert.ok(events.some((e) => e.event === "pinned_messages_updated" && e.payload.convId === convId && e.payload.pinned.length === 0));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ZaloAdapter batches old_messages, updates unread account stats, suppresses stale listener noise, and reconciles pins/mutes", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const zalo = new ZaloAdapter(store, (event, payload) => events.push({ event, payload }));
+    const listener = new EventEmitter();
+    listener.start = () => {};
+    listener.stop = () => {
+      // Simulate zca-js synchronously emitting "closed" on stop()
+      listener.emit("closed", 1000, "manual");
+    };
+
+    const accountId = "zalo_777";
+    store.upsertAccount({ id: accountId, platform: "zalo", externalUserId: "777", status: "online" });
+    store.upsertConversation({
+      accountId,
+      platform: "zalo",
+      peerId: "p1",
+      threadType: "user",
+      title: "Peer 1",
+      pinned: true,
+      isMuted: true,
+    });
+    store.upsertConversation({
+      accountId,
+      platform: "zalo",
+      peerId: "p2",
+      threadType: "user",
+      title: "Peer 2",
+      pinned: false,
+      isMuted: false,
+    });
+
+    const mockApi = {
+      listener,
+      getAllFriends: async () => [],
+      getAllGroups: async () => ({ gridVerMap: {} }),
+      getPinConversations: async () => ({ conversations: ["p2"] }),
+      getMute: async () => ({ chatEntries: [{ id: "p2" }], groupChatEntries: [] }),
+      getQuickMessageList: async () => ({ items: [] }),
+      removeUnreadMark: async () => {
+        throw new Error("not marked unread");
+      },
+    };
+    zalo.clients.set(accountId, { api: mockApi, ownId: "777" });
+    zalo._attachListener(accountId, mockApi, "777");
+
+    // Reconnect/sync reconciles both added AND removed pins/mutes
+    await zalo.syncAccount(accountId);
+    assert.equal(store.getConversation(`${accountId}:p1`).pinned, false);
+    assert.equal(store.getConversation(`${accountId}:p1`).isMuted, false);
+    assert.equal(store.getConversation(`${accountId}:p2`).pinned, true);
+    assert.equal(store.getConversation(`${accountId}:p2`).isMuted, true);
+
+    // Live incoming message emits account_updated with updated unreadTotal
+    events.length = 0;
+    listener.emit("message", {
+      type: ThreadType.User,
+      threadId: "p1",
+      isSelf: false,
+      data: { uidFrom: "p1", dName: "Peer 1", msgId: "m1", ts: 1700002000, content: "Hi" },
+    });
+    assert.ok(events.some((e) => e.event === "account_updated" && e.payload.unreadTotal === 1));
+
+    // old_messages batches without spurious per-message message_new or typing events
+    events.length = 0;
+    listener.emit("old_messages", [
+      {
+        type: ThreadType.User,
+        threadId: "p1",
+        isSelf: false,
+        data: { uidFrom: "p1", dName: "Peer 1", msgId: "m0", ts: 1700001999, content: "Earlier" },
+      },
+    ]);
+    assert.equal(events.filter((e) => e.event === "message_new").length, 0);
+    assert.equal(events.filter((e) => e.event === "typing").length, 0);
+    assert.equal(events.filter((e) => e.event === "messages_updated").length, 1);
+
+    // markUnread(false) tolerates benign removeUnreadMark errors and clears local unread count
+    await zalo.markUnread(accountId, "p1", "user", false);
+    assert.equal(store.getConversation(`${accountId}:p1`).unreadCount, 0);
+
+    // disconnected emits clean reconnecting status with null error
+    events.length = 0;
+    listener.emit("disconnected", 1006, "");
+    const reconnEv = events.find((e) => e.event === "account_updated");
+    assert.equal(reconnEv.payload.status, "reconnecting");
+    assert.equal(reconnEv.payload.error, null);
+
+    // disconnectAccount removes listeners BEFORE stop() -> zero spurious closed/offline events
+    events.length = 0;
+    await zalo.disconnectAccount(accountId);
+    assert.equal(events.length, 0);
+
+    // fetchChatInfo while offline degrades gracefully using local cached messages
+    const offlineInfo = await zalo.fetchChatInfo(accountId, "p1", "user");
+    assert.equal(offlineInfo.convId, `${accountId}:p1`);
+    assert.deepEqual(offlineInfo.members, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("telegram_bridge.js suppresses benign MTProto errors, falls back on REACTION_INVALID, and returns gracefully on fetchFullMedia", async () => {
+  const src = fs
+    .readFileSync(path.resolve("src-tauri/src/telegram_bridge.js"), "utf8")
+    .replace("__ACCOUNT_ID__", "tg_web_0123456789abcdef")
+    .replace("__DEBUG_ENABLED__", "false");
+
+  const pushed = [];
+  const workerCalls = [];
+  let methodResponder = () => ({ response: {} });
+
+  class FakeWorker {
+    constructor() {
+      this._listeners = [];
+    }
+    addEventListener(type, fn) {
+      if (type === "message") this._listeners.push(fn);
+    }
+    emitMessage(payloads) {
+      for (const fn of this._listeners) fn({ data: { payloads } });
+    }
+    postMessage(msg) {
+      const payloads = msg?.payloads || [];
+      for (const p of payloads) {
+        if (p?.type === "callMethod") {
+          workerCalls.push({ name: p.name, args: p.args });
+          queueMicrotask(() => {
+            const out = methodResponder(p.name, p.args);
+            this.emitMessage([{ type: "methodResponse", messageId: p.messageId, ...out }]);
+          });
+        }
+      }
+    }
+  }
+
+  const unrefTimeout = (fn, ms) => {
+    const t = setTimeout(fn, ms);
+    t.unref?.();
+    return t;
+  };
+  const unrefInterval = (fn, ms) => {
+    const t = setInterval(fn, ms);
+    t.unref?.();
+    return t;
+  };
+
+  const sandbox = {
+    location: { hostname: "web.telegram.org", href: "https://web.telegram.org/a/" },
+    Worker: FakeWorker,
+    document: {
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => ({}),
+      head: { appendChild: () => {} },
+    },
+    fetch: async (url, init) => {
+      if (String(url).includes("/push") && init?.body) {
+        pushed.push(JSON.parse(init.body));
+      }
+      return { ok: true, text: async () => "http://ztmedia.localhost/ok.jpg", blob: async () => new Blob([]) };
+    },
+    setTimeout: unrefTimeout,
+    clearTimeout,
+    setInterval: unrefInterval,
+    clearInterval,
+    queueMicrotask,
+    URL,
+    Blob,
+    Promise,
+    Map,
+    Set,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    Date,
+    Math,
+    JSON,
+    Error,
+    RegExp,
+    ArrayBuffer,
+  };
+  sandbox.window = sandbox;
+
+  vm.runInNewContext(src, sandbox);
+  const bridge = sandbox.window.__ZT_TG_BRIDGE__;
+  assert.ok(bridge, "bridge API must initialize");
+
+  // Attach worker and seed a chat + mark API ready
+  const worker = new FakeWorker();
+  worker.postMessage({ type: "initApi", isWebmSupported: true, maxBufferSize: 1024, sessionData: { dcId: 5 } });
+  worker.emitMessage([
+    {
+      type: "updates",
+      updates: [
+        { "@type": "updateApiReady" },
+        { "@type": "updateChat", id: "555", chat: { id: "555", type: "chatTypePrivate", accessHash: "abc", title: "Alice" } },
+      ],
+    },
+  ]);
+
+  // 1. editMessage suppresses MESSAGE_NOT_MODIFIED (zero action_feedback error)
+  pushed.length = 0;
+  methodResponder = () => ({ error: { message: "MESSAGE_NOT_MODIFIED" } });
+  await bridge.editMessage("555", "10", "same text");
+  assert.equal(pushed.filter((p) => p.kind === "action_feedback").length, 0);
+
+  // 2. deleteMessages treats MESSAGE_ID_INVALID as already deleted (emits messages_deleted, zero error feedback)
+  pushed.length = 0;
+  methodResponder = () => ({ error: { message: "MESSAGE_ID_INVALID" } });
+  await bridge.deleteMessages("555", ["10"], true);
+  assert.equal(pushed.filter((p) => p.kind === "action_feedback" && p.ok === false).length, 0);
+  assert.ok(pushed.some((p) => p.kind === "messages_deleted" && p.msgIds.includes("10")));
+
+  // 3. sendReaction retries 😮 -> 😱 on REACTION_INVALID without emitting reaction_failed
+  pushed.length = 0;
+  workerCalls.length = 0;
+  methodResponder = (name, args) => {
+    if (name === "sendReaction" && args[0]?.reactions?.[0]?.emoticon === "😮") {
+      return { error: { message: "REACTION_INVALID" } };
+    }
+    return { response: true };
+  };
+  await bridge.sendReaction("555", "12", "😮", false);
+  assert.equal(pushed.filter((p) => p.kind === "reaction_failed").length, 0);
+  assert.equal(
+    workerCalls.filter((c) => c.name === "sendReaction").map((c) => c.args[0].reactions[0].emoticon).join("->"),
+    "😮->😱"
+  );
+
+  // 4. sendTyping, markRead, setOnline silently ignore worker failures
+  pushed.length = 0;
+  methodResponder = () => ({ error: { message: "NETWORK_ERROR" } });
+  await bridge.sendTyping("555");
+  await bridge.markRead("555");
+  await bridge.setOnline(true);
+  assert.equal(pushed.filter((p) => p.kind === "action_feedback" || p.kind === "send_failed").length, 0);
+
+  // 5. fetchFullMedia gracefully returns null when media is unavailable/non-downloadable (zero errors)
+  pushed.length = 0;
+  methodResponder = () => ({ error: { message: "MEDIA_EMPTY" } });
+  const hdRes = await bridge.fetchFullMedia("555", "99");
+  assert.equal(hdRes, null);
+  assert.equal(pushed.length, 0);
+
+  // 6. searchGifs emits empty results on error so UI loading spinner always clears
+  pushed.length = 0;
+  methodResponder = () => ({ error: { message: "TIMEOUT" } });
+  await bridge.searchGifs("cat");
+  assert.ok(pushed.some((p) => p.kind === "gif_search_results" && p.query === "cat" && p.gifs.length === 0));
 });

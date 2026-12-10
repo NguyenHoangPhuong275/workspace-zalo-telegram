@@ -66,6 +66,12 @@ class SoundEngine {
     return this.getSettings();
   }
 
+  unlock() {
+    if (this.ctx && this.ctx.state === "suspended") {
+      this.ctx.resume().catch(() => {});
+    }
+  }
+
   private ensureContext(): AudioContext | null {
     if (typeof window === "undefined") return null;
     const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -138,6 +144,9 @@ class SoundEngine {
 
     const ctx = this.ensureContext();
     if (!ctx) return;
+    if (!forcePreview && ctx.state === "suspended" && (kind === "incoming_active" || kind === "incoming_tg" || kind === "incoming_zalo")) {
+      return;
+    }
 
     const theme = this.settings.theme;
     const pitchMul = theme === "crisp" ? 1.12 : theme === "minimal" ? 0.88 : 1.0;

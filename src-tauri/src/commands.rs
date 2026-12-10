@@ -87,6 +87,12 @@ pub fn telegram_action_policy(method: &str) -> Option<bool> {
     }
 }
 
+/// Passive background signals (`sendTyping`, `setOnline`) should not resurrect or spawn
+/// a hidden Telegram WebView if one is not already active (e.g. right after account removal).
+fn should_spawn_webview_for_action(method: &str) -> bool {
+    !matches!(method, "sendTyping" | "setOnline")
+}
+
 fn extract_upload_extension(filename: &str) -> String {
     filename
         .rsplit_once('.')
@@ -123,8 +129,23 @@ async fn eval_in_telegram_webview(
     js: String,
     require_webview: bool,
 ) -> Result<(), String> {
+    eval_in_telegram_webview_opts(app, host, account_id, js, require_webview, true).await
+}
+
+async fn eval_in_telegram_webview_opts(
+    app: AppHandle,
+    host: Arc<WebviewHostState>,
+    account_id: String,
+    js: String,
+    require_webview: bool,
+    spawn_if_missing: bool,
+) -> Result<(), String> {
     run_on_main_async(app, move |app| {
-        ensure_telegram_webview(app, &host, &account_id)?;
+        if spawn_if_missing {
+            ensure_telegram_webview(app, &host, &account_id)?;
+        } else if !is_valid_webview_account_id(&account_id) {
+            return Ok(());
+        }
         match app.get_webview(&account_id) {
             Some(wv) => wv.eval(&js).map_err(|e| e.to_string()),
             None if require_webview => Err("Phiên Telegram chưa khởi tạo.".into()),
@@ -229,7 +250,11 @@ pub async fn telegram_send_message(
     mime_type: Option<String>,
 ) -> Result<(), String> {
     let trimmed = text.trim();
-    let valid_media_key = media_key.as_deref().filter(|k| is_safe_media_key(k));
+    let valid_media_key = match media_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) if is_safe_media_key(k) => Some(k),
+        Some(_) => return Err("Khóa tệp đính kèm không hợp lệ.".into()),
+        None => None,
+    };
     if trimmed.is_empty() && valid_media_key.is_none() {
         return Err("Nội dung tin nhắn không được để trống.".into());
     }
@@ -270,8 +295,11 @@ pub async fn stage_upload_file(
     filename: String,
     bytes: Vec<u8>,
 ) -> Result<StagedUpload, String> {
-    if bytes.is_empty() || bytes.len() > MAX_MEDIA_BYTES {
-        return Err("Kích thước tệp đính kèm không hợp lệ (tối đa 16 MB).".into());
+    if bytes.is_empty() {
+        return Err("Tệp đính kèm rỗng (0 byte).".into());
+    }
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return Err("Tệp đính kèm vượt quá giới hạn tối đa 16 MB.".into());
     }
     let ext = extract_upload_extension(&filename);
     let stamp = SystemTime::now()
@@ -307,7 +335,8 @@ pub async fn telegram_mark_read(
 ) -> Result<(), String> {
     let mut call = BridgeCall::new("markRead");
     call.arg(&peer_id)?;
-    eval_in_telegram_webview(app, Arc::clone(&host), account_id, call.finish()?, false).await
+    eval_in_telegram_webview_opts(app, Arc::clone(&host), account_id, call.finish()?, false, false)
+        .await
 }
 
 #[tauri::command]
@@ -483,12 +512,13 @@ pub async fn telegram_action(
             call.arg(item)?;
         }
     }
-    eval_in_telegram_webview(
+    eval_in_telegram_webview_opts(
         app,
         Arc::clone(&host),
         account_id,
         call.finish()?,
         ensure_started,
+        should_spawn_webview_for_action(&method),
     )
     .await
 }
@@ -596,5 +626,9 @@ mod tests {
         assert_eq!(telegram_action_policy("editMessage"), Some(true));
         assert_eq!(telegram_action_policy("eval"), None);
         assert_eq!(telegram_action_policy(""), None);
+        assert!(!should_spawn_webview_for_action("sendTyping"));
+        assert!(!should_spawn_webview_for_action("setOnline"));
+        assert!(should_spawn_webview_for_action("fetchFullMedia"));
+        assert!(should_spawn_webview_for_action("editMessage"));
     }
 }
