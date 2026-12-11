@@ -2,7 +2,7 @@ import { ICONS } from "../icons";
 import { accountById, formatTypingText, state } from "../state";
 import type { Conversation, TelegramSearchResult } from "../types";
 import { escapeHtml, formatBadge, formatShortTime } from "../utils";
-import { renderAvatarHtml } from "./avatar";
+import { detectSpecialSelfKind, renderAvatarHtml } from "./avatar";
 
 const SUB_FILTERS = ["all", "unread", "user", "group"] as const;
 
@@ -144,12 +144,12 @@ function renderConversationItem(c: Conversation, showAccountTag: boolean, hasQue
   return `
     <button class="conv-item ${isActive ? "active" : ""}" data-platform="${c.platform}" data-action="select-conv" data-conv-id="${convId}">
       <span class="conv-active-bar"></span>
-      ${renderAvatarHtml(c.title, c.avatar, c.platform, { size: "lg", seed: c.peerId, isOnline: Boolean(c.isOnline) })}
+      ${renderAvatarHtml(c.title, c.avatar, c.platform, { size: "lg", seed: c.peerId, isOnline: Boolean(c.isOnline), specialKind: detectSpecialSelfKind(c, acc) })}
       <div class="conv-body">
         <div class="conv-top-row">
           <span class="conv-title-wrap">
             <span class="conv-title">${escapeHtml(c.title)}</span>
-            ${c.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
+            ${c.isVerified ? `<span class="verified-badge" title="Đã xác minh">${c.platform === "zalo" ? ICONS.verifiedZalo : ICONS.verified}</span>` : ""}
             ${c.isMuted ? `<span class="conv-muted-icon" title="Đã tắt thông báo">${ICONS.muted}</span>` : ""}
           </span>
           <span class="conv-time">${escapeHtml(formatShortTime(c.lastMessageAt))}</span>

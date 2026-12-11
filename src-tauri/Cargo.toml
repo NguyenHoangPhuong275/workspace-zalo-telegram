@@ -1,6 +1,6 @@
 [package]
 name = "ztchat"
-version = "1.3.2"
+version = "1.4.0"
 description = "ZTChat - Unified Zalo & Telegram desktop client"
 authors = ["ZTChat"]
 edition = "2021"

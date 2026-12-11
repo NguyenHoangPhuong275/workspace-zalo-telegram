@@ -4,6 +4,11 @@
 
 ## Kiến trúc & Tính năng chính
 
+- **Tối ưu hiệu năng `60fps+`, biểu tượng & khung chat tràn lề (`v1.4.0` — `src/`, `sidecar/`, `src-tauri/`):**
+  - **Kết xuất `60fps+` khóa GPU:** Rút ngắn thời lượng chuyển động chuẩn hệ thống, cô lập `contain: layout style` theo nhóm tin & khung cuộn, loại bỏ reflow DOM thừa khi cập nhật reaction tại chỗ (`patchSingleMessageReactionInPlace`), dùng tìm kiếm nhị phân `O(log N)` neo cuộn, cache định dạng thời gian/ma trận emoji và đẩy nền họa tiết sang layer GPU riêng.
+  - **Tận dụng tối đa không gian khi thu gọn sidebar:** Khung chat & thanh soạn thảo mở rộng toàn phần theo chiều rộng thực tế khi đóng cột hội thoại (`Ctrl+\`), giữ tỷ lệ bong bóng đọc cân đối.
+  - **Biểu tượng chuẩn Zalo PC / Telegram Desktop & Hội thoại cá nhân:** Đồng bộ vector biểu tượng tương tác, ảnh đại diện đặc trưng cho **`Saved Messages`** (`#2AABEE`) và **`Cloud của tôi`** (`send2me_id`, `#0068FF`), đồng thời xử lý triệt để sự kiện xóa đồng bộ Zalo (`chat.delete`) tránh tạo tin giả `[attachment]`.
+  - **Thông báo nổi tự đóng khi rê chuột:** Sửa trạng thái pause-on-hover ở cửa sổ toast nổi ngoài màn hình để bộ đếm tự đóng `1.5s` tiếp tục hoàn tất bình thường.
 - **Giao diện desktop không viền 3 chủ đề (`v1.3.0` — `src/`):**
   - **Thanh tiêu đề hợp nhất (`42px`, frameless — `src/render/header.ts`, `src-tauri/src/webview_host.rs`):** Loại bỏ double-titlebar Windows bằng cửa sổ không viền kèm bóng đổ (`decorations: false`, `shadow: true`), kéo thả trực tiếp & nhấn đúp phóng to, nút thu/hiện cột hội thoại, trạng thái trực tuyến, chọn 3 chủ đề (`Obsidian Carbon`, `Midnight Slate`, `Daylight Porcelain`), cấu hình âm thanh Web Audio êm dịu (`src/sound.ts`: `sine` thuần `196–587 Hz` qua `DynamicsCompressorNode` + bộ lọc thông thấp `1150 Hz`), dropdown đa tài khoản, nút **`+ Thêm tài khoản`** và cụm nút cửa sổ (`—`, `□/❐`, `×`).
   - **Space Rail (`62px`) & Cột hội thoại (`320px`):** Nút `44px` giữ huy hiệu **`99+`** gọn trong rail, thanh chỉ báo trượt GPU (`syncSpaceRailInPlace`), tab lọc gạch chân trượt (`syncFilterPillsInPlace`), thư mục Telegram (`fetchChatFolders`) + Lưu trữ, thu gọn sidebar mượt (`Ctrl+\`) kèm nút khôi phục nhanh ngay trên tiêu đề khung chat, tìm kiếm cố định (`Ctrl+K`), ảnh đại diện thật và chỉ báo đang soạn tin theo thời gian thực.

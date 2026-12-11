@@ -389,21 +389,6 @@ export function dismissToast() {
   }, 190);
 }
 
-export function pauseToastTimer() {
-  if (toastTimer !== null) {
-    window.clearTimeout(toastTimer);
-    toastTimer = null;
-  }
-}
-
-export function resumeToastTimer() {
-  if (!state.toast || state.toastLeaving || toastTimer !== null) return;
-  toastTimer = window.setTimeout(() => {
-    toastTimer = null;
-    dismissToast();
-  }, 800);
-}
-
 export function showToast(msg: string, opts?: { kind?: ToastKind; durationMs?: number }) {
   clearToastTimers();
   state.toast = msg;
@@ -543,6 +528,18 @@ function conversationMatchesQuery(c: Conversation, rawQ: string, cleanQ: string)
   if (check(c.lastMessageSender)) return true;
   const acc = accountById(c.accountId);
   if (check(acc?.label)) return true;
+  if (
+    (acc?.externalUserId && c.peerId === acc.externalUserId) ||
+    (acc?.cloudPeerId && c.peerId === acc.cloudPeerId)
+  ) {
+    const aliases =
+      c.platform === "telegram"
+        ? "saved messages tin nhắn đã lưu save document"
+        : "cloud của tôi my documents my document my cloud truyền file";
+    if (aliases.includes(rawQ) || (hasDistinctClean && aliases.includes(cleanQ))) {
+      return true;
+    }
+  }
   if (c.tags && c.tags.length > 0) {
     for (let i = 0; i < c.tags.length; i++) {
       if (check(c.tags[i])) return true;

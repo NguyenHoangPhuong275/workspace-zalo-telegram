@@ -260,6 +260,39 @@ export function isZaloRecallPayload(data) {
   return Boolean(raw && typeof raw === "object" && Object.prototype.hasOwnProperty.call(raw, "deleteMsg"));
 }
 
+export function extractZaloDeleteIds(data) {
+  if (!data || typeof data !== "object") return [];
+  const isDeleteType = String(data.msgType || "").toLowerCase() === "chat.delete";
+  const items = Array.isArray(data.content)
+    ? data.content
+    : data.content && typeof data.content === "object"
+      ? [data.content]
+      : [];
+  const ids = [];
+  const pushId = (val) => {
+    if (val === null || val === undefined) return;
+    const s = String(val).trim();
+    if (s && s !== "0") ids.push(s);
+  };
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    pushId(item.globalDelMsgId);
+    pushId(item.clientDelMsgId);
+    if (isDeleteType) {
+      pushId(item.globalMsgId);
+      pushId(item.cliMsgId);
+      pushId(item.msgId);
+    }
+  }
+  return [...new Set(ids)];
+}
+
+export function isZaloDeletePayload(data) {
+  if (!data || typeof data !== "object") return false;
+  if (String(data.msgType || "").toLowerCase() === "chat.delete") return true;
+  return extractZaloDeleteIds(data).length > 0;
+}
+
 export function extractZaloMessagePayload(data) {
   if (isZaloRecallPayload(data)) {
     return {
@@ -268,6 +301,15 @@ export function extractZaloMessagePayload(data) {
       mediaUrl: null,
       fullMediaUrl: null,
       recalled: true,
+    };
+  }
+  if (isZaloDeletePayload(data)) {
+    return {
+      text: "",
+      mediaType: null,
+      mediaUrl: null,
+      fullMediaUrl: null,
+      deleted: true,
     };
   }
   const raw = data?.content;

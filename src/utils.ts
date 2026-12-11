@@ -62,6 +62,30 @@ const FULL_DATE_FMT_VI = new Intl.DateTimeFormat("vi-VN", {
 let cachedTodayStart = 0;
 let cachedTomorrowStart = 0;
 let cachedYesterdayStart = 0;
+const TIME_STR_CACHE = new Map<number, string>();
+const SHORT_DATE_CACHE = new Map<number, string>();
+const FULL_DATE_CACHE = new Map<number, string>();
+const FMT_CACHE_CAP = 512;
+
+function getCachedMinuteTime(ts: number): string {
+  const minKey = Math.floor(ts / 60_000);
+  const hit = TIME_STR_CACHE.get(minKey);
+  if (hit !== undefined) return hit;
+  if (TIME_STR_CACHE.size >= FMT_CACHE_CAP) TIME_STR_CACHE.clear();
+  const formatted = TIME_FMT_VI.format(ts);
+  TIME_STR_CACHE.set(minKey, formatted);
+  return formatted;
+}
+
+function getCachedDayStr(cache: Map<number, string>, fmt: Intl.DateTimeFormat, ts: number): string {
+  const dayKey = Math.floor((ts - cachedTodayStart) / 86_400_000);
+  const hit = cache.get(dayKey);
+  if (hit !== undefined) return hit;
+  if (cache.size >= FMT_CACHE_CAP) cache.clear();
+  const formatted = fmt.format(ts);
+  cache.set(dayKey, formatted);
+  return formatted;
+}
 
 function ensureDayBounds() {
   const nowMs = Date.now();
@@ -73,6 +97,8 @@ function ensureDayBounds() {
   cachedTodayStart = new Date(y, m, d).getTime();
   cachedTomorrowStart = new Date(y, m, d + 1).getTime();
   cachedYesterdayStart = new Date(y, m, d - 1).getTime();
+  SHORT_DATE_CACHE.clear();
+  FULL_DATE_CACHE.clear();
 }
 
 export function escapeHtml(text: string): string {
@@ -263,19 +289,24 @@ export function formatShortTime(ts: number): string {
   if (!ts) return "";
   ensureDayBounds();
   if (ts >= cachedTodayStart && ts < cachedTomorrowStart) {
-    return TIME_FMT_VI.format(ts);
+    return getCachedMinuteTime(ts);
   }
   if (ts >= cachedYesterdayStart && ts < cachedTodayStart) {
     return "Hôm qua";
   }
-  return SHORT_DATE_FMT_VI.format(ts);
+  return getCachedDayStr(SHORT_DATE_CACHE, SHORT_DATE_FMT_VI, ts);
+}
+
+export function formatMsgTime(ts: number): string {
+  if (!ts) return "";
+  return getCachedMinuteTime(ts);
 }
 
 export function formatDateHeading(ts: number): string {
   ensureDayBounds();
   if (ts >= cachedTodayStart && ts < cachedTomorrowStart) return "Hôm nay";
   if (ts >= cachedYesterdayStart && ts < cachedTodayStart) return "Hôm qua";
-  return FULL_DATE_FMT_VI.format(ts);
+  return getCachedDayStr(FULL_DATE_CACHE, FULL_DATE_FMT_VI, ts);
 }
 
 export function formatAccountStatus(status: string): string {

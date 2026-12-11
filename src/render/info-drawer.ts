@@ -2,7 +2,7 @@ import { ICONS } from "../icons";
 import { accountById, state } from "../state";
 import type { ChatInfoData, ChatMessage, Conversation, InfoDrawerTab, PinnedMessageItem } from "../types";
 import { escapeHtml, formatMembers, formatShortTime, isImageMedia, isVideoUrl } from "../utils";
-import { renderAvatarHtml } from "./avatar";
+import { detectSpecialSelfKind, renderAvatarHtml } from "./avatar";
 
 function extractUrlsFromText(text: string): string[] {
   const matches = String(text || "").match(/https?:\/\/[^\s<>"']+/gi);
@@ -174,10 +174,10 @@ export function renderInfoDrawerHtml(conv: Conversation | undefined): string {
     </div>
     <div class="info-drawer-scroll">
       <div class="info-profile-card">
-        ${renderAvatarHtml(conv.title, conv.avatar, conv.platform, { size: "lg", seed: conv.peerId, isOnline: Boolean(conv.isOnline) })}
+        ${renderAvatarHtml(conv.title, conv.avatar, conv.platform, { size: "lg", seed: conv.peerId, isOnline: Boolean(conv.isOnline), specialKind: detectSpecialSelfKind(conv, acc) })}
         <div class="info-profile-name">
           <span>${escapeHtml(conv.title)}</span>
-          ${conv.isVerified ? `<span class="verified-icon">${ICONS.verified}</span>` : ""}
+          ${conv.isVerified ? `<span class="verified-icon">${conv.platform === "zalo" ? ICONS.verifiedZalo : ICONS.verified}</span>` : ""}
           ${conv.isBot ? `<span class="bot-badge">BOT</span>` : ""}
         </div>
         <div class="info-profile-sub">

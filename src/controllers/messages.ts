@@ -2,6 +2,7 @@ import { bridgeCall, openExternalUrl, stageUploadFile, telegramApi } from "../ap
 import { canonicalReactionEmoji } from "../emoji";
 import {
   getActiveReplyKeyboard,
+  patchSingleMessageReactionInPlace,
   registerMessageIdRename,
   syncComposerControls,
 } from "../render/chat";
@@ -451,11 +452,14 @@ export async function handleToggleReaction(
   pendingReactions.add(lockKey);
 
   if (sourceEl) {
-    triggerTransientClass(sourceEl, "reaction-pop", 280);
+    triggerTransientClass(sourceEl, "reaction-pop", 190);
   }
   if (state.expandedReactionMsgId) {
+    const prevExpandedId = state.expandedReactionMsgId;
     state.expandedReactionMsgId = null;
-    scheduleRender({ chatMessages: true });
+    if (!patchSingleMessageReactionInPlace(conv, prevExpandedId, triggerTransientClass)) {
+      scheduleRender({ chatMessages: true });
+    }
   }
 
   soundEngine.play(currentlySelf ? "reaction_remove" : "reaction_add");
@@ -575,9 +579,14 @@ export async function handleMessageAction(
     case "toggle-more-reactions": {
       ev.stopPropagation();
       const msgId = target.dataset.msgId || "";
-      state.expandedReactionMsgId = state.expandedReactionMsgId === msgId ? null : msgId;
+      const prevExpanded = state.expandedReactionMsgId;
+      state.expandedReactionMsgId = prevExpanded === msgId ? null : msgId;
       ensureLibraryRequested(activeTelegramAccountId(), false);
-      scheduleRender({ chatMessages: true });
+      const conv = activeConversation();
+      const patchId = state.expandedReactionMsgId || prevExpanded || msgId;
+      if (!conv || !patchId || !patchSingleMessageReactionInPlace(conv, patchId, triggerTransientClass)) {
+        scheduleRender({ chatMessages: true });
+      }
       return true;
     }
     case "start-reply":
@@ -761,11 +770,15 @@ export async function handleMessageAction(
       const mid = target.dataset.msgId || "";
       if (!cid || !mid) return true;
       const hadHeaderMenus = state.accountMenuOpen || state.soundMenuOpen || state.themeMenuOpen;
-      const hadReactPop = Boolean(state.expandedReactionMsgId);
+      const prevReactPopId = state.expandedReactionMsgId;
       state.accountMenuOpen = false;
       state.soundMenuOpen = false;
       state.themeMenuOpen = false;
       state.expandedReactionMsgId = null;
+      const convForPop = prevReactPopId ? activeConversation() : undefined;
+      const patchedPop =
+        Boolean(prevReactPopId && convForPop) &&
+        patchSingleMessageReactionInPlace(convForPop!, prevReactPopId!, triggerTransientClass);
       const rect = target.getBoundingClientRect();
       state.contextMenu = {
         kind: "message",
@@ -774,7 +787,11 @@ export async function handleMessageAction(
         convId: cid,
         msgId: mid,
       };
-      scheduleRender({ contextMenu: true, header: hadHeaderMenus, chatMessages: hadReactPop });
+      scheduleRender({
+        contextMenu: true,
+        header: hadHeaderMenus,
+        chatMessages: Boolean(prevReactPopId && !patchedPop),
+      });
       return true;
     }
     case "start-edit-msg": {

@@ -79,7 +79,7 @@ export function renderSpaceRailHtml(): string {
       </button>
 
       <button class="space-btn zalo ${activeIdx === 1 ? "active" : ""}" data-action="set-rail-view" data-view="zalo" title="Hội thoại Zalo" aria-label="Hội thoại Zalo">
-        <span class="space-icon">${ICONS.zaloMark}</span>
+        <span class="space-icon">${ICONS.zaloRail}</span>
         <span class="space-badge zalo ${zaloUnread > 0 ? "" : "is-empty"}" data-badge-key="zalo">${zaloUnread > 0 ? formatBadge(zaloUnread) : ""}</span>
       </button>
 

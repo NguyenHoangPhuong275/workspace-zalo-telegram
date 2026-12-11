@@ -249,6 +249,7 @@ export interface PublicAccount {
   label: string;
   displayName: string;
   externalUserId: string;
+  cloudPeerId?: string;
   phone: string;
   avatar: string;
   status: AccountStatus;

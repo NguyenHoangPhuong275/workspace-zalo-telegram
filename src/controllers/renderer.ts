@@ -22,8 +22,6 @@ import {
   clearRegionHtml,
   compactFrontendMemory,
   filteredConversations,
-  pauseToastTimer,
-  resumeToastTimer,
   scheduleRender,
   setRegionHtml,
   state,
@@ -164,10 +162,6 @@ export function mountAppShell() {
     <div id="region-modal"></div>
     <div id="region-lightbox"></div>
   `;
-
-  const toastHost = document.getElementById("region-toast");
-  toastHost?.addEventListener("mouseenter", pauseToastTimer);
-  toastHost?.addEventListener("mouseleave", resumeToastTimer);
 
   // Passive, rAF-throttled scroll handlers to avoid layout thrashing on fast wheel/trackpad scroll
   const convList = document.getElementById("conv-list");
@@ -314,7 +308,7 @@ export function flushRender(flags: RenderFlags) {
       if (setRegionHtml("convList", convListEl, renderConversationListHtml(filtered))) {
         convListEl.scrollTop = prevTop;
         if (filterSwitched) {
-          triggerTransientClass(convListEl, "conv-list-enter", 240);
+          triggerTransientClass(convListEl, "conv-list-enter", 170);
         }
       }
     }
@@ -357,13 +351,22 @@ export function flushRender(flags: RenderFlags) {
       if (!shouldStick && !stageSwitched && prependHeight === null) {
         const containerTop = msgEl.getBoundingClientRect().top;
         const rows = msgEl.querySelectorAll<HTMLElement>(".msg-group-row[data-msg-id]");
-        for (let i = 0; i < rows.length; i++) {
-          const rect = rows[i].getBoundingClientRect();
+        let lo = 0;
+        let hi = rows.length - 1;
+        let hitIdx = -1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const rect = rows[mid].getBoundingClientRect();
           if (rect.bottom > containerTop) {
-            anchorRowId = rows[i].id;
+            hitIdx = mid;
             anchorBeforeTop = rect.top;
-            break;
+            hi = mid - 1;
+          } else {
+            lo = mid + 1;
           }
+        }
+        if (hitIdx !== -1) {
+          anchorRowId = rows[hitIdx].id;
         }
       }
 
@@ -385,7 +388,7 @@ export function flushRender(flags: RenderFlags) {
           msgEl.scrollTop = prevScrollTop;
         }
         if (stageSwitched) {
-          triggerTransientClass(msgEl, "chat-stage-enter", 260);
+          triggerTransientClass(msgEl, "chat-stage-enter", 190);
         }
       } else if (res.mode === "append") {
         if (shouldStick || res.appendedSelf) {

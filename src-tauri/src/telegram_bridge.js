@@ -503,10 +503,11 @@
   }
 
   function buildConversationBase(peerId, c, u, fallbackTitle) {
+    const isSavedSelf = Boolean(selfUserId && String(peerId) === String(selfUserId));
     return {
       peerId,
       threadType: mapThreadType(c || { id: peerId, type: 'chatTypePrivate' }),
-      title: (c && c.title) || (u ? userDisplayName(u) : fallbackTitle || peerId),
+      title: isSavedSelf ? 'Saved Messages' : (c && c.title) || (u ? userDisplayName(u) : fallbackTitle || peerId),
       username: extractUsername(c, u),
       isBot: isBotPeer(u),
       avatar: avatarUrlById.get(peerId) || '',
@@ -3465,6 +3466,14 @@
           const globIds = Array.isArray(sr.globalResultIds) ? sr.globalResultIds : [];
           for (let i = 0; i < accIds.length; i++) addId(accIds[i], false);
           for (let i = 0; i < globIds.length; i++) addId(globIds[i], true);
+        }
+
+        if (
+          selfUserId &&
+          /saved|save\s*doc|đã\s*lưu/i.test(q) &&
+          !seenIds.has(String(selfUserId))
+        ) {
+          addId(String(selfUserId), false);
         }
 
         const results = [];

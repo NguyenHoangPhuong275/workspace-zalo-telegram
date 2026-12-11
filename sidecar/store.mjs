@@ -853,6 +853,7 @@ export class UnifiedStore {
       label: acc.label || acc.displayName || acc.id,
       displayName: acc.displayName || acc.label || acc.id,
       externalUserId: acc.externalUserId || "",
+      cloudPeerId: acc.cloudPeerId || "",
       phone: acc.phone || "",
       avatar: acc.avatar || "",
       status: acc.status || "offline",
@@ -1033,6 +1034,23 @@ export class UnifiedStore {
 
   getConversation(convId) {
     return this.state.conversations[convId] || null;
+  }
+
+  removeEmptyConversation(convId) {
+    const existing = this.state.conversations[convId];
+    if (!existing) return false;
+    if ((this.state.messages[convId] || []).length > 0) return false;
+    delete this.state.conversations[convId];
+    delete this.state.messages[convId];
+    this._sortedConvsCache = null;
+    const convIds = this._convIdsByAccount.get(existing.accountId);
+    if (convIds && convIds.delete(convId)) {
+      const stats = this._ensureAccountStats(existing.accountId);
+      stats.conversationCount = Math.max(0, stats.conversationCount - 1);
+      stats.unreadTotal = Math.max(0, stats.unreadTotal - convUnreadContribution(existing));
+    }
+    this.scheduleSave();
+    return true;
   }
 
   listConversations() {

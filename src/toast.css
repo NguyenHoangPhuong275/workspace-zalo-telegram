@@ -136,10 +136,6 @@ body {
   pointer-events: none;
 }
 
-.toast-stack:hover .toast-progress {
-  animation-play-state: paused;
-}
-
 @keyframes toastProgress {
   from {
     transform: scaleX(1);

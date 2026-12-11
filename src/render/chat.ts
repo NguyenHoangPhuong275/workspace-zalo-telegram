@@ -19,19 +19,14 @@ import type {
 import {
   escapeHtml,
   formatDateHeading,
+  formatMsgTime,
   formatMembers,
   isAudioUrl,
   isImageMedia,
   isVideoUrl,
   renderFormattedMessageText,
 } from "../utils";
-import { renderAvatarHtml } from "./avatar";
-
-const MSG_TIME_FMT = new Intl.DateTimeFormat("vi-VN", {
-  hour: "2-digit",
-  minute: "2-digit",
-  hour12: false,
-});
+import { detectSpecialSelfKind, renderAvatarHtml } from "./avatar";
 
 const ZALO_REACTIONS = ["❤", "👍", "🤣", "😮", "😢", "😠", "🔥", "😘", "👌", "🥰"];
 
@@ -67,11 +62,17 @@ function renderMessageTicks(status: string): string {
   return `<span class="tick sent" title="Đã gửi">${ICONS.check}</span>`;
 }
 
+const freeReactionsCache = new WeakMap<object, string[]>();
+
 function getAllReactionsForConv(conv: Conversation): string[] {
   if (conv.platform === "telegram") {
     const lib = getLibraryForAccount(conv.accountId);
     if (lib && lib.availableReactions.length > 0) {
-      const free = lib.availableReactions.filter((r) => !r.isPremium).map((r) => r.emoji);
+      let free = freeReactionsCache.get(lib.availableReactions);
+      if (!free) {
+        free = lib.availableReactions.filter((r) => !r.isPremium).map((r) => r.emoji);
+        freeReactionsCache.set(lib.availableReactions, free);
+      }
       if (free.length > 0) return free;
     }
     return FALLBACK_TELEGRAM_REACTIONS;
@@ -153,15 +154,40 @@ function renderInlineKeyboardHtml(msgId: string, rows?: InlineButtonItem[][]): s
 }
 
 export function syncComposerControls(textarea: HTMLTextAreaElement) {
-  textarea.style.height = "auto";
-  const nextHeight = Math.min(136, Math.max(34, textarea.scrollHeight));
-  textarea.style.height = `${nextHeight}px`;
-  textarea.style.overflowY = textarea.scrollHeight > 136 ? "auto" : "hidden";
+  const val = textarea.value;
+  const len = val.length;
+  const prevLen = Number(textarea.dataset.prevLen || -1);
+  const prevH = Number(textarea.dataset.prevH || 34);
+  const prevOverflow = textarea.dataset.prevOv || "hidden";
+
+  let nextHeight = 34;
+  let nextOverflow = "hidden";
+  if (len > 0) {
+    // Only reset height to "auto" when shrinking or shedding newlines; growing reads scrollHeight directly
+    if (len < prevLen || (prevH > 34 && val.indexOf("\n") === -1)) {
+      textarea.style.height = "auto";
+    }
+    const scH = textarea.scrollHeight;
+    nextHeight = Math.min(136, Math.max(34, scH));
+    nextOverflow = scH > 136 ? "auto" : "hidden";
+  }
+
+  if (nextHeight !== prevH || !textarea.style.height) {
+    textarea.style.height = `${nextHeight}px`;
+    textarea.dataset.prevH = String(nextHeight);
+  }
+  if (nextOverflow !== prevOverflow) {
+    textarea.style.overflowY = nextOverflow;
+    textarea.dataset.prevOv = nextOverflow;
+  }
+  textarea.dataset.prevLen = String(len);
+
   const convId = state.selectedConvId;
   const hasAtt = Boolean(convId && state.attachmentByConv[convId]);
   const sendBtn = document.getElementById("btn-send-msg") as HTMLButtonElement | null;
   if (sendBtn) {
-    sendBtn.disabled = state.sendingMessage || (!textarea.value.trim() && !hasAtt);
+    const nextDisabled = state.sendingMessage || (!val.trim() && !hasAtt);
+    if (sendBtn.disabled !== nextDisabled) sendBtn.disabled = nextDisabled;
   }
 }
 
@@ -335,12 +361,12 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
     <div class="chat-header-main">
       <div class="chat-header-left">
         ${restoreSidebarBtn}
-        ${renderAvatarHtml(conv.title, conv.avatar, conv.platform, { size: "md", seed: conv.peerId, isOnline: Boolean(conv.isOnline) })}
+        ${renderAvatarHtml(conv.title, conv.avatar, conv.platform, { size: "md", seed: conv.peerId, isOnline: Boolean(conv.isOnline), specialKind: detectSpecialSelfKind(conv, acc) })}
         <div class="chat-header-meta">
           <div class="chat-header-title-row">
             <span class="chat-header-title">${escapeHtml(conv.title)}</span>
             ${conv.isBot ? `<span class="bot-tag">BOT</span>` : ""}
-            ${conv.isVerified ? `<span class="verified-badge" title="Đã xác minh">${ICONS.verified}</span>` : ""}
+            ${conv.isVerified ? `<span class="verified-badge" title="Đã xác minh">${conv.platform === "zalo" ? ICONS.verifiedZalo : ICONS.verified}</span>` : ""}
             ${conv.isMuted ? `<span class="conv-muted-icon" title="Đã tắt thông báo">${ICONS.muted}</span>` : ""}
           </div>
           <div class="chat-header-sub">
@@ -417,22 +443,50 @@ function renderReactionsInnerHtml(
     .join("")}</div>`;
 }
 
+interface PreparedReactionCell {
+  canon: string;
+  escCanon: string;
+  display: string;
+}
+const preparedReactionListCache = new WeakMap<string[], PreparedReactionCell[]>();
+
+function getPreparedReactionCells(allReactions: string[]): PreparedReactionCell[] {
+  let cached = preparedReactionListCache.get(allReactions);
+  if (!cached) {
+    cached = allReactions.map((em) => {
+      const canon = canonicalReactionEmoji(em);
+      return {
+        canon,
+        escCanon: escapeHtml(canon),
+        display: displayReactionEmoji(em),
+      };
+    });
+    preparedReactionListCache.set(allReactions, cached);
+  }
+  return cached;
+}
+
 function renderMoreReactionsPopoverHtml(
   safeMsgId: string,
   safeCliId: string,
   reactions: MessageReaction[],
   allReactions: string[]
 ): string {
-  const selfEmojis = new Set(
-    reactions.filter((r) => r.isSelf).map((r) => canonicalReactionEmoji(r.emoji))
-  );
-  return `<div class="reaction-more-popover" id="reaction-more-popover">${allReactions
-    .map((em) => {
-      const canon = canonicalReactionEmoji(em);
-      const active = selfEmojis.has(canon);
-      return `<button class="reaction-more-cell ${active ? "self" : ""}" data-action="toggle-reaction" data-msg-id="${safeMsgId}" data-cli-msg-id="${safeCliId}" data-emoji="${escapeHtml(canon)}" data-is-self="${active ? "1" : "0"}">${displayReactionEmoji(em)}</button>`;
-    })
-    .join("")}</div>`;
+  let selfEmojis: Set<string> | null = null;
+  for (let i = 0; i < reactions.length; i++) {
+    if (reactions[i].isSelf) {
+      if (!selfEmojis) selfEmojis = new Set<string>();
+      selfEmojis.add(canonicalReactionEmoji(reactions[i].emoji));
+    }
+  }
+  const cells = getPreparedReactionCells(allReactions);
+  const parts = new Array<string>(cells.length);
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    const active = selfEmojis ? selfEmojis.has(c.canon) : false;
+    parts[i] = `<button class="reaction-more-cell ${active ? "self" : ""}" data-action="toggle-reaction" data-msg-id="${safeMsgId}" data-cli-msg-id="${safeCliId}" data-emoji="${c.escCanon}" data-is-self="${active ? "1" : "0"}">${c.display}</button>`;
+  }
+  return `<div class="reaction-more-popover" id="reaction-more-popover">${parts.join("")}</div>`;
 }
 
 function renderAvatarSlotInner(
@@ -449,7 +503,7 @@ function renderAvatarSlotInner(
 }
 
 function renderMessageMetaInnerHtml(m: ChatMessage): string {
-  const timeStr = MSG_TIME_FMT.format(m.timestamp);
+  const timeStr = formatMsgTime(m.timestamp);
   const edited = Boolean(m.isEdited || m.edited);
   const recalled = isRecalledMessage(m);
   return `${edited && !recalled ? `<span class="msg-edited-tag">đã sửa</span>` : ""}<span>${timeStr}</span>${m.isSelf && !recalled ? renderMessageTicks(m.status) : ""}`;
@@ -596,6 +650,8 @@ export function resetMessageReconciler() {
   pendingIdRenames.clear();
 }
 
+const EMPTY_REACT_COUNTS = new Map<string, number>();
+
 function computeRowSnapshot(
   m: ChatMessage,
   dateHeading: string,
@@ -605,13 +661,16 @@ function computeRowSnapshot(
   const recalled = isRecalledMessage(m);
   const inlineRows = m.inlineButtons || m.inlineKeyboard || [];
   const reactions = m.reactions || [];
-  const reactCounts = new Map<string, number>();
+  let reactCounts = EMPTY_REACT_COUNTS;
   let reactSig = "";
-  for (let i = 0; i < reactions.length; i++) {
-    const r = reactions[i];
-    const canon = canonicalReactionEmoji(r.emoji);
-    reactCounts.set(canon, r.count);
-    reactSig += `${canon}:${r.count}:${r.isSelf ? 1 : 0};`;
+  if (reactions.length > 0) {
+    reactCounts = new Map<string, number>();
+    for (let i = 0; i < reactions.length; i++) {
+      const r = reactions[i];
+      const canon = canonicalReactionEmoji(r.emoji);
+      reactCounts.set(canon, r.count);
+      reactSig += `${canon}:${r.count}:${r.isSelf ? 1 : 0};`;
+    }
   }
   const kbSig =
     inlineRows.length > 0
@@ -649,7 +708,7 @@ function computeRowSnapshot(
     popoverOpen: state.expandedReactionMsgId === m.id,
     avatarSig: `${m.senderAvatar || ""}|${m.senderName || ""}`,
     edited: Boolean(m.isEdited || m.edited),
-    timeStr: MSG_TIME_FMT.format(m.timestamp),
+    timeStr: formatMsgTime(m.timestamp),
   };
 }
 
@@ -1217,7 +1276,7 @@ export function reconcileChatMessages(
         else container.appendChild(rowEl);
 
         if (enterSet.has(id) || !anchorEl) {
-          onAnimate(rowEl, "msg-enter", 300);
+          onAnimate(rowEl, "msg-enter", 180);
         }
         appendedIds.push(id);
         if (m.isSelf) appendedSelf = true;
@@ -1238,6 +1297,49 @@ export function reconcileChatMessages(
     appendedIncomingCount: 0,
     appendedSelf: false,
   };
+}
+
+/**
+ * Patches a single message row's reaction pills and/or expanded reaction popover in O(1)
+ * without scanning or re-snapshotting the rest of the conversation list in DOM.
+ */
+export function patchSingleMessageReactionInPlace(
+  conv: Conversation,
+  msgId: string,
+  onAnimate: (el: HTMLElement | null, cls: string, durationMs: number) => void
+): boolean {
+  if (!reconcilerState || reconcilerState.convId !== conv.id) return false;
+  const row = document.getElementById(`msg-row-${msgId}`);
+  if (!row) return false;
+  const msgs = state.messagesByConv[conv.id] || [];
+  const msg = msgs.find((x) => x.id === msgId);
+  const prevSnap = reconcilerState.snapshots.get(msgId);
+  if (!msg || !prevSnap) return false;
+
+  // Close any other currently open popover in O(1) snapshot scan or DOM query
+  const prevPopRow = document.querySelector<HTMLElement>(".msg-group-row.reaction-popover-open");
+  if (prevPopRow && prevPopRow !== row) {
+    const prevId = prevPopRow.dataset.msgId;
+    prevPopRow.classList.remove("reaction-popover-open");
+    const prevSlot = prevPopRow.querySelector<HTMLElement>(".msg-popover-slot");
+    if (prevSlot) prevSlot.innerHTML = "";
+    if (prevId) {
+      const ps = reconcilerState.snapshots.get(prevId);
+      if (ps) ps.popoverOpen = false;
+    }
+  }
+
+  const nextSnap = computeRowSnapshot(
+    msg,
+    prevSnap.dateHeading,
+    prevSnap.isGroupStart,
+    prevSnap.isGroupEnd
+  );
+  const allReactions = getAllReactionsForConv(conv);
+  const isGroupLike = conv.threadType !== "user";
+  patchMessageRowInPlace(row, conv, msg, prevSnap, nextSnap, isGroupLike, allReactions, onAnimate);
+  reconcilerState.snapshots.set(msgId, nextSnap);
+  return true;
 }
 
 /* ==================== TYPING DOCK, BOT POPOVERS & COMPOSER ==================== */

@@ -18,7 +18,12 @@ import {
   setBoundedMapEntry,
   toNonNegNumber,
 } from "./store.mjs";
-import { imageMetadataGetter, parseImageDimensions } from "./zalo-codec.mjs";
+import {
+  imageMetadataGetter,
+  parseImageDimensions,
+  isZaloDeletePayload,
+  extractZaloDeleteIds,
+} from "./zalo-codec.mjs";
 import { TelegramSyncController } from "./telegram.mjs";
 import {
   ZaloAdapter,
@@ -2500,6 +2505,186 @@ test("ZaloAdapter compactCaches trims rawMessages & stale typing tracking cleanl
     assert.equal(zalo.rawMessages.size, 120);
     assert.equal(zalo.lastTypingSentAt.has("z1:p1"), false);
     assert.equal(zalo.lastTypingSentAt.has("z1:p2"), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ZaloAdapter processes chat.delete tombstones without inserting [attachment] and blocks replay resurrection", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const zalo = new ZaloAdapter(store, (event, payload) => events.push({ event, payload }));
+    const accountId = "zalo_del";
+    const ownId = "1790132988300243903";
+    const cloudPeerId = "374307305776891993";
+
+    store.upsertAccount({
+      id: accountId,
+      platform: "zalo",
+      externalUserId: ownId,
+      cloudPeerId,
+      displayName: "Hoàng Phương",
+      status: "online",
+    });
+    const conv = store.upsertConversation({
+      accountId,
+      platform: "zalo",
+      peerId: cloudPeerId,
+      threadType: "user",
+      title: "Cloud của tôi",
+    });
+
+    const deletePayload = {
+      msgId: "8585824677506",
+      cliMsgId: "1796964405826",
+      msgType: "chat.delete",
+      uidFrom: ownId,
+      idTo: cloudPeerId,
+      content: [
+        {
+          type: 1,
+          actionType: 0,
+          uidFrom: ownId,
+          uidTo: cloudPeerId,
+          clientDelMsgId: 1796963290172,
+          globalDelMsgId: 8585746215125,
+          destId: cloudPeerId,
+        },
+      ],
+    };
+
+    assert.equal(isZaloDeletePayload(deletePayload), true);
+    assert.deepEqual(extractZaloDeleteIds(deletePayload), ["8585746215125", "1796963290172"]);
+    assert.deepEqual(extractZaloMessagePayload(deletePayload), {
+      text: "",
+      mediaType: null,
+      mediaUrl: null,
+      fullMediaUrl: null,
+      deleted: true,
+    });
+
+    // Seed original message + legacy pre-fix [attachment] tombstone from disk
+    store.appendMessage({
+      id: "8585746215125",
+      cliMsgId: "1796963290172",
+      accountId,
+      platform: "zalo",
+      peerId: cloudPeerId,
+      threadType: "user",
+      senderId: ownId,
+      isSelf: true,
+      text: "ZTChat v1.4 Cloud Test",
+      timestamp: 1796963297883,
+    });
+    store.appendMessage({
+      id: "8585824677506",
+      cliMsgId: "1796964405826",
+      accountId,
+      platform: "zalo",
+      peerId: cloudPeerId,
+      threadType: "user",
+      senderId: ownId,
+      isSelf: true,
+      text: "[attachment]",
+      mediaType: "attachment",
+      timestamp: 1796964413574,
+    });
+
+    const listener = new EventEmitter();
+    listener.requestOldMessages = () => {};
+    listener.requestOldReactions = () => {};
+    listener.start = () => {};
+    listener.stop = () => {};
+    const api = {
+      listener,
+      deleteMessage: async () => ({ status: 0 }),
+    };
+    zalo.clients.set(accountId, { api, ownId });
+    zalo._attachListener(accountId, api, ownId);
+
+    // 1. Live WebSocket chat.delete cleans both the deleted target and any stored tombstone
+    events.length = 0;
+    listener.emit("message", {
+      type: ThreadType.User,
+      threadId: cloudPeerId,
+      isSelf: true,
+      data: deletePayload,
+    });
+    assert.deepEqual(store.getMessages(conv.id), []);
+    assert.equal(store.getConversation(conv.id).lastMessageText, "");
+    assert.ok(events.some((e) => e.event === "messages_updated" && e.payload.convId === conv.id && e.payload.messages.length === 0));
+
+    // 2. old_messages replay containing BOTH deleted message and chat.delete NEVER resurrects [attachment] or test msg
+    events.length = 0;
+    listener.emit("old_messages", [
+      {
+        type: ThreadType.User,
+        threadId: cloudPeerId,
+        isSelf: true,
+        data: {
+          msgId: "8585746215125",
+          cliMsgId: "1796963290172",
+          msgType: "webchat",
+          uidFrom: ownId,
+          idTo: cloudPeerId,
+          ts: "1796963297883",
+          content: "ZTChat v1.4 Cloud Test",
+        },
+      },
+      {
+        type: ThreadType.User,
+        threadId: cloudPeerId,
+        isSelf: true,
+        data: deletePayload,
+      },
+    ]);
+    assert.deepEqual(store.getMessages(conv.id), []);
+    assert.equal(store.getConversation(conv.id).lastMessageText, "");
+
+    // 3. Even a clean session seeing [message, chat.delete] in a single old_messages batch ends completely empty
+    const dir2 = makeTempDir();
+    try {
+      const store2 = new UnifiedStore(dir2);
+      const zalo2 = new ZaloAdapter(store2, () => {});
+      store2.upsertAccount({ id: "z2", platform: "zalo", externalUserId: ownId, cloudPeerId, status: "online" });
+      const conv2 = store2.upsertConversation({ accountId: "z2", platform: "zalo", peerId: cloudPeerId, threadType: "user", title: "Cloud của tôi" });
+      const listener2 = new EventEmitter();
+      listener2.start = () => {};
+      listener2.stop = () => {};
+      zalo2.clients.set("z2", { api: { listener: listener2 }, ownId });
+      zalo2._attachListener("z2", { listener: listener2 }, ownId);
+      listener2.emit("old_messages", [
+        {
+          type: ThreadType.User,
+          threadId: cloudPeerId,
+          isSelf: true,
+          data: {
+            msgId: "8585746215125",
+            cliMsgId: "1796963290172",
+            msgType: "webchat",
+            uidFrom: ownId,
+            idTo: cloudPeerId,
+            ts: "1796963297883",
+            content: "ZTChat v1.4 Cloud Test",
+          },
+        },
+        {
+          type: ThreadType.User,
+          threadId: cloudPeerId,
+          isSelf: true,
+          data: deletePayload,
+        },
+      ]);
+      assert.deepEqual(store2.getMessages(conv2.id), []);
+      assert.equal(store2.getConversation(conv2.id).lastMessageText, "");
+      await zalo2.disconnectAccount("z2", { purgeCaches: true });
+    } finally {
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+
+    await zalo.disconnectAccount(accountId, { purgeCaches: true });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

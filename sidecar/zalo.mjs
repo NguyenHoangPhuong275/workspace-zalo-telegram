@@ -14,6 +14,8 @@ import {
   extractZaloMessagePayload,
   imageMetadataGetter,
   isZaloRecallPayload,
+  isZaloDeletePayload,
+  extractZaloDeleteIds,
   zaloIconToEmoji,
 } from "./zalo-codec.mjs";
 import {
@@ -98,6 +100,7 @@ export class ZaloAdapter {
     this.disconnectedAccounts = new Set(); // accountId
     this.typingExpiryTimers = new Map(); // `${convId}::${senderId}` -> { timer, lastEmitAt }
     this.lastTypingSentAt = new Map(); // `${accountId}:${peerId}` -> epoch ms
+    this.deletedIdsByAccount = new Map(); // accountId -> Set<string>
   }
 
   _createZaloInstance() {
@@ -198,6 +201,7 @@ export class ZaloAdapter {
 
   _purgeAccountCaches(accountId) {
     this._clearAccountRuntimeTimers(accountId);
+    this.deletedIdsByAccount.delete(accountId);
     const prefix = `${accountId}:`;
     for (const map of [this.avatarByPeer, this.nameByUid, this.rawMessages]) {
       for (const key of [...map.keys()]) {
@@ -431,6 +435,8 @@ export class ZaloAdapter {
 
   async _finalizeApi(api, credentials, label, scannedInfo, forcedAccountId = null) {
     const ownId = String(api.getOwnId());
+    const ctx = typeof api.getContext === "function" ? api.getContext() : null;
+    const cloudPeerId = String(ctx?.loginInfo?.send2me_id || "").trim();
     const accountId = forcedAccountId || `zalo_${ownId}`;
 
     if (forcedAccountId && !this.store.getAccount(forcedAccountId)) {
@@ -471,6 +477,7 @@ export class ZaloAdapter {
       label: label?.trim() || displayName,
       displayName,
       externalUserId: ownId,
+      cloudPeerId,
       phone,
       avatar,
       status: "online",
@@ -479,7 +486,7 @@ export class ZaloAdapter {
       lastSyncAt: Date.now(),
     });
 
-    this.clients.set(accountId, { api, ownId });
+    this.clients.set(accountId, { api, ownId, cloudPeerId });
     this._attachListener(accountId, api, ownId);
     this.emitEvent("account_updated", pub);
 
@@ -526,6 +533,73 @@ export class ZaloAdapter {
       this._emitConversationsUpdated(accountId);
     }
     return recalled.map((r) => r.convId);
+  }
+
+  _recordDeletedIds(accountId, rawIds) {
+    const clean = toArray(rawIds).map(String).filter((s) => s && s !== "0");
+    if (!accountId || clean.length === 0) return [];
+    let set = this.deletedIdsByAccount.get(accountId);
+    if (!set) {
+      set = new Set();
+      this.deletedIdsByAccount.set(accountId, set);
+    }
+    for (const id of clean) {
+      if (set.has(id)) set.delete(id);
+      set.add(id);
+    }
+    while (set.size > 2000) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+    return clean;
+  }
+
+  _hasDeletedId(accountId, ...ids) {
+    const set = this.deletedIdsByAccount.get(accountId);
+    if (!set || set.size === 0) return false;
+    for (const id of ids) {
+      const s = id ? String(id) : "";
+      if (s && s !== "0" && set.has(s)) return true;
+    }
+    return false;
+  }
+
+  _applyDelete(accountId, peerId, rawIds, { isBatch = false } = {}) {
+    const ids = this._recordDeletedIds(accountId, rawIds);
+    if (ids.length === 0) return [];
+    const pinnedBeforeByConv = new Map();
+    if (!isBatch) {
+      const candidates = peerId
+        ? [this.store.makeConvId(accountId, peerId)]
+        : [...new Set(ids)]; // store checks all convs for account when peerId is falsy
+      if (peerId) {
+        for (const cid of candidates) {
+          pinnedBeforeByConv.set(cid, this.store.getPinnedMessages(cid).length);
+        }
+      }
+    }
+    const affected = this.store.deleteMessages(accountId, peerId, ids);
+    for (const affectedCid of affected) {
+      for (const id of ids) {
+        this.rawMessages.delete(`${affectedCid}:${id}`);
+      }
+      if (!isBatch) {
+        this.emitEvent("messages_updated", {
+          convId: affectedCid,
+          messages: this.store.getMessages(affectedCid),
+        });
+        const nextPinned = this.store.getPinnedMessages(affectedCid);
+        const prevPinnedLen = pinnedBeforeByConv.get(affectedCid);
+        if (prevPinnedLen === undefined || nextPinned.length !== prevPinnedLen) {
+          this.emitEvent("pinned_messages_updated", { convId: affectedCid, pinned: nextPinned });
+        }
+      }
+    }
+    if (!isBatch && affected.length > 0) {
+      this._emitConversationsUpdated(accountId);
+    }
+    return affected;
   }
 
   _clearTypingTimer(convId, senderId) {
@@ -597,6 +671,19 @@ export class ZaloAdapter {
 
         const convId = this.store.makeConvId(accountId, peerId);
 
+        // Handle delete-for-me / chat.delete tombstones that Zalo emits in live/old_messages streams
+        if (isZaloDeletePayload(data)) {
+          const deleteIds = [
+            ...extractZaloDeleteIds(data),
+            data?.msgId ? String(data.msgId) : "",
+            data?.realMsgId && String(data.realMsgId) !== "0" ? String(data.realMsgId) : "",
+          ];
+          this._applyDelete(accountId, peerId, deleteIds, { isBatch });
+          return convId;
+        }
+        if (this._hasDeletedId(accountId, data?.msgId, data?.cliMsgId, data?.realMsgId)) {
+          return null;
+        }
         // Handle recalled/undo payloads that Zalo may replay inside old_messages or message streams
         if (isZaloRecallPayload(data)) {
           const recallIds = [data.content?.globalMsgId, data.content?.cliMsgId, data.realMsgId];
@@ -995,7 +1082,32 @@ export class ZaloAdapter {
   }
 
   async _runSyncAccount(accountId) {
-    const { api } = this._requireClient(accountId, "Tài khoản Zalo chưa kết nối.");
+    const client = this._requireClient(accountId, "Tài khoản Zalo chưa kết nối.");
+    const { api, ownId } = client;
+    const ctx = typeof api.getContext === "function" ? api.getContext() : null;
+    const cloudPeerId = String(client.cloudPeerId || ctx?.loginInfo?.send2me_id || "").trim();
+
+    if (ownId && cloudPeerId && cloudPeerId !== ownId) {
+      this.store.removeEmptyConversation(this.store.makeConvId(accountId, ownId));
+    }
+
+    const targetSelfPeer = cloudPeerId || ownId;
+    if (targetSelfPeer) {
+      const existingSelf = this.store.getConversation(this.store.makeConvId(accountId, targetSelfPeer));
+      const preservedSelfTitle =
+        existingSelf?.title &&
+        existingSelf.title !== targetSelfPeer &&
+        /^(cloud của tôi|my documents|my cloud|truyền file)$/i.test(existingSelf.title)
+          ? existingSelf.title
+          : "Cloud của tôi";
+      this.store.upsertConversation({
+        accountId,
+        platform: "zalo",
+        peerId: targetSelfPeer,
+        threadType: "user",
+        title: preservedSelfTitle,
+      });
+    }
 
     try {
       const friends = await api.getAllFriends();
@@ -1373,26 +1485,7 @@ export class ZaloAdapter {
       return { ok: true, convId, recalled: true };
     }
 
-    if (sid) this.rawMessages.delete(`${convId}:${sid}`);
-    const pinnedLenBefore = this.store.getPinnedMessages(convId).length;
-    const affected = this.store.deleteMessages(
-      accountId,
-      peerId,
-      [msgId, cliMsgId, stored?.cliMsgId].filter(Boolean)
-    );
-    for (const affectedCid of affected) {
-      this.emitEvent("messages_updated", {
-        convId: affectedCid,
-        messages: this.store.getMessages(affectedCid),
-      });
-      const nextPinned = this.store.getPinnedMessages(affectedCid);
-      if (affectedCid === convId && nextPinned.length !== pinnedLenBefore) {
-        this.emitEvent("pinned_messages_updated", { convId: affectedCid, pinned: nextPinned });
-      }
-    }
-    if (affected.length > 0) {
-      this._emitConversationsUpdated(accountId);
-    }
+    this._applyDelete(accountId, peerId, [msgId, cliMsgId, stored?.cliMsgId], { isBatch: false });
     return { ok: true, convId };
   }
 
