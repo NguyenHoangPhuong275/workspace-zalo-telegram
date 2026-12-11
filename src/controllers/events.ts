@@ -347,6 +347,33 @@ export function bindEvents() {
   document.addEventListener("pointerdown", unlockAudio, { once: true, passive: true });
   document.addEventListener("keydown", unlockAudio, { once: true, passive: true });
 
+  document.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0 || ev.detail >= 2) return;
+    const raw = ev.target as HTMLElement | null;
+    const header = raw?.closest(".app-header");
+    if (!header) return;
+    if (raw?.closest("button, a, input, textarea, [data-action], .account-dropdown-menu, .sound-dropdown-menu, .theme-dropdown-menu")) {
+      return;
+    }
+    desktopApi.windowStartDrag().catch(() => {});
+  });
+
+  document.addEventListener("dblclick", (ev) => {
+    const raw = ev.target as HTMLElement | null;
+    const header = raw?.closest(".app-header");
+    if (!header) return;
+    if (raw?.closest("button, a, input, textarea, [data-action], .account-dropdown-menu, .sound-dropdown-menu, .theme-dropdown-menu")) {
+      return;
+    }
+    desktopApi
+      .windowToggleMaximize()
+      .then((max) => {
+        state.isMaximized = Boolean(max);
+        scheduleRender({ header: true });
+      })
+      .catch(() => {});
+  });
+
   window.addEventListener("resize", () => {
     if (state.contextMenu) {
       state.contextMenu = null;
@@ -423,6 +450,24 @@ export function bindEvents() {
     try {
       if (action === "dismiss-toast") {
         dismissToast();
+        return;
+      }
+      if (action === "win-minimize") {
+        desktopApi.windowMinimize().catch(() => {});
+        return;
+      }
+      if (action === "win-toggle-max") {
+        desktopApi
+          .windowToggleMaximize()
+          .then((max) => {
+            state.isMaximized = Boolean(max);
+            scheduleRender({ header: true });
+          })
+          .catch(() => {});
+        return;
+      }
+      if (action === "win-close") {
+        desktopApi.windowClose().catch(() => {});
         return;
       }
       if (action === "toggle-desktop-notifications") {

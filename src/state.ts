@@ -119,6 +119,7 @@ export interface AppState {
   closeToTray: boolean;
   desktopNotifications: boolean;
   bgSuspendedDom: boolean;
+  isMaximized: boolean;
   sidebarCollapsed: boolean;
   subFilter: ConvSubFilter;
   searchQuery: string;
@@ -214,6 +215,7 @@ export const state: AppState = {
   closeToTray: true,
   desktopNotifications: true,
   bgSuspendedDom: false,
+  isMaximized: false,
   sidebarCollapsed: false,
   subFilter: "all",
   searchQuery: "",
@@ -397,7 +399,7 @@ export function resumeToastTimer() {
   toastTimer = window.setTimeout(() => {
     toastTimer = null;
     dismissToast();
-  }, 1600);
+  }, 800);
 }
 
 export function showToast(msg: string, opts?: { kind?: ToastKind; durationMs?: number }) {
@@ -406,7 +408,7 @@ export function showToast(msg: string, opts?: { kind?: ToastKind; durationMs?: n
   state.toastKind = opts?.kind || "default";
   state.toastLeaving = false;
   scheduleRender({ toast: true });
-  const dur = opts?.durationMs ?? (state.toastKind === "bot" ? 3600 : 3200);
+  const dur = opts?.durationMs ?? (state.toastKind === "bot" ? 1800 : 1500);
   toastTimer = window.setTimeout(() => {
     toastTimer = null;
     dismissToast();

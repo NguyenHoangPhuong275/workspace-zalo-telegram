@@ -1,7 +1,8 @@
 use crate::config::{
     is_safe_external_url, is_safe_media_key, is_valid_webview_account_id, media_url_for_key,
     profile_id_for_account, read_env_var, write_cached_media, E2E_ACTION_ENV_VAR,
-    LEGACY_E2E_ACTION_ENV_VAR, MAX_MEDIA_BYTES, SHELL_WEBVIEW_LABEL, TOAST_WEBVIEW_LABEL,
+    LEGACY_E2E_ACTION_ENV_VAR, MAIN_WINDOW_LABEL, MAX_MEDIA_BYTES, SHELL_WEBVIEW_LABEL,
+    TOAST_WEBVIEW_LABEL,
 };
 use crate::notifications::{
     position_and_show_toast_window, DesktopToastPayload, NotificationCoordinator, ToastBootstrap,
@@ -783,6 +784,68 @@ pub async fn toast_quick_reply(
     }
     notif.clear_toast_for_conversation(&app, &conv_id);
     Ok(())
+}
+
+#[tauri::command]
+pub fn toast_dismiss_all(app: AppHandle, notif: State<'_, Arc<NotificationCoordinator>>) {
+    notif.clear_all_toasts(&app);
+}
+
+#[tauri::command]
+pub fn toast_disable_notifications(
+    app: AppHandle,
+    settings: State<'_, Arc<DesktopSettingsState>>,
+    notif: State<'_, Arc<NotificationCoordinator>>,
+) -> DesktopSettings {
+    let next = settings.update(None, Some(false), None);
+    if let Some(tray) = app.try_state::<Arc<TrayController>>() {
+        tray.sync_settings_checks(&next);
+    }
+    let _ = app.emit_to(SHELL_WEBVIEW_LABEL, "desktop-settings-updated", &next);
+    notif.clear_all_toasts(&app);
+    next
+}
+
+#[tauri::command]
+pub fn window_start_drag(app: AppHandle) {
+    if let Some(win) = app.get_window(MAIN_WINDOW_LABEL) {
+        let _ = win.start_dragging();
+    }
+}
+
+#[tauri::command]
+pub fn window_minimize(app: AppHandle) {
+    if let Some(win) = app.get_window(MAIN_WINDOW_LABEL) {
+        let _ = win.minimize();
+    }
+}
+
+#[tauri::command]
+pub fn window_toggle_maximize(app: AppHandle) -> bool {
+    let Some(win) = app.get_window(MAIN_WINDOW_LABEL) else {
+        return false;
+    };
+    let next = !win.is_maximized().unwrap_or(false);
+    if next {
+        let _ = win.maximize();
+    } else {
+        let _ = win.unmaximize();
+    }
+    win.is_maximized().unwrap_or(next)
+}
+
+#[tauri::command]
+pub fn window_is_maximized(app: AppHandle) -> bool {
+    app.get_window(MAIN_WINDOW_LABEL)
+        .and_then(|w| w.is_maximized().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub fn window_close(app: AppHandle) {
+    if let Some(win) = app.get_window(MAIN_WINDOW_LABEL) {
+        let _ = win.close();
+    }
 }
 
 #[tauri::command]

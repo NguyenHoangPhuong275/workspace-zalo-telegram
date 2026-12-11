@@ -30,6 +30,24 @@ async function bootstrapApp() {
     })
     .catch(() => {});
 
+  desktopApi
+    .windowIsMaximized()
+    .then((max) => {
+      if (state.isMaximized !== max) {
+        state.isMaximized = max;
+        scheduleRender({ header: true });
+      }
+    })
+    .catch(() => {});
+
+  await listen<boolean>("window:maximized", (ev) => {
+    const next = Boolean(ev.payload);
+    if (state.isMaximized !== next) {
+      state.isMaximized = next;
+      scheduleRender({ header: true });
+    }
+  });
+
   await listen<BridgePushEvent>("bridge:event", (ev) => {
     handleBridgeEvent(ev.payload);
   });

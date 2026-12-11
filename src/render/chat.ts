@@ -1,3 +1,4 @@
+import appIconUrl from "../assets/app-icon.png";
 import {
   FALLBACK_TELEGRAM_REACTIONS,
   QUICK_REACTIONS,
@@ -263,7 +264,10 @@ function renderChatBannersHtml(conv: Conversation): string {
         <button class="pinned-banner-body" data-action="cycle-pinned-msg" data-msg-id="${escapeHtml(cur.id)}">
           <span class="pinned-bar-accent"></span>
           <div class="pinned-bar-text" id="pinned-bar-text">
-            <div class="pinned-bar-label">Tin nhắn đã ghim${pinned.length > 1 ? ` #${idx + 1}/${pinned.length}` : ""}</div>
+            <div class="pinned-bar-label">
+              <span>Tin nhắn đã ghim</span>
+              ${pinned.length > 1 ? `<span class="pinned-count-pill">#${idx + 1}/${pinned.length}</span>` : ""}
+            </div>
             <div class="pinned-bar-snippet">${escapeHtml(cur.text || "[Tin nhắn]")}</div>
           </div>
         </button>
@@ -326,9 +330,14 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
           ? `<span id="chat-header-typing">${formatMembers(conv.membersCount)} ${conv.threadType === "channel" ? "người đăng ký" : "thành viên"}</span>`
           : `<span id="chat-header-typing">${conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân"}</span>`;
 
+  const restoreSidebarBtn = state.sidebarCollapsed
+    ? `<button class="chat-restore-sidebar-btn" data-action="toggle-sidebar" title="Hiện danh sách hội thoại (Ctrl+\\)">${ICONS.sidebarToggle}<span>Hội thoại</span></button>`
+    : "";
+
   return `
     <div class="chat-header-main">
       <div class="chat-header-left">
+        ${restoreSidebarBtn}
         ${renderAvatarHtml(conv.title, conv.avatar, conv.platform, { size: "md", seed: conv.peerId, isOnline: Boolean(conv.isOnline) })}
         <div class="chat-header-meta">
           <div class="chat-header-title-row">
@@ -929,11 +938,23 @@ export interface ReconcileMessagesResult {
 
 export function renderMessagesHtml(conv: Conversation | undefined): string {
   if (!conv) {
+    const noAccounts = state.accounts.length === 0;
     return `
       <div class="empty-chat-stage">
-        <div class="empty-chat-emblem">ZT</div>
+        <div class="empty-chat-emblem">
+          <img src="${appIconUrl}" alt="" width="34" height="34" draggable="false" />
+        </div>
         <div class="empty-chat-title">Không gian hội thoại hợp nhất</div>
-        <div class="empty-chat-sub">Chọn một cuộc trò chuyện bên trái để nhắn tin trực tiếp trên Zalo và Telegram.</div>
+        <div class="empty-chat-sub">${
+          noAccounts
+            ? "Kết nối tài khoản Zalo hoặc Telegram bằng mã QR để đồng bộ và nhắn tin tập trung."
+            : "Chọn một cuộc trò chuyện bên trái để nhắn tin trực tiếp trên Zalo và Telegram."
+        }</div>
+        ${
+          noAccounts
+            ? `<button class="btn-primary accent-telegram empty-chat-cta" data-action="open-add" data-platform="zalo">${ICONS.plus}<span>Thêm tài khoản ngay</span></button>`
+            : ""
+        }
         <div class="empty-chat-hints">
           <span class="empty-hint-chip"><kbd>Ctrl+K</kbd> Tìm nhanh</span>
           <span class="empty-hint-chip"><kbd>Ctrl+F</kbd> Tìm trong chat</span>

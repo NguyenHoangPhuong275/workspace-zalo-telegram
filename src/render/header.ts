@@ -38,10 +38,20 @@ export function renderHeaderBrandHtml(): string {
 
   return `
     <div class="brand-cluster">
-      <img class="brand-logo" src="${appIconUrl}" alt="" width="22" height="22" draggable="false" />
+      <button
+        class="header-icon-trigger header-sidebar-btn ${state.sidebarCollapsed ? "active" : ""}"
+        data-action="toggle-sidebar"
+        title="${state.sidebarCollapsed ? "Mở danh sách hội thoại (Ctrl+\\)" : "Thu gọn danh sách hội thoại (Ctrl+\\)"}"
+        aria-label="${state.sidebarCollapsed ? "Mở danh sách hội thoại" : "Thu gọn danh sách hội thoại"}"
+      >
+        ${ICONS.sidebarToggle}
+      </button>
+      <img class="brand-logo" src="${appIconUrl}" alt="" width="20" height="20" draggable="false" />
       <span class="brand-title">ZTChat</span>
-      <span class="brand-sep" aria-hidden="true">·</span>
-      <span class="brand-status ${onlineCount > 0 ? "online" : ""}" title="${onlineCount}/${total} tài khoản trực tuyến">${statusText}</span>
+      <span class="brand-status-pill ${onlineCount > 0 ? "online" : ""}" title="${onlineCount}/${total} tài khoản trực tuyến">
+        <span class="dot ${onlineCount > 0 ? "online" : total === 0 ? "offline" : "connecting"}"></span>
+        <span>${statusText}</span>
+      </span>
     </div>
   `;
 }
@@ -54,7 +64,7 @@ export function renderSpaceRailHtml(): string {
     ? -1
     : Math.max(0, RAIL_VIEWS.indexOf(state.railView));
   const toneClass = activeIdx >= 0 ? RAIL_VIEWS[activeIdx] : "none";
-  const indicatorY = activeIdx >= 0 ? activeIdx * 52 + 13 : 13;
+  const indicatorY = activeIdx >= 0 ? activeIdx * 50 + 12 : 12;
 
   return `
     <nav class="space-rail-top" aria-label="Không gian hộp thư">
@@ -123,7 +133,7 @@ export function syncSpaceRailInPlace(railEl: HTMLElement | null): boolean {
   if (indicator) {
     indicator.className = `space-rail-indicator ${activeIdx >= 0 ? RAIL_VIEWS[activeIdx] : "none"} ${activeIdx < 0 ? "hidden" : ""}`;
     if (activeIdx >= 0) {
-      indicator.style.transform = `translate3d(0, ${activeIdx * 52 + 13}px, 0)`;
+      indicator.style.transform = `translate3d(0, ${activeIdx * 50 + 12}px, 0)`;
     }
   }
 
@@ -287,9 +297,9 @@ function renderSoundMenuHtml(): string {
         />
         <div class="sound-label sound-section-label">Phong cách âm thanh</div>
         <div class="sound-theme-row">
-          <button class="sound-theme-chip ${s.theme === "glass" ? "active" : ""}" data-action="sound-set-theme" data-theme="glass">Telegram Glass</button>
-          <button class="sound-theme-chip ${s.theme === "crisp" ? "active" : ""}" data-action="sound-set-theme" data-theme="crisp">Zalo Crisp</button>
-          <button class="sound-theme-chip ${s.theme === "minimal" ? "active" : ""}" data-action="sound-set-theme" data-theme="minimal">Êm dịu</button>
+          <button class="sound-theme-chip ${s.theme === "glass" ? "active" : ""}" data-action="sound-set-theme" data-theme="glass">Mặc định ấm</button>
+          <button class="sound-theme-chip ${s.theme === "crisp" ? "active" : ""}" data-action="sound-set-theme" data-theme="crisp">Thanh nhẹ</button>
+          <button class="sound-theme-chip ${s.theme === "minimal" ? "active" : ""}" data-action="sound-set-theme" data-theme="minimal">Siêu êm</button>
         </div>
         <div class="sound-checks">
           <button class="sound-check-row ${s.playIncoming ? "active" : ""}" data-action="sound-toggle-incoming">
@@ -405,5 +415,11 @@ export function renderHeaderRightHtml(): string {
       ${ICONS.plus}
       <span>Thêm tài khoản</span>
     </button>
+
+    <div class="win-controls" aria-label="Điều khiển cửa sổ">
+      <button class="win-ctrl-btn" data-action="win-minimize" title="Thu nhỏ">${ICONS.winMin}</button>
+      <button class="win-ctrl-btn" data-action="win-toggle-max" title="${state.isMaximized ? "Khôi phục kích thước" : "Phóng to"}">${state.isMaximized ? ICONS.winRestore : ICONS.winMax}</button>
+      <button class="win-ctrl-btn close" data-action="win-close" title="${state.closeToTray ? "Thu gọn xuống khay hệ thống" : "Đóng ứng dụng"}">${ICONS.winClose}</button>
+    </div>
   `;
 }

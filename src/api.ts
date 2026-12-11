@@ -128,6 +128,11 @@ export const desktopApi = {
   restoreFromTray: () => invoke<void>("restore_from_tray"),
   updateActiveUiState: (selectedConvId: string | null, unreadTotal?: number) =>
     invoke<void>("update_active_ui_state", { selectedConvId, unreadTotal }),
+  windowStartDrag: () => invoke<void>("window_start_drag"),
+  windowMinimize: () => invoke<void>("window_minimize"),
+  windowToggleMaximize: () => invoke<boolean>("window_toggle_maximize"),
+  windowIsMaximized: () => invoke<boolean>("window_is_maximized"),
+  windowClose: () => invoke<void>("window_close"),
   triggerE2eDesktopToast: (params: {
     convId?: string;
     title?: string;

@@ -36,7 +36,8 @@ interface ToastBootstrap {
 }
 
 const TOAST_WIDTH = 380;
-const AUTO_DISMISS_MS = 6500;
+const AUTO_DISMISS_MS = 1500;
+const HOVER_RESUME_MS = 700;
 const MAX_VISIBLE_TOASTS = 3;
 
 const cards: ToastCardState[] = [];
@@ -62,8 +63,8 @@ function syncWindowBounds(focus = false) {
   }
   const rectH = Math.ceil(stackEl.getBoundingClientRect().height);
   const domH = Math.ceil(Math.max(stackEl.scrollHeight, stackEl.offsetHeight, rectH));
-  // Hidden WebView2 instances can defer layout/rAF until first show; fall back to card height so Rust shows & sizes immediately.
-  const h = Math.min(460, (domH > 8 ? domH : cards.length * 108 + 12) + 4);
+  // Hidden WebView2 instances can defer layout/rAF until first show; fall back to toolbar + card height so Rust shows & sizes immediately.
+  const h = Math.min(480, (domH > 8 ? domH : cards.length * 94 + 38) + 4);
   if (lastSentVisible === true && lastSentHeight === h && !focus) return;
   lastSentVisible = true;
   lastSentHeight = h;
@@ -97,11 +98,13 @@ function dismissCard(convId: string) {
   window.setTimeout(() => {
     const idx = cards.findIndex((c) => c.convId === convId);
     if (idx !== -1) cards.splice(idx, 1);
+    if (cards.length === 0) hoverPaused = false;
     renderCards();
   }, 190);
 }
 
 function upsertCard(payload: DesktopToastPayload) {
+  if (cards.length === 0) hoverPaused = false;
   const existingIdx = cards.findIndex((c) => c.convId === payload.convId);
   if (existingIdx !== -1) {
     const prev = cards[existingIdx];
@@ -195,7 +198,7 @@ function renderCardHtml(c: ToastCardState): string {
       : "";
 
   return `
-    <div class="desktop-toast ${c.leaving ? "leaving" : ""}" data-conv-id="${escapeHtml(c.convId)}">
+    <div class="desktop-toast ${c.leaving ? "leaving" : ""} ${c.replyOpen ? "has-reply" : ""}" data-conv-id="${escapeHtml(c.convId)}">
       <div class="toast-main">
         <div class="toast-avatar-wrap">
           <div class="toast-avatar-circle" style="--av-bg:${pal.bg}">
@@ -221,12 +224,25 @@ function renderCardHtml(c: ToastCardState): string {
         </div>
       </div>
       ${replyBlock}
+      ${!c.replyOpen && !c.sentLabel && !c.leaving ? `<span class="toast-progress" data-toast-bar="${escapeHtml(c.toastId)}"></span>` : ""}
+    </div>
+  `;
+}
+
+const BELL_OFF_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
+
+function renderToolbarHtml(): string {
+  if (cards.length === 0) return "";
+  return `
+    <div class="toast-toolbar">
+      <button class="toast-ctrl-pill muted" data-action="mute-notifications" title="Tắt thông báo nổi ngoài màn hình">${BELL_OFF_SVG}<span>Tắt thông báo</span></button>
+      <button class="toast-ctrl-pill primary" data-action="dismiss-all" title="Đóng toàn bộ thông báo đang hiện">Tắt tất cả (${cards.length})</button>
     </div>
   `;
 }
 
 function renderCards(focusReplyConvId?: string) {
-  stackEl.innerHTML = cards.map(renderCardHtml).join("");
+  stackEl.innerHTML = renderToolbarHtml() + cards.map(renderCardHtml).join("");
   const wantFocus = Boolean(focusReplyConvId);
   if (focusReplyConvId) {
     const input = stackEl.querySelector<HTMLInputElement>(
@@ -257,7 +273,7 @@ async function submitQuickReply(convId: string) {
     card.replyOpen = false;
     card.sentLabel = "Đã gửi";
     renderCards();
-    window.setTimeout(() => dismissCard(convId), 550);
+    window.setTimeout(() => dismissCard(convId), 350);
   } catch (err) {
     card.sending = false;
     card.sentLabel = err instanceof Error ? err.message : "Gửi thất bại";
@@ -274,9 +290,16 @@ stackEl.addEventListener("mouseenter", () => {
 stackEl.addEventListener("mouseleave", () => {
   hoverPaused = false;
   for (const c of cards) {
-    if (!c.replyOpen && !c.leaving) scheduleCardTimer(c, 3500);
+    if (!c.replyOpen && !c.leaving) scheduleCardTimer(c, HOVER_RESUME_MS);
   }
 });
+
+function clearAllCardsLocal() {
+  hoverPaused = false;
+  for (const c of cards) clearCardTimer(c);
+  cards.length = 0;
+  renderCards();
+}
 
 stackEl.addEventListener("click", (ev) => {
   const target = ev.target as HTMLElement | null;
@@ -289,6 +312,12 @@ stackEl.addEventListener("click", (ev) => {
     const convId = btn.dataset.convId || "";
     if (action === "dismiss") {
       dismissCard(convId);
+    } else if (action === "dismiss-all") {
+      clearAllCardsLocal();
+      invoke("toast_dismiss_all").catch(() => {});
+    } else if (action === "mute-notifications") {
+      clearAllCardsLocal();
+      invoke("toast_disable_notifications").catch(() => {});
     } else if (action === "open-reply") {
       const card = cards.find((c) => c.convId === convId);
       if (card) {
@@ -336,6 +365,14 @@ stackEl.addEventListener("keydown", (ev) => {
   }
 });
 
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && cards.length > 0 && !(ev.target as HTMLElement | null)?.closest("[data-reply-conv]")) {
+    ev.preventDefault();
+    clearAllCardsLocal();
+    invoke("toast_dismiss_all").catch(() => {});
+  }
+});
+
 new ResizeObserver(() => syncWindowBounds()).observe(stackEl);
 
 async function initToastWindow() {
@@ -347,9 +384,7 @@ async function initToastWindow() {
       if (ev.payload) dismissCard(ev.payload);
     });
     await listen("toast:clear-all", () => {
-      for (const c of cards) clearCardTimer(c);
-      cards.length = 0;
-      renderCards();
+      clearAllCardsLocal();
     });
     await listen<string>("toast:theme", (ev) => {
       if (ev.payload) document.documentElement.setAttribute("data-theme", ev.payload);

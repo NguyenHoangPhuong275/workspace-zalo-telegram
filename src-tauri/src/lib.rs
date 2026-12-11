@@ -420,6 +420,13 @@ pub fn run() {
             commands::toast_focus_reply,
             commands::toast_open_chat,
             commands::toast_quick_reply,
+            commands::toast_dismiss_all,
+            commands::toast_disable_notifications,
+            commands::window_start_drag,
+            commands::window_minimize,
+            commands::window_toggle_maximize,
+            commands::window_is_maximized,
+            commands::window_close,
             commands::trigger_e2e_desktop_toast,
         ])
         .build(tauri::generate_context!())

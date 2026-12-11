@@ -693,6 +693,16 @@ fn ensure_toast_window(app: &AppHandle) -> Result<(), String> {
 
 fn hide_and_sleep_toast_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(TOAST_WINDOW_LABEL) {
+        // Explicit Win32 SW_HIDE ensures hiding works even when the window was shown via SW_SHOWNOACTIVATE.
+        #[cfg(windows)]
+        if let Ok(raw_hwnd) = win.hwnd() {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+            let hwnd: HWND = raw_hwnd.0 as HWND;
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
         let _ = win.hide();
     }
     if let Some(wv) = app.get_webview(TOAST_WEBVIEW_LABEL) {

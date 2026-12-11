@@ -53,28 +53,100 @@ body {
 .toast-stack {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   padding: 4px 6px 8px 6px;
   width: 100%;
 }
 
+.toast-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  animation: toastSlideIn 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.toast-ctrl-pill {
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--t-border);
+  background: var(--t-bg);
+  color: var(--t-ink-sub);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, transform 100ms ease;
+}
+
+.toast-ctrl-pill:hover {
+  background: var(--t-bg-hover);
+  color: var(--t-ink);
+  border-color: var(--t-border-hover);
+}
+
+.toast-ctrl-pill.primary {
+  color: var(--t-accent);
+}
+
+.toast-ctrl-pill.muted:hover {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.42);
+}
+
+.toast-ctrl-pill:active {
+  transform: scale(0.96);
+}
+
 .desktop-toast {
   position: relative;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 11px 12px 10px 12px;
+  gap: 6px;
+  padding: 9px 11px 9px 11px;
   border-radius: 12px;
   background: var(--t-bg);
   border: 1px solid var(--t-border);
   box-shadow: var(--t-shadow);
   cursor: pointer;
-  animation: toastSlideIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: toastSlideIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
   transition:
     background-color 150ms ease,
     border-color 150ms ease,
-    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 180ms ease;
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms ease;
+}
+
+.toast-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--t-accent);
+  opacity: 0.72;
+  transform-origin: left center;
+  animation: toastProgress 1500ms linear forwards;
+  pointer-events: none;
+}
+
+.toast-stack:hover .toast-progress {
+  animation-play-state: paused;
+}
+
+@keyframes toastProgress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
 }
 
 .desktop-toast:hover {
@@ -97,20 +169,20 @@ body {
 
 .toast-avatar-wrap {
   position: relative;
-  width: 48px;
-  height: 48px;
+  width: 42px;
+  height: 42px;
   flex-shrink: 0;
 }
 
 .toast-avatar-circle {
-  width: 48px;
-  height: 48px;
+  width: 42px;
+  height: 42px;
   border-radius: 999px;
   overflow: hidden;
   display: grid;
   place-items: center;
   font-weight: 600;
-  font-size: 16px;
+  font-size: 14px;
   color: #ffffff;
   background: var(--av-bg, #2aabee);
   position: relative;

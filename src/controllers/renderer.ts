@@ -134,6 +134,7 @@ export function mountAppShell() {
         <main class="chat-pane" id="chat-pane">
           <header class="chat-header" id="region-chat-header" style="display:none;"></header>
           <div class="chat-stage">
+            <div id="region-toast"></div>
             <div class="messages-scroll" id="messages-scroll"></div>
             <div class="typing-dock" id="region-typing-dock"></div>
             <button id="scroll-bottom-fab" class="scroll-bottom-fab" title="Xuống tin mới nhất" data-action="scroll-bottom">
@@ -161,7 +162,6 @@ export function mountAppShell() {
     <div id="region-context-menu"></div>
     <div id="region-modal"></div>
     <div id="region-lightbox"></div>
-    <div id="region-toast"></div>
   `;
 
   const toastHost = document.getElementById("region-toast");

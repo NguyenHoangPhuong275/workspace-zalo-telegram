@@ -14,8 +14,8 @@ use std::sync::Arc;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::window::{Color, WindowBuilder};
 use tauri::{
-    App, AppHandle, LogicalPosition, LogicalSize, Manager, Position, Rect, Size, WebviewUrl,
-    Window, WindowEvent,
+    App, AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Rect, Size,
+    WebviewUrl, Window, WindowEvent,
 };
 use url::Url;
 
@@ -70,6 +70,8 @@ pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), St
         .title(APP_NAME)
         .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
         .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+        .decorations(false)
+        .shadow(true)
         .center()
         .visible(false)
         .background_color(APP_BG_COLOR)
@@ -157,6 +159,8 @@ pub fn setup_main_window(app: &mut App, base_data_dir: PathBuf) -> Result<(), St
         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
             let _ = relayout_all(&app_events);
             if let Some(win) = app_events.get_window(MAIN_WINDOW_LABEL) {
+                let maximized = win.is_maximized().unwrap_or(false);
+                let _ = app_events.emit_to(SHELL_WEBVIEW_LABEL, "window:maximized", maximized);
                 let minimized = win.is_minimized().unwrap_or(false);
                 if let Some(power) = app_events.try_state::<Arc<AppPowerState>>() {
                     power.on_window_minimized_changed(&app_events, minimized);
