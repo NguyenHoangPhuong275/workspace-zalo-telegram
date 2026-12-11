@@ -40,6 +40,7 @@ import {
   setPrependAnchorHeight,
   syncObservedScrollTop,
   syncScrollFabInPlace,
+  syncSidebarCollapsedInPlace,
 } from "./dom";
 import { syncLightboxImageDimensions } from "./lightbox";
 import { stageAttachment } from "./messages";
@@ -297,7 +298,7 @@ export function flushRender(flags: RenderFlags) {
     if (syncSpaceRailInPlace(railEl)) {
       pulseChangedSpaceBadges(railEl);
     }
-    document.getElementById("hub-body")?.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+    syncSidebarCollapsedInPlace(state.sidebarCollapsed, false);
   }
 
   if (flags.convHeader) {
@@ -489,21 +490,33 @@ export function flushRender(flags: RenderFlags) {
     const infoInner = document.getElementById("region-info-drawer-inner");
     const bodyEl = document.getElementById("hub-body");
     const show = Boolean(state.infoDrawerOpen && activeConv);
+    const wasOpen = Boolean(bodyEl?.classList.contains("with-info-drawer"));
     if (infoDrawerCloseTimer !== null) {
       window.clearTimeout(infoDrawerCloseTimer);
       infoDrawerCloseTimer = null;
     }
-    bodyEl?.classList.toggle("with-info-drawer", show);
+    if (bodyEl && wasOpen !== show) {
+      bodyEl.classList.remove("info-drawer-opening", "info-drawer-closing");
+      bodyEl.classList.toggle("with-info-drawer", show);
+      bodyEl.classList.add(show ? "info-drawer-opening" : "info-drawer-closing");
+    }
     if (infoInner) {
       if (show) {
         setRegionHtml("infoDrawer", infoInner, renderInfoDrawerHtml(activeConv));
+        if (wasOpen !== show) {
+          infoDrawerCloseTimer = window.setTimeout(() => {
+            infoDrawerCloseTimer = null;
+            bodyEl?.classList.remove("info-drawer-opening");
+          }, 135);
+        }
       } else {
         infoDrawerCloseTimer = window.setTimeout(() => {
           infoDrawerCloseTimer = null;
+          bodyEl?.classList.remove("info-drawer-opening", "info-drawer-closing");
           if (!state.infoDrawerOpen || !activeConversation()) {
             clearRegionHtml("infoDrawer", document.getElementById("region-info-drawer-inner"));
           }
-        }, 280);
+        }, 135);
       }
     }
   }

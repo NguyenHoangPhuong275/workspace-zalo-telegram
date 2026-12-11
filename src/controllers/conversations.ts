@@ -33,6 +33,7 @@ import {
   setPrependAnchorHeight,
   syncScrollFabInPlace,
   syncSearchBarChrome,
+  syncSidebarCollapsedInPlace,
 } from "./dom";
 import { cancelMediaSearchTimers } from "./media";
 import { clearPendingInlineButton, resetTypingThrottle } from "./messages";
@@ -376,7 +377,7 @@ export function handleGlobalSearchInput(value: string) {
   syncSearchBarChrome(value.length > 0);
   if (state.sidebarCollapsed && value.length > 0) {
     state.sidebarCollapsed = false;
-    scheduleRender({ header: true });
+    syncSidebarCollapsedInPlace(false, true);
   }
   if (chatSearchTimer !== null) {
     window.clearTimeout(chatSearchTimer);

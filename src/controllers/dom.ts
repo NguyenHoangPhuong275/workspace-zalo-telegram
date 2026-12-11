@@ -15,7 +15,8 @@ let pendingPrependAnchorHeight: number | null = null;
 let lastObservedScrollTop = 0;
 let smoothScrollBottomUntil = 0;
 let lastUserWheelUpAt = 0;
-const typingTimers = new Map<string, number>();
+let typingTimers = new Map<string, number>();
+let sidebarPanelTimer: number | null = null;
 
 export function pinMessagesToBottomNow(scroller?: HTMLElement | null) {
   const el = scroller || document.getElementById("messages-scroll");
@@ -419,4 +420,59 @@ export function patchActiveConversationSelection(convId: string): boolean {
   target.classList.add("active");
   syncRegionHtmlCache("convList", listEl.innerHTML);
   return true;
+}
+
+/**
+ * Updates sidebar collapsed state and button chrome in-place without rebuilding header HTML,
+ * triggering a 1-pass layout change paired with a pure GPU transform/opacity glide.
+ */
+export function syncSidebarCollapsedInPlace(collapsed: boolean, animate = true) {
+  const bodyEl = document.getElementById("hub-body");
+  if (bodyEl) {
+    const wasCollapsed = bodyEl.classList.contains("sidebar-collapsed");
+    if (animate && wasCollapsed !== collapsed) {
+      if (sidebarPanelTimer !== null) {
+        window.clearTimeout(sidebarPanelTimer);
+        sidebarPanelTimer = null;
+      }
+      bodyEl.classList.remove("sidebar-collapsing", "sidebar-expanding");
+      bodyEl.classList.toggle("sidebar-collapsed", collapsed);
+      bodyEl.classList.add(collapsed ? "sidebar-collapsing" : "sidebar-expanding");
+      sidebarPanelTimer = window.setTimeout(() => {
+        sidebarPanelTimer = null;
+        bodyEl.classList.remove("sidebar-collapsing", "sidebar-expanding");
+      }, 135);
+    } else if (!animate && wasCollapsed !== collapsed) {
+      if (sidebarPanelTimer !== null) {
+        window.clearTimeout(sidebarPanelTimer);
+        sidebarPanelTimer = null;
+      }
+      bodyEl.classList.remove("sidebar-collapsing", "sidebar-expanding");
+      bodyEl.classList.toggle("sidebar-collapsed", collapsed);
+    }
+  }
+
+  const label = collapsed
+    ? "Hiện danh sách hội thoại (Ctrl+\\)"
+    : "Thu gọn danh sách hội thoại (Ctrl+\\)";
+  const aria = collapsed ? "Hiện danh sách hội thoại" : "Thu gọn danh sách hội thoại";
+
+  const headerBtn = document.querySelector<HTMLElement>(".header-sidebar-btn");
+  if (headerBtn) {
+    headerBtn.classList.toggle("active", collapsed);
+    headerBtn.title = label;
+    headerBtn.setAttribute("aria-label", aria);
+  }
+
+  const railBtn = document.querySelector<HTMLElement>("[data-rail-sidebar-toggle]");
+  if (railBtn) {
+    railBtn.classList.toggle("active", collapsed);
+    railBtn.title = label;
+    railBtn.setAttribute("aria-label", aria);
+  }
+
+  const restoreBtn = document.getElementById("chat-restore-sidebar-btn");
+  if (restoreBtn) {
+    restoreBtn.style.display = collapsed ? "inline-flex" : "none";
+  }
 }

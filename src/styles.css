@@ -287,6 +287,7 @@ html.theme-transitioning .account-dropdown-trigger {
 }
 
 .hub-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -297,28 +298,53 @@ html.theme-transitioning .account-dropdown-trigger {
   display: none;
 }
 
+/* Keep 320px width intact out-of-flow when collapsed so collapsing/expanding triggers 0 per-frame reflow */
 .hub-body.sidebar-collapsed .conv-column {
-  flex-basis: 0;
-  width: 0;
+  position: absolute;
+  left: 62px;
+  top: 0;
+  bottom: 0;
+  flex: none;
+  width: 320px;
+  z-index: 25;
+  visibility: hidden;
   opacity: 0;
-  border-right-color: transparent;
+  transform: translate3d(-100%, 0, 0);
   pointer-events: none;
+  contain: strict;
 }
 
-.hub-body.sidebar-collapsed .conv-column-inner {
-  transform: translate3d(-18px, 0, 0);
+.hub-body.sidebar-collapsing .conv-column {
+  visibility: visible;
+  animation: sidebarSlideOut 120ms var(--ease-fluid) forwards;
+}
+
+.hub-body.sidebar-expanding .conv-column-inner {
+  animation: sidebarSlideIn 125ms var(--ease-fluid) both;
 }
 
 .hub-body.with-info-drawer .info-drawer {
-  flex-basis: 308px;
+  position: relative;
+  right: auto;
+  top: auto;
+  bottom: auto;
+  flex: 0 0 308px;
   width: 308px;
+  visibility: visible;
   opacity: 1;
-  border-left-color: var(--hairline-subtle);
+  transform: translate3d(0, 0, 0);
   pointer-events: auto;
+  contain: layout style;
 }
 
-.hub-body.with-info-drawer .info-drawer-inner {
-  transform: translate3d(0, 0, 0);
+.hub-body.info-drawer-opening .info-drawer-inner {
+  animation: drawerSlideIn 125ms var(--ease-fluid) both;
+}
+
+.hub-body.info-drawer-closing .info-drawer {
+  visibility: visible;
+  z-index: 25;
+  animation: drawerSlideOut 120ms var(--ease-fluid) forwards;
 }
 
 /* ==================== 04. SLIM UNIFIED DESKTOP HEADER (42px) ==================== */
@@ -683,6 +709,7 @@ html.app-backgrounded *::after {
 
 /* ==================== 06. FAR-LEFT NAVIGATION RAIL (62px, ICON-ONLY) ==================== */
 .space-rail {
+  position: relative;
   flex: 0 0 62px;
   width: 62px;
   background: var(--surface-rail);
@@ -693,7 +720,7 @@ html.app-backgrounded *::after {
   justify-content: space-between;
   padding: 10px 0 12px;
   user-select: none;
-  z-index: 5;
+  z-index: 30;
 }
 
 .space-rail-top,
@@ -981,12 +1008,8 @@ html.app-backgrounded *::after {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  opacity: 1;
-  transition:
-    flex-basis var(--dur-panel) var(--ease-fluid),
-    width var(--dur-panel) var(--ease-fluid),
-    opacity 190ms var(--ease-standard),
-    border-color 190ms var(--ease-standard);
+  contain: layout style;
+  will-change: transform, opacity;
 }
 
 .conv-column-inner {
@@ -995,9 +1018,7 @@ html.app-backgrounded *::after {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  transform: translate3d(0, 0, 0);
-  transition: transform var(--dur-panel) var(--ease-fluid);
-  will-change: transform;
+  will-change: transform, opacity;
 }
 
 .conv-header {
@@ -2462,22 +2483,25 @@ html[data-theme="daylight"] .msg-group-row.incoming .reaction-pill { background:
 
 /* ==================== 14. RIGHT INSPECTOR (308px, FLUSH) ==================== */
 .info-drawer {
-  flex: 0 0 0;
-  width: 0;
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  flex: none;
+  width: 308px;
   background: var(--surface-sidebar);
-  border-left: 1px solid transparent;
+  border-left: 1px solid var(--hairline-subtle);
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  visibility: hidden;
   opacity: 0;
+  transform: translate3d(100%, 0, 0);
   pointer-events: none;
-  transition:
-    flex-basis var(--dur-panel) var(--ease-fluid),
-    width var(--dur-panel) var(--ease-fluid),
-    opacity 190ms var(--ease-standard),
-    border-color 190ms var(--ease-standard);
+  contain: strict;
+  will-change: transform, opacity;
 }
 
 .info-drawer-inner {
@@ -2486,9 +2510,7 @@ html[data-theme="daylight"] .msg-group-row.incoming .reaction-pill { background:
   min-height: 0;
   display: flex;
   flex-direction: column;
-  transform: translate3d(16px, 0, 0);
-  transition: transform var(--dur-panel) var(--ease-fluid);
-  will-change: transform;
+  will-change: transform, opacity;
 }
 .info-drawer-head { height: 54px; padding: 0 14px; border-bottom: 1px solid var(--hairline-subtle); display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; }
 .info-drawer-heading { font-family: var(--font-display); font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
@@ -3193,6 +3215,26 @@ html[data-theme="daylight"] .msg-group-row.incoming .reaction-pill { background:
 
 @keyframes convListGlide {
   from { opacity: 0.68; transform: translate3d(0, 5px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes sidebarSlideOut {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to { opacity: 1; transform: translate3d(-100%, 0, 0); }
+}
+
+@keyframes sidebarSlideIn {
+  from { opacity: 1; transform: translate3d(-22px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes drawerSlideOut {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to { opacity: 1; transform: translate3d(100%, 0, 0); }
+}
+
+@keyframes drawerSlideIn {
+  from { opacity: 1; transform: translate3d(20px, 0, 0); }
   to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 

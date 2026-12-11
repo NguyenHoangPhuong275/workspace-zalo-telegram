@@ -329,9 +329,7 @@ export function renderChatHeaderHtml(conv: Conversation | undefined): string {
           ? `<span id="chat-header-typing">${formatMembers(conv.membersCount)} ${conv.threadType === "channel" ? "người đăng ký" : "thành viên"}</span>`
           : `<span id="chat-header-typing">${conv.threadType === "group" ? "Nhóm" : conv.threadType === "channel" ? "Kênh" : "Cá nhân"}</span>`;
 
-  const restoreSidebarBtn = state.sidebarCollapsed
-    ? `<button class="chat-restore-sidebar-btn" data-action="toggle-sidebar" title="Hiện danh sách hội thoại (Ctrl+\\)">${ICONS.sidebarToggle}<span>Hội thoại</span></button>`
-    : "";
+  const restoreSidebarBtn = `<button id="chat-restore-sidebar-btn" class="chat-restore-sidebar-btn" data-action="toggle-sidebar" title="Hiện danh sách hội thoại (Ctrl+\\)" style="display:${state.sidebarCollapsed ? "inline-flex" : "none"}">${ICONS.sidebarToggle}<span>Hội thoại</span></button>`;
 
   return `
     <div class="chat-header-main">
