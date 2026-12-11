@@ -6,6 +6,7 @@ import {
   accountById,
   activeConversation,
   appendMessageLocal,
+  conversationById,
   normalizeIncomingMessage,
   pickMonotonicStatus,
   scheduleRender,
@@ -34,6 +35,8 @@ import type {
 import { cleanErrorMessage, isBenignError, isTemporaryMessageId } from "../utils";
 import {
   clearRemoteSearchGuard,
+  markConversationReadNow,
+  pickInitialConversationId,
   recordHistoryFetched,
   selectConversation,
   wasRecentlyHistoryFetched,
@@ -150,6 +153,7 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       scheduleRender({
         header: true,
         chatHeader: affectsActive,
+        chatMessages: !state.selectedConvId,
         composer: affectsActive && statusChanged,
       });
       break;
@@ -181,16 +185,21 @@ export function handleBridgeEvent(push: BridgePushEvent) {
 
       telegramApi.closeWebview(p.accountId).catch(() => {});
       let chatCleared = false;
-      if (state.selectedConvId && !validIds.has(state.selectedConvId)) {
-        state.selectedConvId = null;
-        chatCleared = true;
+      if (!state.selectedConvId || !validIds.has(state.selectedConvId)) {
+        const nextConvId = pickInitialConversationId();
+        if (nextConvId) {
+          void selectConversation(nextConvId, { silentMarkRead: true });
+        } else {
+          state.selectedConvId = null;
+          chatCleared = true;
+        }
       }
       scheduleRender({
         header: true,
         convHeader: true,
         convList: true,
         chatHeader: chatCleared,
-        chatMessages: chatCleared,
+        chatMessages: chatCleared || !state.selectedConvId,
         composer: chatCleared,
         mediaDrawer: chatCleared,
         infoDrawer: chatCleared,
@@ -201,6 +210,12 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       const p = push.payload as { conversations: Conversation[] };
       if (!Array.isArray(p.conversations)) break;
       setConversationsLocal(p.conversations);
+      if (p.conversations.length > 0 && (!state.selectedConvId || !conversationById(state.selectedConvId))) {
+        const nextConvId = pickInitialConversationId();
+        if (nextConvId) {
+          void selectConversation(nextConvId, { silentMarkRead: true });
+        }
+      }
       const activeConv = activeConversation();
       if (activeConv?.platform === "telegram" && !refreshedOnSyncAccounts.has(activeConv.accountId)) {
         refreshedOnSyncAccounts.add(activeConv.accountId);
@@ -570,21 +585,16 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       }
       if (p.conversation) {
         if (state.selectedConvId === p.conversation.id && p.conversation.unreadCount > 0) {
-          const clearedUnread = p.conversation.unreadCount;
-          bridgeCall("mark_read", { convId: p.conversation.id }).catch(() => {});
-          if (p.conversation.platform === "telegram") {
-            telegramApi.markRead(p.conversation.accountId, p.conversation.peerId).catch(() => {});
-          }
-          p.conversation.unreadCount = 0;
-          const acc = accountById(p.conversation.accountId);
-          if (acc && acc.unreadTotal > 0) {
-            upsertAccountLocal({
-              ...acc,
-              unreadTotal: Math.max(0, acc.unreadTotal - clearedUnread),
-            });
+          markConversationReadNow(p.conversation);
+        } else {
+          upsertConversationLocal(p.conversation);
+        }
+        if (!state.selectedConvId) {
+          const nextConvId = pickInitialConversationId();
+          if (nextConvId) {
+            void selectConversation(nextConvId, { silentMarkRead: true });
           }
         }
-        upsertConversationLocal(p.conversation);
       }
       const isActiveConv = Boolean(p.message && state.selectedConvId === p.message.convId);
       const isFreshIncoming = Boolean(

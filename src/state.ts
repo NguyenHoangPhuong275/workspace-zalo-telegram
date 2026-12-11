@@ -126,6 +126,7 @@ export interface AppState {
   convRenderLimit: number;
   remoteSearchResults: TelegramSearchResult[];
   remoteSearchLoading: boolean;
+  initialLoaded: boolean;
   selectedConvId: string | null;
   loadingMessages: boolean;
   sendingMessage: boolean;
@@ -222,6 +223,7 @@ export const state: AppState = {
   convRenderLimit: 120,
   remoteSearchResults: [],
   remoteSearchLoading: false,
+  initialLoaded: false,
   selectedConvId: null,
   loadingMessages: false,
   sendingMessage: false,

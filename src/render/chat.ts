@@ -1,4 +1,3 @@
-import appIconUrl from "../assets/app-icon.png";
 import {
   FALLBACK_TELEGRAM_REACTIONS,
   QUICK_REACTIONS,
@@ -938,30 +937,14 @@ export interface ReconcileMessagesResult {
 
 export function renderMessagesHtml(conv: Conversation | undefined): string {
   if (!conv) {
-    const noAccounts = state.accounts.length === 0;
-    return `
-      <div class="empty-chat-stage">
-        <div class="empty-chat-emblem">
-          <img src="${appIconUrl}" alt="" width="34" height="34" draggable="false" />
-        </div>
-        <div class="empty-chat-title">Không gian hội thoại hợp nhất</div>
-        <div class="empty-chat-sub">${
-          noAccounts
-            ? "Kết nối tài khoản Zalo hoặc Telegram bằng mã QR để đồng bộ và nhắn tin tập trung."
-            : "Chọn một cuộc trò chuyện bên trái để nhắn tin trực tiếp trên Zalo và Telegram."
-        }</div>
-        ${
-          noAccounts
-            ? `<button class="btn-primary accent-telegram empty-chat-cta" data-action="open-add" data-platform="zalo">${ICONS.plus}<span>Thêm tài khoản ngay</span></button>`
-            : ""
-        }
-        <div class="empty-chat-hints">
-          <span class="empty-hint-chip"><kbd>Ctrl+K</kbd> Tìm nhanh</span>
-          <span class="empty-hint-chip"><kbd>Ctrl+F</kbd> Tìm trong chat</span>
-          <span class="empty-hint-chip"><kbd>Ctrl+\\</kbd> Tập trung</span>
-        </div>
-      </div>
-    `;
+    if (!state.initialLoaded || (state.accounts.length > 0 && state.conversations.length > 0)) {
+      return "";
+    }
+    return `<div class="empty-pane"><div class="empty-desc">${
+      state.accounts.length === 0
+        ? 'Chưa có tài khoản kết nối. Bấm "+ Thêm tài khoản" ở góc trên để quét mã QR Zalo hoặc Telegram.'
+        : "Đang đồng bộ danh sách hội thoại..."
+    }</div></div>`;
   }
 
   const msgs = state.messagesByConv[conv.id] || [];
@@ -1026,10 +1009,10 @@ export function reconcileChatMessages(
   const { forceFull = false, onAnimate, enterMsgIds = [] } = options;
 
   if (!conv) {
-    const html = renderMessagesHtml(undefined);
-    if (container.dataset.renderedState !== "empty-stage") {
-      container.innerHTML = html;
-      container.dataset.renderedState = "empty-stage";
+    const emptyStageKey = `empty-stage:${state.initialLoaded ? 1 : 0}:${state.accounts.length === 0 ? 0 : 1}:${state.conversations.length > 0 ? 1 : 0}`;
+    if (container.dataset.renderedState !== emptyStageKey) {
+      container.innerHTML = renderMessagesHtml(undefined);
+      container.dataset.renderedState = emptyStageKey;
       container.dataset.renderedConvId = "";
       reconcilerState = null;
       pendingIdRenames.clear();

@@ -4,6 +4,7 @@ import {
   activeConversation,
   activeTelegramAccountId,
   conversationById,
+  filteredConversations,
   scheduleRender,
   setAccountsLocal,
   setConversationsLocal,
@@ -67,6 +68,60 @@ export function cancelInChatSearchTimer() {
   }
 }
 
+const LAST_CONV_STORAGE_KEY = "ztchat_last_conv_id";
+
+function loadSavedLastConvId(): string | null {
+  try {
+    const val = localStorage.getItem(LAST_CONV_STORAGE_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastConvId(convId: string) {
+  if (!convId) return;
+  try {
+    localStorage.setItem(LAST_CONV_STORAGE_KEY, convId);
+  } catch {}
+}
+
+export function pickInitialConversationId(): string | null {
+  const savedId = loadSavedLastConvId();
+  if (savedId && conversationById(savedId)) {
+    return savedId;
+  }
+  const visible = filteredConversations();
+  const pool = visible.length > 0 ? visible : state.conversations;
+  if (pool.length === 0) return null;
+  const preferred =
+    pool.find((c) => !c.isArchived && c.lastMessageAt > 0) ||
+    pool.find((c) => !c.isArchived) ||
+    pool[0];
+  return preferred?.id || null;
+}
+
+export function markConversationReadNow(conv: Conversation) {
+  const unread = conv.unreadCount || 0;
+  if (unread <= 0) return;
+  upsertConversationLocal({ ...conv, unreadCount: 0 });
+  const acc = accountById(conv.accountId);
+  if (acc && acc.unreadTotal > 0) {
+    upsertAccountLocal({ ...acc, unreadTotal: Math.max(0, acc.unreadTotal - unread) });
+  }
+  bridgeCall<{ conversation: Conversation | null }>("mark_read", { convId: conv.id })
+    .then((readRes) => {
+      if (readRes?.conversation) {
+        upsertConversationLocal(readRes.conversation);
+        scheduleRender({ header: true, convList: true });
+      }
+    })
+    .catch(() => {});
+  if (conv.platform === "telegram") {
+    telegramApi.markRead(conv.accountId, conv.peerId).catch(() => {});
+  }
+}
+
 export async function loadInitialState() {
   try {
     const res = await bridgeCall<BridgeStateResponse>("get_state");
@@ -76,16 +131,28 @@ export async function loadInitialState() {
     state.foldersByAccount = res.folders || {};
     state.pinnedByConv = res.pinnedMessages || {};
     state.quickReplies = res.quickReplies || [];
-    scheduleRender({
-      header: true,
-      convHeader: true,
-      convList: true,
-      chatHeader: true,
-      chatMessages: true,
-      composer: true,
-      mediaDrawer: true,
-      infoDrawer: true,
-    });
+    state.initialLoaded = true;
+
+    const autoConvId =
+      !state.selectedConvId || !conversationById(state.selectedConvId)
+        ? pickInitialConversationId()
+        : null;
+    if (autoConvId) {
+      const selPromise = selectConversation(autoConvId, { silentMarkRead: true });
+      scheduleRender({ header: true, convHeader: true, convList: true });
+      await selPromise;
+    } else {
+      scheduleRender({
+        header: true,
+        convHeader: true,
+        convList: true,
+        chatHeader: true,
+        chatMessages: true,
+        composer: true,
+        mediaDrawer: true,
+        infoDrawer: true,
+      });
+    }
     const webAccounts = state.accounts.filter((a) => a.mode === "webview").map((a) => a.id);
     if (webAccounts.length > 0) {
       requestAnimationFrame(() => {
@@ -120,10 +187,17 @@ export function fetchChatInfo(conv: Conversation) {
   }
 }
 
-export async function selectConversation(convId: string) {
+export async function selectConversation(
+  convId: string,
+  options?: { silentMarkRead?: boolean }
+) {
   const prevConvId = state.selectedConvId;
   const isSwitch = prevConvId !== convId;
   const reqSeq = ++selectConvSeq;
+  const silentMarkRead = Boolean(options?.silentMarkRead);
+  if (!silentMarkRead) {
+    saveLastConvId(convId);
+  }
   if (isSwitch) {
     markStageSwitch();
     setPrependAnchorHeight(null);
@@ -162,20 +236,17 @@ export async function selectConversation(convId: string) {
   syncScrollFabInPlace(false);
   state.loadingMessages = true;
 
-  // Optimistically clear unread badge immediately on click for crisp feedback
+  // Optimistically clear unread badge on explicit conversation selection
   const initialUnread = initialConv?.unreadCount || 0;
-  if (initialConv && initialUnread > 0) {
-    upsertConversationLocal({ ...initialConv, unreadCount: 0 });
-    const acc = accountById(initialConv.accountId);
-    if (acc && acc.unreadTotal > 0) {
-      upsertAccountLocal({ ...acc, unreadTotal: Math.max(0, acc.unreadTotal - initialUnread) });
-    }
+  const shouldClearUnread = !silentMarkRead && Boolean(initialConv && initialUnread > 0);
+  if (shouldClearUnread && initialConv) {
+    markConversationReadNow(initialConv);
   }
 
-  const patchedInPlace = initialUnread === 0 && patchActiveConversationSelection(convId);
+  const patchedInPlace = !shouldClearUnread && patchActiveConversationSelection(convId);
 
   scheduleRender({
-    header: initialUnread > 0,
+    header: shouldClearUnread,
     convList: !patchedInPlace,
     chatHeader: true,
     chatMessages: true,
@@ -210,18 +281,8 @@ export async function selectConversation(convId: string) {
     if (conv && state.infoDrawerOpen) {
       fetchChatInfo(conv);
     }
-    if (conv && (initialUnread > 0 || conv.unreadCount > 0)) {
-      bridgeCall<{ conversation: Conversation | null }>("mark_read", { convId })
-        .then((readRes) => {
-          if (readRes?.conversation) {
-            upsertConversationLocal(readRes.conversation);
-            scheduleRender({ header: true, convList: true });
-          }
-        })
-        .catch(() => {});
-      if (conv.platform === "telegram") {
-        telegramApi.markRead(conv.accountId, conv.peerId).catch(() => {});
-      }
+    if (!silentMarkRead && conv && conv.unreadCount > 0) {
+      markConversationReadNow(conv);
     }
   } catch (err) {
     if (reqSeq === selectConvSeq && !isBenignError(err)) {

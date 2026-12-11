@@ -25,6 +25,7 @@ import {
   toggleReplyKeyboardInPlace,
 } from "./dom";
 import { cancelMediaSearchTimers, ensureLibraryRequested } from "./media";
+import { markConversationReadNow } from "./conversations";
 import { markMessageEnter, triggerTransientClass } from "./motion";
 
 let inlineBtnTimer: number | null = null;
@@ -341,6 +342,9 @@ export async function sendCurrentMessage() {
   const attachment = state.attachmentByConv[convId] || null;
   const reply = state.replyByConv[convId] || null;
   if (!text && !attachment) return;
+  if (conv.unreadCount > 0) {
+    markConversationReadNow(conv);
+  }
 
   const hadChrome = Boolean(reply || attachment);
   const hadDrawer = state.mediaDrawerOpen;
