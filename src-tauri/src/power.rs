@@ -1,4 +1,6 @@
-use crate::config::{MAIN_WINDOW_LABEL, SHELL_WEBVIEW_LABEL, TOAST_WEBVIEW_LABEL};
+use crate::config::{
+    MAIN_WINDOW_LABEL, SHELL_WEBVIEW_LABEL, TOAST_WEBVIEW_LABEL, TOAST_WINDOW_LABEL,
+};
 use crate::crypto::generate_hex_token_32;
 use crate::sidecar::SidecarState;
 use serde_json::json;
@@ -178,7 +180,14 @@ impl AppPowerState {
 
                 let app_for_wv = app.clone();
                 let _ = app.run_on_main_thread(move || {
+                    let toast_visible = app_for_wv
+                        .get_webview_window(TOAST_WINDOW_LABEL)
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
                     for (label, webview) in app_for_wv.webviews() {
+                        if label == TOAST_WEBVIEW_LABEL && toast_visible {
+                            continue;
+                        }
                         if label == SHELL_WEBVIEW_LABEL
                             || label == TOAST_WEBVIEW_LABEL
                             || aggressive

@@ -672,6 +672,7 @@ export class TelegramSyncController {
           message,
           conversation,
           replaceLocalId: replacedLocalId || data.message.replaceLocalId || null,
+          silent: true,
         });
       } else {
         this.emitEvent("message_updated", {
@@ -731,6 +732,7 @@ export class TelegramSyncController {
           message,
           conversation,
           replaceLocalId: replaceId,
+          ...(data.silent ? { silent: true } : {}),
         });
       }
       const nextPub = this.store.toPublicAccount(acc);

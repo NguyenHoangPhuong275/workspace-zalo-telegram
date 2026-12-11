@@ -565,6 +565,7 @@ export function handleBridgeEvent(push: BridgePushEvent) {
         message: ChatMessage;
         conversation: Conversation;
         replaceLocalId?: string | null;
+        silent?: boolean;
       };
       const existedBefore = Boolean(
         p.message && (state.messagesByConv[p.message.convId] || []).some((m) => m.id === p.message.id)
@@ -599,6 +600,7 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       const isActiveConv = Boolean(p.message && state.selectedConvId === p.message.convId);
       const isFreshIncoming = Boolean(
         p.message &&
+          !p.silent &&
           !p.message.isSelf &&
           !existedBefore &&
           !replacedExisting &&
@@ -615,7 +617,12 @@ export function handleBridgeEvent(push: BridgePushEvent) {
       if (isFreshIncoming) {
         if (isActiveConv && document.hasFocus()) {
           soundEngine.play("incoming_active");
-        } else if (p.conversation && !p.conversation.isMuted && !p.conversation.isArchived) {
+        } else if (
+          p.conversation &&
+          !p.conversation.isMuted &&
+          !p.conversation.isArchived &&
+          (document.hasFocus() || state.desktopNotifications)
+        ) {
           soundEngine.play(p.conversation.platform === "zalo" ? "incoming_zalo" : "incoming_tg");
         }
       }

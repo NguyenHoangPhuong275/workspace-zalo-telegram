@@ -87,6 +87,7 @@ struct TrackerInner {
 pub struct NotificationCoordinator {
     inner: Mutex<TrackerInner>,
     creating_toast: AtomicBool,
+    allow_show: AtomicBool,
 }
 
 impl NotificationCoordinator {
@@ -94,7 +95,12 @@ impl NotificationCoordinator {
         Arc::new(Self {
             inner: Mutex::new(TrackerInner::default()),
             creating_toast: AtomicBool::new(false),
+            allow_show: AtomicBool::new(false),
         })
+    }
+
+    pub fn can_show_toast(&self) -> bool {
+        self.allow_show.load(Ordering::Acquire)
     }
 
     pub fn get_conversation(&self, conv_id: &str) -> Option<ConvMeta> {
@@ -141,7 +147,7 @@ impl NotificationCoordinator {
                     if let Some(convs) = result.get("conversations").and_then(Value::as_array) {
                         guard.conversations.clear();
                         for c in convs {
-                            if let Some(meta) = parse_conv_meta(c, &guard.accounts) {
+                            if let Some(meta) = parse_conv_meta(c, &guard.accounts, None) {
                                 guard.conversations.insert(meta.id.clone(), meta);
                             }
                         }
@@ -150,7 +156,11 @@ impl NotificationCoordinator {
                 }
                 "mark_read" => {
                     if let Some(conv) = result.get("conversation") {
-                        if let Some(meta) = parse_conv_meta(conv, &guard.accounts) {
+                        let existing = conv
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| guard.conversations.get(id));
+                        if let Some(meta) = parse_conv_meta(conv, &guard.accounts, existing) {
                             guard.conversations.insert(meta.id.clone(), meta);
                         }
                     }
@@ -204,7 +214,7 @@ impl NotificationCoordinator {
                     if let Some(convs) = payload.get("conversations").and_then(Value::as_array) {
                         guard.conversations.clear();
                         for c in convs {
-                            if let Some(meta) = parse_conv_meta(c, &guard.accounts) {
+                            if let Some(meta) = parse_conv_meta(c, &guard.accounts, None) {
                                 guard.conversations.insert(meta.id.clone(), meta);
                             }
                         }
@@ -219,9 +229,13 @@ impl NotificationCoordinator {
                         return;
                     };
                     if let Some(convs) = payload.get("conversations").and_then(Value::as_array) {
-                        guard.conversations.clear();
+                        let prev_map = std::mem::take(&mut guard.conversations);
                         for c in convs {
-                            if let Some(mut meta) = parse_conv_meta(c, &guard.accounts) {
+                            let existing = c
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .and_then(|id| prev_map.get(id));
+                            if let Some(mut meta) = parse_conv_meta(c, &guard.accounts, existing) {
                                 if guard.active_conv_id.as_deref() == Some(meta.id.as_str()) {
                                     meta.unread_count = 0;
                                 }
@@ -250,7 +264,11 @@ impl NotificationCoordinator {
                 return;
             };
             if let Some(conv_val) = payload.get("conversation") {
-                if let Some(mut meta) = parse_conv_meta(conv_val, &guard.accounts) {
+                let existing = conv_val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| guard.conversations.get(id));
+                if let Some(mut meta) = parse_conv_meta(conv_val, &guard.accounts, existing) {
                     let is_active_open = guard.active_conv_id.as_deref() == Some(meta.id.as_str())
                         && app
                             .try_state::<Arc<AppPowerState>>()
@@ -275,6 +293,7 @@ impl NotificationCoordinator {
     }
 
     fn enqueue_toast(&self, app: &AppHandle, item: DesktopToastPayload) {
+        self.allow_show.store(true, Ordering::Release);
         let should_emit_now = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
@@ -296,6 +315,9 @@ impl NotificationCoordinator {
             let app_clone = app.clone();
             let _ = app.run_on_main_thread(move || {
                 if let Some(wv) = app_clone.get_webview(TOAST_WEBVIEW_LABEL) {
+                    // Wake WebView2 controller BEFORE pushing toast so CSS animations and JS timers
+                    // start in lockstep instead of stalling behind a hidden/throttled frame clock.
+                    set_webview_visible(&wv, true);
                     set_webview_memory_low(&wv, false);
                 }
                 let _ = app_clone.emit_to(TOAST_WEBVIEW_LABEL, "toast:push", item);
@@ -334,6 +356,16 @@ impl NotificationCoordinator {
         guard.toast_ready = true;
         guard.toast_created = true;
         let items = std::mem::take(&mut guard.pending_items);
+        if !items.is_empty() {
+            self.allow_show.store(true, Ordering::Release);
+            let app_clone = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(wv) = app_clone.get_webview(TOAST_WEBVIEW_LABEL) {
+                    set_webview_visible(&wv, true);
+                    set_webview_memory_low(&wv, false);
+                }
+            });
+        }
         ToastBootstrap { items, theme }
     }
 
@@ -351,6 +383,7 @@ impl NotificationCoordinator {
     }
 
     pub fn clear_all_toasts(&self, app: &AppHandle) {
+        self.allow_show.store(false, Ordering::Release);
         let emit_clear = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
@@ -418,7 +451,11 @@ fn parse_account_meta(v: &Value) -> Option<AccountMeta> {
     })
 }
 
-fn parse_conv_meta(v: &Value, accounts: &HashMap<String, AccountMeta>) -> Option<ConvMeta> {
+fn parse_conv_meta(
+    v: &Value,
+    accounts: &HashMap<String, AccountMeta>,
+    existing: Option<&ConvMeta>,
+) -> Option<ConvMeta> {
     let id = v.get("id")?.as_str()?.trim().to_string();
     if id.is_empty() {
         return None;
@@ -426,11 +463,14 @@ fn parse_conv_meta(v: &Value, accounts: &HashMap<String, AccountMeta>) -> Option
     let account_id = v
         .get("accountId")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| existing.map(|e| e.account_id.clone()))
+        .unwrap_or_default();
     let account_label = accounts
         .get(&account_id)
         .map(|a| a.label.clone())
+        .or_else(|| existing.map(|e| e.account_label.clone()))
         .unwrap_or_default();
     Some(ConvMeta {
         id,
@@ -439,32 +479,59 @@ fn parse_conv_meta(v: &Value, accounts: &HashMap<String, AccountMeta>) -> Option
         platform: v
             .get("platform")
             .and_then(Value::as_str)
-            .unwrap_or("telegram")
-            .to_string(),
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.map(|e| e.platform.clone()))
+            .unwrap_or_else(|| "telegram".to_string()),
         peer_id: v
             .get("peerId")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.map(|e| e.peer_id.clone()))
+            .unwrap_or_default(),
         thread_type: v
             .get("threadType")
             .and_then(Value::as_str)
-            .unwrap_or("user")
-            .to_string(),
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.map(|e| e.thread_type.clone()))
+            .unwrap_or_else(|| "user".to_string()),
         title: v
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or("Hội thoại mới")
-            .to_string(),
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.map(|e| e.title.clone()))
+            .unwrap_or_else(|| "Hội thoại mới".to_string()),
         avatar: v
             .get("avatar")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        is_bot: v.get("isBot").and_then(Value::as_bool).unwrap_or(false),
-        is_muted: v.get("isMuted").and_then(Value::as_bool).unwrap_or(false),
-        is_archived: v.get("isArchived").and_then(Value::as_bool).unwrap_or(false),
-        unread_count: v.get("unreadCount").and_then(Value::as_u64).unwrap_or(0) as u32,
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.map(|e| e.avatar.clone()))
+            .unwrap_or_default(),
+        is_bot: v
+            .get("isBot")
+            .and_then(Value::as_bool)
+            .or_else(|| existing.map(|e| e.is_bot))
+            .unwrap_or(false),
+        is_muted: v
+            .get("isMuted")
+            .and_then(Value::as_bool)
+            .or_else(|| existing.map(|e| e.is_muted))
+            .unwrap_or(false),
+        is_archived: v
+            .get("isArchived")
+            .and_then(Value::as_bool)
+            .or_else(|| existing.map(|e| e.is_archived))
+            .unwrap_or(false),
+        unread_count: v
+            .get("unreadCount")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)
+            .or_else(|| existing.map(|e| e.unread_count))
+            .unwrap_or(0),
     })
 }
 
@@ -519,6 +586,25 @@ fn build_toast_candidate(
         }
     }
 
+    build_toast_candidate_from_guard(guard, payload, now_epoch_ms(), bypass_focus)
+}
+
+fn build_toast_candidate_from_guard(
+    guard: &mut TrackerInner,
+    payload: &Value,
+    now_ms: i64,
+    bypass_focus: bool,
+) -> Option<DesktopToastPayload> {
+    if !bypass_focus
+        && (payload.get("silent").and_then(Value::as_bool).unwrap_or(false)
+            || payload
+                .get("replaceLocalId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()))
+    {
+        return None;
+    }
+
     let msg = payload.get("message")?;
     if msg.get("isSelf").and_then(Value::as_bool).unwrap_or(false)
         || msg.get("isEdited").and_then(Value::as_bool).unwrap_or(false)
@@ -554,12 +640,25 @@ fn build_toast_candidate(
         .get("timestamp")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    if !bypass_focus && ts > 0 && now_epoch_ms().saturating_sub(ts) > FRESH_MESSAGE_WINDOW_MS {
+    if !bypass_focus && ts > 0 && now_ms.saturating_sub(ts) > FRESH_MESSAGE_WINDOW_MS {
         return None;
     }
 
     let conv_meta = guard.conversations.get(&conv_id).cloned();
     if !bypass_focus {
+        let payload_muted = payload
+            .get("conversation")
+            .and_then(|c| c.get("isMuted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let payload_archived = payload
+            .get("conversation")
+            .and_then(|c| c.get("isArchived"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if payload_muted || payload_archived {
+            return None;
+        }
         if let Some(ref cm) = conv_meta {
             if cm.is_muted || cm.is_archived {
                 return None;
@@ -888,5 +987,95 @@ mod tests {
         assert_eq!(build_message_preview(&json!({ "mediaType": "Ảnh" })), "Đã gửi một ảnh");
         assert_eq!(build_message_preview(&json!({ "mediaType": "Sticker" })), "Đã gửi nhãn dán");
         assert_eq!(build_message_preview(&json!({})), "Tin nhắn mới");
+    }
+
+    #[test]
+    fn parse_conv_meta_preserves_existing_flags_on_partial_patch() {
+        let mut accounts = HashMap::new();
+        accounts.insert(
+            "tg1".into(),
+            AccountMeta {
+                id: "tg1".into(),
+                platform: "telegram".into(),
+                label: "Main TG".into(),
+                mode: "webview".into(),
+                unread_total: 0,
+                conversation_count: 1,
+            },
+        );
+        let existing = ConvMeta {
+            id: "tg1:100".into(),
+            account_id: "tg1".into(),
+            account_label: "Main TG".into(),
+            platform: "telegram".into(),
+            peer_id: "100".into(),
+            thread_type: "group".into(),
+            title: "Muted Group".into(),
+            avatar: "http://ztmedia.localhost/av_100.jpg".into(),
+            is_bot: false,
+            is_muted: true,
+            is_archived: true,
+            unread_count: 5,
+        };
+        let partial = json!({ "id": "tg1:100", "unreadCount": 6 });
+        let merged = parse_conv_meta(&partial, &accounts, Some(&existing)).unwrap();
+        assert!(merged.is_muted);
+        assert!(merged.is_archived);
+        assert_eq!(merged.title, "Muted Group");
+        assert_eq!(merged.avatar, "http://ztmedia.localhost/av_100.jpg");
+        assert_eq!(merged.unread_count, 6);
+    }
+
+    #[test]
+    fn toast_candidate_dedups_and_blocks_silent_edited_replayed_and_muted_payloads() {
+        let mut guard = TrackerInner::default();
+        let now_ms = 1_796_970_000_000i64;
+        guard.conversations.insert(
+            "tg1:200".into(),
+            ConvMeta {
+                id: "tg1:200".into(),
+                account_id: "tg1".into(),
+                account_label: "TG".into(),
+                platform: "telegram".into(),
+                peer_id: "200".into(),
+                thread_type: "user".into(),
+                title: "Alice".into(),
+                avatar: "".into(),
+                is_bot: false,
+                is_muted: false,
+                is_archived: false,
+                unread_count: 1,
+            },
+        );
+
+        // Silent update (e.g. edit or updateChatLastMessage) must never toast
+        let silent_payload = json!({
+            "silent": true,
+            "message": { "id": "501", "convId": "tg1:200", "isSelf": false, "text": "Edited", "timestamp": now_ms }
+        });
+        assert!(build_toast_candidate_from_guard(&mut guard, &silent_payload, now_ms, false).is_none());
+
+        // Optimistic ID replacement must never toast
+        let replace_payload = json!({
+            "replaceLocalId": "local_1",
+            "message": { "id": "502", "convId": "tg1:200", "isSelf": false, "text": "Replaced", "timestamp": now_ms }
+        });
+        assert!(build_toast_candidate_from_guard(&mut guard, &replace_payload, now_ms, false).is_none());
+
+        // Muted conversation in payload must never toast
+        let muted_payload = json!({
+            "conversation": { "id": "tg1:201", "isMuted": true },
+            "message": { "id": "503", "convId": "tg1:201", "isSelf": false, "text": "Muted", "timestamp": now_ms }
+        });
+        assert!(build_toast_candidate_from_guard(&mut guard, &muted_payload, now_ms, false).is_none());
+
+        // Valid fresh message produces exactly one toast; replaying same id is deduplicated
+        let fresh_payload = json!({
+            "message": { "id": "504", "convId": "tg1:200", "isSelf": false, "text": "Hello", "timestamp": now_ms - 500 }
+        });
+        let first = build_toast_candidate_from_guard(&mut guard, &fresh_payload, now_ms, false);
+        assert!(first.is_some());
+        assert_eq!(first.unwrap().toast_id, "tg1:200:504");
+        assert!(build_toast_candidate_from_guard(&mut guard, &fresh_payload, now_ms, false).is_none());
     }
 }

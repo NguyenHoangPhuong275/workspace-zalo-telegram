@@ -158,6 +158,7 @@ export interface AppState {
   toast: string | null;
   toastKind: ToastKind;
   toastLeaving: boolean;
+  toastSeq: number;
   modal: AddModalState;
 }
 
@@ -266,6 +267,7 @@ export const state: AppState = {
   toast: null,
   toastKind: "default",
   toastLeaving: false,
+  toastSeq: 0,
   modal: {
     open: false,
     platform: "zalo",
@@ -394,6 +396,7 @@ export function showToast(msg: string, opts?: { kind?: ToastKind; durationMs?: n
   state.toast = msg;
   state.toastKind = opts?.kind || "default";
   state.toastLeaving = false;
+  state.toastSeq += 1;
   scheduleRender({ toast: true });
   const dur = opts?.durationMs ?? (state.toastKind === "bot" ? 1800 : 1500);
   toastTimer = window.setTimeout(() => {

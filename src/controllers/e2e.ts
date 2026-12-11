@@ -218,15 +218,17 @@ export async function runE2eActionIfRequested() {
           })
           .catch(() => {});
         if (zaloTarget) {
-          desktopApi
-            .triggerE2eDesktopToast({
-              convId: zaloTarget.id,
-              title: zaloTarget.title,
-              senderName: zaloTarget.lastMessageSender || zaloTarget.title,
-              preview: "Alo bạn check Zalo giúp mình lịch triển khai 14h chiều nhé.",
-              platform: "zalo",
-            })
-            .catch(() => {});
+          window.setTimeout(() => {
+            desktopApi
+              .triggerE2eDesktopToast({
+                convId: zaloTarget.id,
+                title: zaloTarget.title,
+                senderName: zaloTarget.lastMessageSender || zaloTarget.title,
+                preview: "Alo bạn check Zalo giúp mình lịch triển khai 14h chiều nhé.",
+                platform: "zalo",
+              })
+              .catch(() => {});
+          }, 650);
         }
       }, 4200);
     } else if (e2e === "verify_redesign_empty") {

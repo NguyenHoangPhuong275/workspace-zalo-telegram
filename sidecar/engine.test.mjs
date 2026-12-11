@@ -2689,3 +2689,49 @@ test("ZaloAdapter processes chat.delete tombstones without inserting [attachment
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("TelegramSyncController marks uncached edits and preview-only updates as silent so desktop notifications never replay", () => {
+  const dir = makeTempDir();
+  try {
+    const store = new UnifiedStore(dir);
+    const events = [];
+    const tg = new TelegramSyncController(store, (event, payload) => events.push({ event, payload }));
+    store.upsertAccount({ id: "tg_s", platform: "telegram", mode: "webview", status: "online" });
+
+    // Uncached message arriving via message_updated emits message_new with silent: true
+    tg.handleWebviewSync("tg_s", {
+      kind: "message_updated",
+      isFullEdit: true,
+      conversation: { peerId: "900", title: "Shop Bot", isBot: true },
+      message: { id: "7001", peerId: "900", senderId: "900", isSelf: false, text: "Updated post", timestamp: Date.now() },
+    });
+    const editNew = events.find((e) => e.event === "message_new" && e.payload.message.id === "7001");
+    assert.ok(editNew);
+    assert.equal(editNew.payload.silent, true);
+
+    // Silent new_message (e.g. updateChatLastMessage) forwards silent: true; normal live message does not
+    events.length = 0;
+    tg.handleWebviewSync("tg_s", {
+      kind: "new_message",
+      silent: true,
+      conversation: { peerId: "900", title: "Shop Bot", isBot: true },
+      message: { id: "7002", peerId: "900", senderId: "900", isSelf: false, text: "Preview sync", timestamp: Date.now() },
+    });
+    const previewNew = events.find((e) => e.event === "message_new" && e.payload.message.id === "7002");
+    assert.ok(previewNew);
+    assert.equal(previewNew.payload.silent, true);
+
+    events.length = 0;
+    tg.handleWebviewSync("tg_s", {
+      kind: "new_message",
+      silent: false,
+      conversation: { peerId: "900", title: "Shop Bot", isBot: true },
+      message: { id: "7003", peerId: "900", senderId: "900", isSelf: false, text: "Real live msg", timestamp: Date.now() },
+    });
+    const liveNew = events.find((e) => e.event === "message_new" && e.payload.message.id === "7003");
+    assert.ok(liveNew);
+    assert.equal(liveNew.payload.silent, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

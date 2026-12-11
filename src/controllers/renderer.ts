@@ -536,21 +536,31 @@ export function flushRender(flags: RenderFlags) {
   }
 
   if (flags.toast) {
-    const isBotToast = state.toastKind === "bot";
-    const tone = isBotToast ? "bot" : state.toast ? inferToastTone(state.toast) : "info";
-    const leadHtml = isBotToast
-      ? `<span class="toast-bot-badge" aria-hidden="true">${ICONS.telegramMark}</span>`
-      : `<span class="toast-dot" aria-hidden="true"></span>`;
-    const toastHtml = state.toast
-      ? `
-        <div class="toast tone-${tone}${state.toastLeaving ? " toast-leaving" : ""}" role="status" aria-live="polite">
+    const toastWrap = document.getElementById("region-toast");
+    if (!state.toast) {
+      clearRegionHtml("toast", toastWrap);
+    } else if (state.toastLeaving) {
+      const existingToast = toastWrap?.firstElementChild as HTMLElement | null;
+      if (existingToast && existingToast.classList.contains("toast")) {
+        existingToast.classList.add("toast-leaving");
+      } else {
+        clearRegionHtml("toast", toastWrap);
+      }
+    } else {
+      const isBotToast = state.toastKind === "bot";
+      const tone = isBotToast ? "bot" : inferToastTone(state.toast);
+      const leadHtml = isBotToast
+        ? `<span class="toast-bot-badge" aria-hidden="true">${ICONS.telegramMark}</span>`
+        : `<span class="toast-dot" aria-hidden="true"></span>`;
+      const toastHtml = `
+        <div class="toast tone-${tone}" data-toast-seq="${state.toastSeq}" role="status" aria-live="polite">
           ${leadHtml}
           <span class="toast-text">${escapeHtml(state.toast)}</span>
           <button class="toast-close" title="Đóng" aria-label="Đóng thông báo" data-action="dismiss-toast">${ICONS.close}</button>
         </div>
-      `
-      : "";
-    setRegionHtml("toast", document.getElementById("region-toast"), toastHtml);
+      `;
+      setRegionHtml("toast", toastWrap, toastHtml);
+    }
   }
 }
 

@@ -1,3 +1,4 @@
+use crate::notifications::NotificationCoordinator;
 use crate::power::AppPowerState;
 use crate::settings::{DesktopSettings, DesktopSettingsState};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -255,6 +256,11 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 if let Some(tray) = app.try_state::<Arc<TrayController>>() {
                     tray.sync_settings_checks(&next);
                 }
+                if !next.desktop_notifications {
+                    if let Some(notif) = app.try_state::<Arc<NotificationCoordinator>>() {
+                        notif.clear_all_toasts(app);
+                    }
+                }
                 let _ = app.emit("desktop-settings-updated", next);
             }
         }
@@ -264,6 +270,11 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 let next = settings.update(None, Some(!cur), None);
                 if let Some(tray) = app.try_state::<Arc<TrayController>>() {
                     tray.sync_settings_checks(&next);
+                }
+                if !next.desktop_notifications {
+                    if let Some(notif) = app.try_state::<Arc<NotificationCoordinator>>() {
+                        notif.clear_all_toasts(app);
+                    }
                 }
                 let _ = app.emit("desktop-settings-updated", next);
             }

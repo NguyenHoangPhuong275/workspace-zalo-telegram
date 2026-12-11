@@ -2017,7 +2017,7 @@
     return true;
   }
 
-  function emitNormalizedMessage(raw, isFromNew, replaceLocalId, isFullEdit) {
+  function emitNormalizedMessage(raw, isFromNew, replaceLocalId, isFullEdit, silent) {
     const nm = normalizeMsg(raw, isFullEdit, false, false);
     if (!nm) return;
     if (replaceLocalId !== undefined && replaceLocalId !== null) {
@@ -2032,6 +2032,7 @@
     pushSync({
       kind: 'new_message',
       isFullEdit: Boolean(isFullEdit),
+      silent: Boolean(silent),
       incrementUnread: Boolean(isFromNew) && !nm.isSelf && !isFullEdit,
       conversation: buildMessageConversationPatch(nm.peerId),
       message: nm,
@@ -2269,7 +2270,9 @@
         break;
       }
       case 'updateChatLastMessage': {
-        if (upd.lastMessage) emitNormalizedMessage(Object.assign({ chatId: upd.id }, upd.lastMessage), false, null);
+        if (upd.lastMessage) {
+          emitNormalizedMessage(Object.assign({ chatId: upd.id }, upd.lastMessage), false, null, false, true);
+        }
         break;
       }
       case 'newMessage':

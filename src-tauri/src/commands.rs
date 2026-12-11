@@ -644,6 +644,11 @@ pub fn update_desktop_settings(
     if let Some(tray) = app.try_state::<Arc<TrayController>>() {
         tray.sync_settings_checks(&next);
     }
+    if desktop_notifications == Some(false) {
+        if let Some(notif) = app.try_state::<Arc<NotificationCoordinator>>() {
+            notif.clear_all_toasts(&app);
+        }
+    }
     let _ = app.emit_to(TOAST_WEBVIEW_LABEL, "toast:theme", &next.theme);
     next
 }
@@ -679,13 +684,15 @@ pub fn toast_ready(
 #[tauri::command]
 pub fn toast_resize(
     app: AppHandle,
+    notif: State<'_, Arc<NotificationCoordinator>>,
     width: f64,
     height: f64,
     visible: Option<bool>,
     focus: Option<bool>,
 ) {
-    let show = visible.unwrap_or(height > 1.0);
-    let activate = focus.unwrap_or(false);
+    let want_show = visible.unwrap_or(height > 1.0);
+    let show = want_show && notif.can_show_toast();
+    let activate = show && focus.unwrap_or(false);
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
         position_and_show_toast_window(&app_clone, width, height, show, activate);
@@ -693,7 +700,15 @@ pub fn toast_resize(
 }
 
 #[tauri::command]
-pub fn toast_focus_reply(app: AppHandle, width: f64, height: f64) {
+pub fn toast_focus_reply(
+    app: AppHandle,
+    notif: State<'_, Arc<NotificationCoordinator>>,
+    width: f64,
+    height: f64,
+) {
+    if !notif.can_show_toast() {
+        return;
+    }
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
         position_and_show_toast_window(&app_clone, width, height, true, true);
